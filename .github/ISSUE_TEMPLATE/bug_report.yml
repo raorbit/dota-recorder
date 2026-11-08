@@ -26,6 +26,6 @@ body:
     attributes:
       label: Logs
       description: >-
-        Attach or paste the tail of the logs from `%APPDATA%\dota-recorder\log\`
-        (both the Electron and core logs live there). For black or missing recordings,
+        Attach or paste the tail of the logs from `%APPDATA%\dota-recorder-go\log\`
+        (one log file for the whole app). For black or missing recordings,
         mention whether the sidebar showed a capture warning during the match.
