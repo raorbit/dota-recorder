@@ -1,4 +1,10 @@
-# Development notes
+# Development notes (0.1.x)
+
+> These notes describe how the 0.1.x line — the Java core and Electron shell this repo was forked
+> from — was built and validated. They stay here because the live-validation findings below define
+> what parity means for the Go remake; the remake's own notes live in `docs/M*.md` and in
+> [ARCHITECTURE.md](ARCHITECTURE.md). The paths and commands below refer to the old tree
+> (`git show 8fab76a:<path>`).
 
 ## How this was built
 
