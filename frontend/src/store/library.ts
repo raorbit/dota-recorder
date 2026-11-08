@@ -28,7 +28,7 @@ import {
   type DiskWarning,
 } from '../api/client';
 import type { Bucket } from './buckets';
-import type { UpdateState } from '../../electron/bridge-contract';
+import type { UpdateState } from '../api/bridge-contract';
 import { mergeLibraryLoad } from '../lib/library-load';
 import {
   applyMatchesDeleted,

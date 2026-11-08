@@ -1,10 +1,8 @@
-// Flat-config ESLint 9 for the TS surface (renderer + electron main + build scripts).
-// The core/ JVM build is Gradle/Java and out of scope; it is ignored below.
+// Flat-config ESLint 9 for the renderer (React + TypeScript) and its Vite/vitest configs.
 //
-// Deliberately NOT recommendedTypeChecked: the three tsconfigs here diverge (renderer
-// DOM lib, electron node16 module, test) and type-aware rules would flag every narrowing
-// `as` cast in src/api/client.ts (hand-kept wire types). We run the syntactic recommended
-// set only; the full typecheck lives in `npm --prefix app run typecheck`.
+// Deliberately NOT recommendedTypeChecked: type-aware rules would flag every narrowing `as` cast
+// in src/api/client.ts (hand-kept wire types). We run the syntactic recommended set only; the full
+// typecheck is `npm run typecheck`.
 import js from 'typescript-eslint';
 import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
@@ -13,21 +11,8 @@ import globals from 'globals';
 
 export default js.config(
   {
-    // Generated output, vendored binaries, the Java core, and declaration files never lint.
-    ignores: [
-      '**/dist/**',
-      '**/electron-dist/**',
-      'app/dist/**',
-      'core/**',
-      'build-resources/**',
-      'node_modules/**',
-      '**/*.d.ts',
-      'release/**',
-      'logs/**',
-      // Local-only (git-excluded) dirs that still exist on disk: session worktrees + plans.
-      '.claude/**',
-      'plans/**',
-    ],
+    // Build output, dependencies, declaration files and the Wails-generated bindings never lint.
+    ignores: ['dist/**', 'node_modules/**', 'bindings/**', '**/*.d.ts'],
   },
   // Base recommended set for every TS/TSX file. no-explicit-any stays a warning (the wire
   // types in client.ts narrow JSON with a few casts); unused args prefixed `_` are allowed.
@@ -43,7 +28,7 @@ export default js.config(
   // warning by design — the settings container and its extracted hooks (useScenePreview,
   // useStorageUsage) keep mount-only useEffect(..., []) one-shot loads, not stale-closure bugs.
   {
-    files: ['app/src/**/*.{ts,tsx}'],
+    files: ['src/**/*.{ts,tsx}'],
     languageOptions: {
       globals: globals.browser,
     },
@@ -56,9 +41,9 @@ export default js.config(
       ...reactRefresh.configs.vite.rules,
     },
   },
-  // Node context: electron main process, build scripts, and the vite/vitest configs.
+  // Node context: the vite/vitest configs.
   {
-    files: ['app/electron/**/*.ts', 'scripts/**/*.mjs', 'app/*.config.ts'],
+    files: ['*.config.ts', '*.config.mjs'],
     languageOptions: {
       globals: globals.node,
     },

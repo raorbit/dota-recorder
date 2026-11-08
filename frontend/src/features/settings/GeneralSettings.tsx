@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import './general-settings.css';
 import { useLibraryStore } from '../../store/library';
-import type { UpdateState } from '../../../electron/bridge-contract';
+import type { UpdateState } from '../../api/bridge-contract';
 
 // General (app behavior) settings. These are OS/window-level prefs the Electron main
 // process owns over IPC (window.dotarec), NOT the core's /settings — launch-at-login,
