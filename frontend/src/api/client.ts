@@ -3,8 +3,8 @@
 //
 // Endpoints resolve from the preload-exposed bridge when present (packaged /
 // Electron), falling back to the known loopback defaults (dev / browser).
-const DEFAULT_BRIDGE_BASE = 'http://127.0.0.1:3224';
-const DEFAULT_WS_URL = 'ws://127.0.0.1:3224/ws';
+const DEFAULT_BRIDGE_BASE = 'http://127.0.0.1:3324';
+const DEFAULT_WS_URL = 'ws://127.0.0.1:3324/ws';
 
 function bridgeBase(): string {
   return window.dotarec?.bridgeBase ?? DEFAULT_BRIDGE_BASE;
