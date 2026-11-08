@@ -1,14 +1,14 @@
 // Build-time fetch of the full Dota 2 hero portrait set for local bundling, so hero icons render
 // offline with no runtime dependency on Valve's CDN.
 //
-// The renderer (app/src/data/heroes.ts) imports these via import.meta.glob and Vite hashes them
+// The renderer (frontend/src/data/heroes.ts) imports these via import.meta.glob and Vite hashes them
 // into the bundle; a hero missing from the local set (e.g. released after the last build) falls
 // back to the Valve CDN at render time. This script writes each <slug>.png into
-// app/src/data/hero-portraits/ so the glob picks it up.
+// frontend/src/data/hero-portraits/ so the glob picks it up.
 //
 // Source of truth for the hero list is OpenDota's public hero stats endpoint; the portrait bytes
 // come from the same Valve dota_react CDN the app used to hotlink. Filenames are the GSI slug (hero
-// name minus the "npc_dota_hero_" prefix) == the CDN basename == the slug app/src/data/heroes.ts
+// name minus the "npc_dota_hero_" prefix) == the CDN basename == the slug frontend/src/data/heroes.ts
 // derives, so the renderer's lookup matches 1:1.
 //
 // Usage: node scripts/fetch-hero-icons.mjs   (wired into `npm run fetch:hero-icons` and build:all).
@@ -61,7 +61,7 @@ const CONCURRENCY = 8;
 const HERO_PREFIX = 'npc_dota_hero_';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
-const outDir = path.join(repoRoot, 'app', 'src', 'data', 'hero-portraits');
+const outDir = path.join(repoRoot, 'frontend', 'src', 'data', 'hero-portraits');
 const markerName = `.hero-icons-${HERO_ICONS_VERSION}.ok`;
 const okMarker = path.join(outDir, markerName);
 

@@ -2,7 +2,7 @@
 //
 // Downloads a static Windows ffmpeg build, verifies its sha256, and extracts ONLY
 // bin/ffmpeg.exe (plus the build's LICENSE — it's a GPL binary, so the license text
-// must ship next to it) to build-resources/ffmpeg/. electron-builder ships the
+// must ship next to it) to build/ffmpeg/. electron-builder ships the
 // binary as <resourcesPath>/ffmpeg/ffmpeg.exe (see electron-builder.yml), and at
 // runtime the Electron supervisor passes its path to the core (app.ffmpeg.path /
 // DOTAREC_FFMPEG_PATH) so the core never depends on ffmpeg being on PATH.
@@ -48,12 +48,12 @@ const FFMPEG_URL =
   `https://github.com/GyanD/codexffmpeg/releases/download/${FFMPEG_VERSION}/ffmpeg-${FFMPEG_VERSION}-essentials_build.zip`;
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
-const outDir = path.join(repoRoot, 'build-resources', 'ffmpeg');
+const outDir = path.join(repoRoot, 'build', 'ffmpeg');
 const cacheDir = path.join(outDir, 'cache');
 const zipName = `ffmpeg-${FFMPEG_VERSION}.zip`;
 const zipPath = path.join(cacheDir, zipName);
 const extractDir = path.join(cacheDir, 'extract');
-const okMarker = path.join(repoRoot, 'build-resources', `.ffmpeg-${FFMPEG_VERSION}.ok`);
+const okMarker = path.join(repoRoot, 'build', `.ffmpeg-${FFMPEG_VERSION}.ok`);
 const ffmpegExe = path.join(outDir, 'ffmpeg.exe');
 const licenseFile = path.join(outDir, 'LICENSE');
 

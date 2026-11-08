@@ -1,7 +1,7 @@
 // Build-time fetch of a pinned portable OBS for bundling (zero-config recording).
 //
 // Downloads the official OBS Studio Windows portable zip, verifies its sha256,
-// and extracts it to build-resources/obs/obs-portable/ (bin/ data/ obs-plugins/).
+// and extracts it to build/obs/obs-portable/ (bin/ data/ obs-plugins/).
 // electron-builder ships that dir as <resourcesPath>/obs (see electron-builder.yml),
 // and at runtime the app copies it to a writable per-user dir, marks it portable,
 // auto-configures it, and drives it over obs-websocket — the user installs nothing.
@@ -37,7 +37,7 @@ const OBS_SHA256 =
 const TRIM_CEF = process.env.DOTAREC_OBS_TRIM === '1'; // off by default until verified
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
-const outDir = path.join(repoRoot, 'build-resources', 'obs');
+const outDir = path.join(repoRoot, 'build', 'obs');
 const cacheDir = path.join(outDir, 'cache');
 const portableDir = path.join(outDir, 'obs-portable');
 const zipName = `OBS-Studio-${OBS_VERSION}-Windows-x64.zip`;

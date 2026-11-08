@@ -1,17 +1,16 @@
 # Dependencies
 node_modules/
-.pnp
-.pnp.js
-.yarn/
 
-# Build output
-dist/
-build/
-out/
-.next/
-.nuxt/
-.cache/
-.vite/
+# Go build output (task build / wails3 build) and generated resources
+/bin/
+*.syso
+*.exe
+*.test
+coverage/
+*.out
+
+# Frontend build output
+frontend/dist/
 
 # Environment / secrets
 .env
@@ -21,46 +20,31 @@ out/
 # Logs
 logs/
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
 
-# Java / Gradle
-.gradle/
-
-# App packaging output
-app/electron-dist/
-release/
-
-# Bundled OBS — fetched + extracted at build time by scripts/fetch-obs.mjs.
+# Bundled OBS — fetched + extracted at build time by `go run ./tools/fetch-obs`.
 # Not tracked (multi-hundred-MB binaries); CI/build regenerates it from the pinned
-# version + sha256. Leaves the rest of build-resources/ trackable (icons, etc.).
-build-resources/obs/
+# version + sha256. Leaves the rest of build/ trackable (icons, NSIS script, Wails config).
+build/obs/
 
-# Bundled ffmpeg — fetched + extracted at build time by scripts/fetch-ffmpeg.mjs
+# Bundled ffmpeg — fetched + extracted at build time by `go run ./tools/fetch-ffmpeg`
 # (same rationale as OBS above): the ~100MB exe + its version marker regenerate from
 # the pinned sha256, so neither is tracked.
-build-resources/ffmpeg/
-build-resources/.ffmpeg-*.ok
+build/ffmpeg/
+build/.ffmpeg-*.ok
 
-# Bundled hero portraits — fetched at build time by scripts/fetch-hero-icons.mjs from Valve's
-# CDN (hero list via OpenDota). ~7 MB of PNGs + a version marker regenerate from the slug list,
-# so they stay untracked; the tracked .gitkeep keeps the dir present so Vite's import.meta.glob
-# always resolves. Delete the marker (or bump HERO_ICONS_VERSION) to refresh when Valve adds a hero.
-app/src/data/hero-portraits/*.png
-app/src/data/hero-portraits/*.tmp
-app/src/data/hero-portraits/.hero-icons-*.ok
+# Bundled hero portraits — fetched at build time by `go run ./tools/fetch-hero-icons` from
+# Valve's CDN (hero list via OpenDota). ~7 MB of PNGs + a version marker regenerate from the slug
+# list, so they stay untracked; the tracked .gitkeep keeps the dir present so Vite's
+# import.meta.glob always resolves. Delete the marker (or bump the version) to refresh.
+frontend/src/data/hero-portraits/*.png
+frontend/src/data/hero-portraits/*.tmp
+frontend/src/data/hero-portraits/.hero-icons-*.ok
 
 # Local SQLite db + write-ahead files / migration backups
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
 *.sqlite.*.bak
-
-# Test / coverage
-coverage/
-.nyc_output/
 
 # Editor / IDE
 .idea/
