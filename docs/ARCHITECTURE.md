@@ -1,0 +1,168 @@
+# Architecture
+
+This document describes the Go remake's process model and how it maps the 0.1.x design onto one
+process. It is a map, not a spec: the behaviors that 0.1.x fixed are listed at the end as the parity
+checklist, and the original design document that explains each of them in depth is still in this
+repo's history — `git show 8fab76a:ARCHITECTURE.md` (the last commit of the Java + Electron tree).
+
+```
+                 Dota 2 ── GSI HTTP POST (token-authenticated) ──►  127.0.0.1:3323  /gsi
+                                                                          │
+   React UI (WebView2) ── REST + WS, per-launch bearer token ──►  127.0.0.1:3324  bridge
+        ▲ exists only while the window is open                            │
+        │                                                                 ▼
+        └───────────────────────── dotarec.exe ──────────────────────────────────────
+                                    one Go process: core + tray + window lifecycle
+                                      │ spawns + Job Object reaps        │ outbound
+                                      ▼                                  ▼
+                            obs64.exe (while Dota runs)          api.opendota.com (enrichment)
+                            ffmpeg.exe (clip bursts)             obs-websocket v5 on 127.0.0.1:4467
+```
+
+## One process instead of three runtimes
+
+0.1.x ran three runtimes for one loopback client: an Electron shell (main process, GPU process,
+network service, renderer) supervising a Spring Boot core on a trimmed JRE, with OBS and ffmpeg as
+children. Idle in the tray with Dota closed that cost 419 MB over four processes, all of it the JVM
+and Chromium. The remake replaces both with a single Go executable, `dotarec.exe`, which owns:
+
+- **the recorder core** — GSI ingest, the match state machine, the obs-websocket client, SQLite,
+  clips, enrichment, retention and setup, as plain Go packages under `internal/`;
+- **the shell** — a Windows system tray, toasts, and a WebView2 window that is created on demand
+  (tray click or the tray's _Open_) and **destroyed on close, never hidden**. The window's WebView2
+  processes are children of `dotarec.exe` and exit within seconds of the close, so the idle state
+  has no Chromium at all;
+- **its children** — OBS and ffmpeg sit in a Windows Job Object and die with the parent, and the
+  WebView2 window exists only while open. Nothing else runs while idle.
+
+The three reaping layers of 0.1.x (Job Object via FFI, `taskkill` fallback, a core-side parent
+watchdog) collapse into one process tree rooted at the core: the parent watchdog disappears
+because there is no second process to watch, and `taskkill` stays only for orderly shutdown.
+
+### Window lifecycle
+
+The window is a Wails v3 `WebviewWindow` with the native title bar (the custom frame and its three
+window-control bindings from 0.1.x are gone). Rules:
+
+- At most one window. Closing it destroys it; the tray re-creates it on the next click.
+- Quit only from the tray menu. Closing the last window never quits
+  (`DisableQuitOnLastWindowClosed`), because the app's job is to keep recording from the tray.
+- The toast for "still running in the tray" and the background notifications (orphaned recording,
+  low disk) are owned by the always-alive process, never by the renderer.
+
+### Spike gate and the fallback
+
+M0 proves the one-process model before anything is built on it: closing the window must free every
+`msedgewebview2.exe` within a few seconds while the tray process keeps running, reopening must work
+repeatedly, a toast must show, the NSIS installer must install beside 0.1.x, and the idle process
+must stay under 30 MB. If WebView2 processes ever outlive the window in Wails v3, the fallback is a
+window-only child (`cmd/dotarec-ui`) that the core spawns on demand and that exits on close. The
+core packages never import Wails so that fallback stays cheap: only `cmd/dotarec` and
+`internal/shell` may import it.
+
+## Package layout and the import rule
+
+```
+cmd/dotarec/        main: wires core, tray and window              imports Wails
+internal/shell/     tray, toasts, window lifecycle, single instance imports Wails
+internal/bridge/    REST + WS on 127.0.0.1:3324, token filter, origins, range streaming
+internal/gsi/       /gsi handler on 127.0.0.1:3323, token check, frame normalization
+internal/fsm/       match state machine, force-stop watchdog, journal, crash recovery
+internal/obs/       goobs wrapper, demand, healer, scene configurer, config writer, encoder probe
+internal/store/     SQLite open (writer + reader handles), migrations, repositories
+internal/clip/      ffmpeg clipper, rampage detector, clip queue
+internal/enrich/    OpenDota client and retry queue
+internal/retention/ sweeper, archiver, low-disk state, maintenance lock
+internal/setup/     Steam discovery (registry), GSI cfg installer, launch options
+internal/procs/     process enumeration, Job Object, taskkill fallback
+```
+
+Everything under `internal/` except `shell` builds and tests with plain `go test -race ./...` and
+no desktop dependency.
+
+## Stack
+
+| Component              | 0.1.x                                  | Go                                                                                                      |
+| ---------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| HTTP API and GSI       | Spring MVC on Tomcat, two connectors   | `net/http`, two listeners, Go 1.22 route patterns                                                       |
+| Status WebSocket       | Spring WebSocket                       | `github.com/coder/websocket`                                                                            |
+| obs-websocket v5       | community client 2.0 (Jetty 9.4 pin)   | `github.com/andreykaipov/goobs` v1.11.1 (protocol 5.7.6)                                                |
+| SQLite                 | sqlite-jdbc + Hikari                   | `modernc.org/sqlite` v1.62.0: a writer handle (`_txlock=immediate`, MaxOpenConns 1) and a reader handle |
+| Scheduler              | Spring `@Scheduled`                    | goroutines, `time.Ticker`, `context` cancellation                                                       |
+| FSM locking            | `synchronized`                         | `sync.Mutex` + `-race` tests                                                                            |
+| Process control        | koffi FFI, taskkill, parent watchdog   | `golang.org/x/sys/windows`: Job Object, Toolhelp32                                                      |
+| Registry and GPU probe | `reg query`, PowerShell CIM shell-outs | `x/sys/windows/registry`; `github.com/yusufpapurcu/wmi`                                                 |
+| Window                 | Electron BrowserWindow                 | Wails v3 window over WebView2, created on demand, destroyed on close                                     |
+| Tray and toasts        | Electron Tray + Notification           | Wails v3 systray + notifications service                                                                 |
+| Updater                | electron-updater                       | own: GitHub release JSON, SHA-256 from checksums.txt, silent NSIS install when idle                      |
+| Logging                | Logback + RotatingLog                  | `log/slog` + lumberjack, one capped file under `%APPDATA%\dota-recorder-go\log`                         |
+| Packaging              | electron-builder NSIS                  | `wails3 package` (NSIS) + the firewall `.nsh`                                                           |
+
+## Security model (unchanged in scope)
+
+Loopback binding does not stop a _browser page_ from fetching `127.0.0.1`, so that is the vector the
+design defends; a hostile process running as the same user is explicitly out of scope.
+
+- The bridge requires a per-launch 256-bit token, compared constant-time, on every request: the
+  `X-Dotarec-Token` header, or `?token=` for the WebSocket handshake and `<video>`/`<img>` sources
+  that cannot set headers. The renderer gets the token through a Wails binding (`BridgeToken()`);
+  it is never persisted.
+- The bridge answers only to the Wails window's origin and, in dev, the Vite dev server; the GSI
+  listener serves `/gsi` only, so bridge endpoints are never reachable on the unauthenticated port.
+- GSI frames carry their own installed token, also compared constant-time; unauthenticated frames
+  are dropped without counting toward the feed's liveness.
+- File serving and deletion stay containment-checked against the configured storage roots.
+
+## Coexistence with the installed 0.1.x
+
+Until cut-over the Go app has a separate identity so it can run beside an installed Dota 2
+Recorder without touching it:
+
+| Item            | 0.1.x                               | Go remake                              |
+| --------------- | ----------------------------------- | -------------------------------------- |
+| Product name    | Dota 2 Recorder                     | Dota 2 Recorder (Go)                   |
+| Data dir        | `%APPDATA%\dota-recorder`           | `%APPDATA%\dota-recorder-go`           |
+| OBS copy        | `%LOCALAPPDATA%\dota-recorder\obs`  | `%LOCALAPPDATA%\dota-recorder-go\obs`  |
+| GSI port        | 3223                                | 3323                                   |
+| Bridge port     | 3224                                | 3324                                   |
+| obs-websocket   | 4466                                | 4467                                   |
+| GSI cfg         | `gamestate_integration_dotarec.cfg` | `gamestate_integration_dotarec_go.cfg` |
+| NSIS GUID / dir | electron-builder's                  | its own                                |
+
+The two apps never open the same database file: a one-time import copies the 0.1.x database and
+settings at cut-over (recordings stay where they are, `video_path` is absolute).
+
+## Parity checklist
+
+These are the behaviors 0.1.x fixed, each ported one for one with its test before its production
+code (the milestone that owns it in brackets). The 0.1.x document explains each in depth.
+
+- The recording anchor: recording starts at obs-websocket's `OUTPUT_STARTED`, stamped on the
+  monotonic clock; every marker offset and the duration derive from it; the wall clock is for
+  display and storage only; `game_clock` is a label, never offset math. [M1]
+- Exactly one finalize under concurrency (the GSI goroutine, the watchdog, the manual stop), as a
+  `-race` test. [M1]
+- The 30 s force stop keyed to the last _authenticated_ frame. [M1]
+- On-demand OBS: wanted while `dota2.exe` runs or a frame arrived within 30 s, stopped after 90 s
+  unwanted, never while recording; audio captures attached only while recording. [M1]
+- Self-healing OBS: the render probe before recording, written-bytes supervision while recording,
+  the healer's 3-minute spacing and 3-per-hour cap, relaunch budget refilled after 2 stable
+  minutes, `--multi` so no click is needed. [M1]
+- Durability: the recording journal, crash recovery with the mtime quiescence rule, finalize as one
+  transaction on the writer handle, `BEGIN IMMEDIATE` so `busy_timeout` engages. [M1]
+- Forward-only migrations keyed on `PRAGMA user_version`, each preceded by a WAL checkpoint and a
+  timestamped file backup; a 0.1.x database opens untouched. [M1]
+- Game Capture bound to `Dota 2:SDL_app:dota2.exe` in window mode, inner-fit bounds re-asserted on
+  every connect (the 4K crop and the wrong-app capture). [M1]
+- Range streaming for playback, thumbnails, the status WebSocket, origin rules including the
+  `null` / `file://` Origin quirk. [M2]
+- Clips: stream-copy cut with `-ss` before `-i`, x264 veryfast fallback, 480 px thumbnail; the
+  rampage detector and clip queue. [M3]
+- Retention: files deleted before rows, offline drives excluded, per-item failures skipped; the
+  archiver's move residue reconciled at boot. [M3]
+- OpenDota enrichment with the retry queue, plus the re-enrich path for permanently failed matches
+  (new in the remake). [M3]
+- Setup: Steam discovery through the registry, the GSI cfg template at 10 Hz with its token, the
+  launch-option helper; the audio mixer defaults (mic and desktop off). [M4]
+- Updater: GitHub release JSON, SHA-256 from checksums.txt, the feed re-check after a download, the
+  idle unattended install, never during a match. [M4]
