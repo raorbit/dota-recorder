@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { WindowFrame } from './components/WindowFrame';
 import { Sidebar, type SettingsTab } from './components/Sidebar';
 import { DiskWarningBanner } from './components/DiskWarningBanner';
 import { VideoPlayer } from './components/VideoPlayer';
@@ -11,8 +10,8 @@ import './app.css';
 
 type View = 'library' | 'settings';
 
-// The Browse / Library shell. Top-level layout is the custom title bar
-// (WindowFrame) over a two-column body: a 230px Sidebar and a fluid Main column.
+// The Browse / Library shell. The window has the native title bar, so the top-level
+// layout is just the two-column body: a 230px Sidebar and a fluid Main column.
 // Main shows either the library (VideoPlayer + FilterRow + MatchTable) or the
 // Settings view, which reaches the RecordingSettings + GsiSettings panels.
 //
@@ -44,33 +43,31 @@ export function App(): React.JSX.Element {
   };
 
   return (
-    <WindowFrame>
-      <div className="app-grid">
-        <Sidebar
-          view={view}
-          settingsTab={settingsTab}
-          onOpenSettings={openSettings}
-          onOpenLibrary={() => setView('library')}
-        />
+    <div className="app-grid">
+      <Sidebar
+        view={view}
+        settingsTab={settingsTab}
+        onOpenSettings={openSettings}
+        onOpenLibrary={() => setView('library')}
+      />
 
-        <main className="app-main">
-          {/* Sticky low-disk warning, above whichever view is active so it shows everywhere. */}
-          <DiskWarningBanner />
-          {view === 'library' ? (
-            <>
-              <VideoPlayer
-                match={selectedMatch}
-                initialClipId={selectedClipId}
-                clipPlayToken={clipPlayToken}
-              />
-              <FilterRow />
-              <MatchTable />
-            </>
-          ) : (
-            <SettingsView tab={settingsTab} snapshot={snapshot} />
-          )}
-        </main>
-      </div>
-    </WindowFrame>
+      <main className="app-main">
+        {/* Sticky low-disk warning, above whichever view is active so it shows everywhere. */}
+        <DiskWarningBanner />
+        {view === 'library' ? (
+          <>
+            <VideoPlayer
+              match={selectedMatch}
+              initialClipId={selectedClipId}
+              clipPlayToken={clipPlayToken}
+            />
+            <FilterRow />
+            <MatchTable />
+          </>
+        ) : (
+          <SettingsView tab={settingsTab} snapshot={snapshot} />
+        )}
+      </main>
+    </div>
   );
 }
