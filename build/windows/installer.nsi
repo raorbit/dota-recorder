@@ -126,6 +126,8 @@ Section "Uninstall"
     DeleteRegKey HKCU "Software\Classes\CLSID\$0"
   ${EndIf}
   DeleteRegKey HKCU "${TOAST_KEY}"
+  ; Wails' notifications service saves its (empty) category list here on every clean quit.
+  DeleteRegKey HKCU "Software\${PRODUCT_NAME}"
 
   ; The WebView2 profile is a regenerable cache. Everything else under the data dir stays, as it
   ; did in 0.1.x: an uninstall must never cost anyone their library.
