@@ -1,0 +1,379 @@
+package obs
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/fsm"
+)
+
+const (
+	// obsStable is how long an OBS must run after a relaunch before its budget starts over. Without
+	// this, two restarts in a days-long tray session would leave OBS down for good. The heal spacing
+	// has to stay longer, or each heal reads as a crash loop.
+	obsStable = 2 * time.Minute
+
+	maxOBSRestarts = 2
+
+	// obsIdleStop is how long OBS must go unwanted before it's stopped: long enough that a quick Dota
+	// restart or re-queue doesn't bounce it, since a cold start costs several seconds.
+	obsIdleStop = 90 * time.Second
+
+	// obsLaunchRetry spaces out launches that fail outright, which aren't crashes and wouldn't otherwise
+	// be budgeted: the 3-second poll would retry them forever.
+	obsLaunchRetry = 30 * time.Second
+
+	obsDemandPoll = 3 * time.Second
+)
+
+// relaunchDeps is what the relauncher needs.
+type relaunchDeps struct {
+	start          func() error
+	log            func(string)
+	isShuttingDown func() bool
+	now            func() time.Duration
+}
+
+// relauncher owns the crash budget. It keeps at most one launch in flight, so two near-simultaneous
+// triggers can't each spawn an obs64.exe and orphan the first.
+type relauncher struct {
+	deps relaunchDeps
+
+	mu            sync.Mutex
+	attempts      int
+	launching     bool
+	relaunchQueue bool
+	gaveUp        bool
+	lastRelaunch  *time.Duration
+}
+
+func newRelauncher(deps relaunchDeps) *relauncher {
+	return &relauncher{deps: deps}
+}
+
+// Launch runs a launch, and any relaunch queued by a crash of that launch's own child.
+func (r *relauncher) Launch() {
+	r.mu.Lock()
+	if r.launching {
+		r.mu.Unlock()
+		r.deps.log("OBS launch already in progress, skipping the duplicate request")
+		return
+	}
+	r.launching = true
+	r.mu.Unlock()
+
+	defer func() {
+		r.mu.Lock()
+		r.launching = false
+		r.relaunchQueue = false
+		r.mu.Unlock()
+	}()
+
+	for {
+		r.mu.Lock()
+		r.relaunchQueue = false
+		r.mu.Unlock()
+
+		if err := r.deps.start(); err != nil {
+			r.deps.log("OBS launch failed: " + err.Error())
+		}
+
+		r.mu.Lock()
+		again := r.relaunchQueue
+		r.mu.Unlock()
+		if !again {
+			return
+		}
+	}
+}
+
+// IsLaunching reports a launch in flight.
+func (r *relauncher) IsLaunching() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.launching
+}
+
+// HasGivenUp reports that OBS crash-looped through its budget and was left down.
+func (r *relauncher) HasGivenUp() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gaveUp
+}
+
+// ResetBudget starts the budget over: a new period of need isn't more of an old crash loop.
+func (r *relauncher) ResetBudget() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.attempts = 0
+	r.gaveUp = false
+	r.lastRelaunch = nil
+}
+
+// HandleCrash reacts to OBS exiting without a stop request.
+func (r *relauncher) HandleCrash(info ExitInfo) {
+	if r.deps.isShuttingDown() {
+		return
+	}
+	r.deps.log(fmt.Sprintf("OBS crash detected (code=%d)", info.Code))
+
+	r.mu.Lock()
+	now := r.deps.now()
+	if r.lastRelaunch == nil || now-*r.lastRelaunch >= obsStable {
+		r.attempts = 0 // it ran fine since the last relaunch: not a crash loop
+	}
+	if r.attempts >= maxOBSRestarts {
+		r.gaveUp = true
+		r.mu.Unlock()
+		r.deps.log("OBS exceeded its restart attempts, leaving it down")
+		return
+	}
+	r.attempts++
+	attempt := r.attempts
+	r.lastRelaunch = &now
+	if r.launching {
+		// The child that crashed belongs to the launch still in flight, which is about to fail.
+		// Queue this, or the budget is spent and nothing retries.
+		r.relaunchQueue = true
+		r.mu.Unlock()
+		r.deps.log(fmt.Sprintf("OBS relaunching (attempt %d/%d)", attempt, maxOBSRestarts))
+		return
+	}
+	r.mu.Unlock()
+
+	r.deps.log(fmt.Sprintf("OBS relaunching (attempt %d/%d)", attempt, maxOBSRestarts))
+	go r.Launch()
+}
+
+// demandReading is one poll of whether OBS is needed.
+type demandReading struct {
+	wanted bool
+	// busy means a match is arming, recording or stopping, or OBS has an output: never stop it then.
+	busy bool
+}
+
+// demandDeps is what the on-demand policy needs.
+type demandDeps struct {
+	readStatus     func() demandReading
+	isRunning      func() bool
+	isLaunching    func() bool
+	canLaunch      func() bool
+	isBlocked      func() bool
+	launch         func()
+	stop           func()
+	resetBudget    func()
+	isShuttingDown func() bool
+	log            func(string)
+	now            func() time.Duration
+}
+
+// demandController launches OBS while it's wanted and stops it once it has gone unwanted for a while.
+type demandController struct {
+	deps         demandDeps
+	lastNeededAt time.Duration
+	lastLaunchAt *time.Duration
+	ticking      atomic.Bool
+	loggedGaveUp bool
+	loggedBlock  bool
+}
+
+func newDemandController(deps demandDeps) *demandController {
+	return &demandController{deps: deps, lastNeededAt: deps.now()}
+}
+
+// Tick runs one poll. Overlapping calls are dropped, so a slow stop can't be re-entered.
+func (d *demandController) Tick() {
+	if !d.ticking.CompareAndSwap(false, true) {
+		return
+	}
+	defer d.ticking.Store(false)
+	if d.deps.isShuttingDown() {
+		return
+	}
+
+	reading := d.deps.readStatus()
+	if d.deps.isShuttingDown() {
+		return
+	}
+	now := d.deps.now()
+	if reading.wanted || reading.busy {
+		d.lastNeededAt = now
+		d.ensureRunning(now)
+		return
+	}
+	if now-d.lastNeededAt < obsIdleStop {
+		return
+	}
+	// The need is over: the next one gets a fresh crash budget and a fresh "gave up" notice.
+	d.deps.resetBudget()
+	d.loggedGaveUp = false
+	if d.deps.isRunning() && !d.deps.isLaunching() {
+		d.deps.log(fmt.Sprintf("OBS not needed for %v, stopping it", obsIdleStop))
+		d.deps.stop()
+	}
+}
+
+func (d *demandController) ensureRunning(now time.Duration) {
+	if d.deps.isRunning() || d.deps.isLaunching() {
+		return
+	}
+	if d.deps.isBlocked() {
+		if !d.loggedBlock {
+			d.loggedBlock = true
+			d.deps.log("OBS is needed but another recorder is capturing Dota, leaving it down")
+		}
+		return
+	}
+	d.loggedBlock = false
+	if !d.deps.canLaunch() {
+		if !d.loggedGaveUp {
+			d.loggedGaveUp = true
+			d.deps.log("OBS is needed but its relaunch budget is spent, leaving it down")
+		}
+		return
+	}
+	if d.lastLaunchAt != nil && now-*d.lastLaunchAt < obsLaunchRetry {
+		return
+	}
+	d.lastLaunchAt = &now
+	d.deps.log("OBS is needed, launching it")
+	d.deps.launch()
+}
+
+// ManagerOptions wires a Manager.
+type ManagerOptions struct {
+	Layout   Layout
+	Password func() string
+	Port     func() int
+	Job      jobAssigner
+	Demand   *Demand
+	Health   *Health
+	Machine  fsmView
+	Log      func(string)
+	// LaunchBlocked reports that OBS mustn't launch right now, because two Game Captures on one Dota
+	// conflict. Optional.
+	LaunchBlocked func() bool
+
+	spawn spawnFunc
+	now   func() time.Duration
+}
+
+// Manager keeps one OBS running while it's needed.
+type Manager struct {
+	opts       ManagerOptions
+	relauncher *relauncher
+	demand     *demandController
+	shutdown   atomic.Bool
+
+	mu      sync.Mutex
+	current *Supervisor
+}
+
+// NewManager returns a Manager with no OBS running.
+func NewManager(opts ManagerOptions) *Manager {
+	if opts.Log == nil {
+		opts.Log = func(string) {}
+	}
+	if opts.now == nil {
+		start := time.Now()
+		opts.now = func() time.Duration { return time.Since(start) }
+	}
+	if opts.LaunchBlocked == nil {
+		opts.LaunchBlocked = func() bool { return false }
+	}
+	m := &Manager{opts: opts}
+	m.relauncher = newRelauncher(relaunchDeps{
+		start:          m.startSupervisor,
+		log:            opts.Log,
+		isShuttingDown: m.shutdown.Load,
+		now:            opts.now,
+	})
+	m.demand = newDemandController(demandDeps{
+		readStatus:     m.readStatus,
+		isRunning:      m.isRunning,
+		isLaunching:    m.relauncher.IsLaunching,
+		canLaunch:      func() bool { return !m.relauncher.HasGivenUp() },
+		isBlocked:      opts.LaunchBlocked,
+		launch:         func() { go m.relauncher.Launch() },
+		stop:           m.stopSupervisor,
+		resetBudget:    m.relauncher.ResetBudget,
+		isShuttingDown: m.shutdown.Load,
+		log:            opts.Log,
+		now:            opts.now,
+	})
+	return m
+}
+
+func (m *Manager) readStatus() demandReading {
+	return demandReading{
+		wanted: m.opts.Demand.IsWanted(),
+		busy:   m.opts.Health.IsRecording() || m.opts.Machine.State() != fsm.StateIdle,
+	}
+}
+
+func (m *Manager) isRunning() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.current != nil && m.current.IsRunning()
+}
+
+func (m *Manager) startSupervisor() error {
+	if m.shutdown.Load() {
+		return nil
+	}
+	supervisor := NewSupervisor(SupervisorOptions{
+		Layout:           m.opts.Layout,
+		Port:             m.opts.Port(),
+		Password:         m.opts.Password(),
+		Collection:       CollectionName,
+		Profile:          ProfileName,
+		Scene:            SceneName,
+		Connected:        m.opts.Health.IsConnected,
+		Job:              m.opts.Job,
+		Log:              m.opts.Log,
+		OnUnexpectedExit: m.relauncher.HandleCrash,
+		spawn:            m.opts.spawn,
+	})
+	m.mu.Lock()
+	m.current = supervisor
+	m.mu.Unlock()
+	if err := supervisor.Start(); err != nil {
+		return err
+	}
+	m.opts.Log("OBS connected")
+	return nil
+}
+
+func (m *Manager) stopSupervisor() {
+	m.mu.Lock()
+	supervisor := m.current
+	m.current = nil
+	m.mu.Unlock()
+	if supervisor != nil {
+		supervisor.Stop()
+	}
+}
+
+// Run polls the demand until ctx is cancelled.
+func (m *Manager) Run(ctx context.Context) {
+	ticker := time.NewTicker(obsDemandPoll)
+	defer ticker.Stop()
+	m.demand.Tick()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.demand.Tick()
+		}
+	}
+}
+
+// Shutdown stops OBS and keeps it stopped.
+func (m *Manager) Shutdown() {
+	m.shutdown.Store(true)
+	m.stopSupervisor()
+}
