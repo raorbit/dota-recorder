@@ -18,10 +18,14 @@ import (
 	"github.com/raorbit/dota-recorder-go/frontend"
 	"github.com/raorbit/dota-recorder-go/internal/appinfo"
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
-	"github.com/raorbit/dota-recorder-go/internal/gsi"
+	"github.com/raorbit/dota-recorder-go/internal/core"
 	"github.com/raorbit/dota-recorder-go/internal/logging"
 	"github.com/raorbit/dota-recorder-go/internal/shell"
 )
+
+// dryRunFlag ingests GSI and journals matches without ever starting OBS, so the app can watch matches
+// that the installed 0.1.x is recording.
+const dryRunFlag = "--dry-run"
 
 func main() {
 	os.Exit(run())
@@ -64,7 +68,13 @@ func serve(logger, wailsLogger *slog.Logger) error {
 		return err
 	}
 
+	options, err := recorderOptions(logger)
+	if err != nil {
+		return err
+	}
+
 	servers := &loopbackServers{log: logger}
+	var recorder *core.Core
 	app := shell.New(shell.Config{
 		Hidden:         slices.Contains(os.Args[1:], shell.HiddenFlag),
 		BridgeToken:    token,
@@ -73,17 +83,57 @@ func serve(logger, wailsLogger *slog.Logger) error {
 		WebviewDataDir: webviewData,
 		Logger:         logger,
 		WailsLogger:    wailsLogger,
-		OnShutdown:     servers.shutdown,
+		OnShutdown: func() {
+			// The listeners first, so no frame reaches a recorder that's closing.
+			servers.shutdown()
+			if recorder != nil {
+				recorder.Shutdown()
+			}
+		},
 	})
 
-	// Only now: shell.New exits a second launch, which must never get as far as these ports.
+	// Only now: shell.New exits a second launch, which must never get as far as the database, crash
+	// recovery or these ports.
+	recorder, err = core.Start(options)
+	if err != nil {
+		return err
+	}
 	if err := servers.start("bridge", appinfo.BridgePort, api); err != nil {
 		return err
 	}
-	if err := servers.start("gsi", appinfo.GSIPort, gsi.New(logger).Handler()); err != nil {
+	if err := servers.start("gsi", appinfo.GSIPort, recorder.GSIHandler()); err != nil {
 		return err
 	}
 	return app.Run()
+}
+
+func recorderOptions(logger *slog.Logger) (core.Options, error) {
+	dataDir, err := appinfo.DataDir()
+	if err != nil {
+		return core.Options{}, err
+	}
+	database, err := appinfo.DatabasePath()
+	if err != nil {
+		return core.Options{}, err
+	}
+	videoDir, err := appinfo.DefaultVideoDir()
+	if err != nil {
+		return core.Options{}, err
+	}
+	obsDir, err := appinfo.OBSDir()
+	if err != nil {
+		return core.Options{}, err
+	}
+	return core.Options{
+		DataDir:         dataDir,
+		DatabasePath:    database,
+		DefaultVideoDir: videoDir,
+		OBSRoot:         obsDir,
+		OBSSource:       appinfo.BundledOBSDir(),
+		OBSVersion:      appinfo.OBSVersion,
+		DryRun:          slices.Contains(os.Args[1:], dryRunFlag),
+		Logger:          logger,
+	}, nil
 }
 
 // loopbackServers runs the app's HTTP servers. Binding to 127.0.0.1 keeps them off the LAN and away
