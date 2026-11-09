@@ -462,3 +462,9 @@ func (f *fixture) deleteMatch(id int64) {
 		f.t.Fatal(err)
 	}
 }
+
+// Run is both boot phases, in the order the app runs them.
+func (r *Recovery) Run(ctx context.Context) {
+	r.RecoverJournal(ctx)
+	r.ReconcileFolders(ctx)
+}

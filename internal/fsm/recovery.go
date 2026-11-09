@@ -86,10 +86,10 @@ func NewRecovery(opts RecoveryOptions) *Recovery {
 	}
 }
 
-// Run reconciles the journal and then the recording folders. It holds the maintenance lock throughout,
-// or a mid-move archive copy, not yet in any row, would read as unreferenced residue and be deleted
-// just before the row is repointed at it.
-func (r *Recovery) Run(ctx context.Context) {
+// RecoverJournal finalizes what a previous run left unfinished. Call it before the GSI listener opens,
+// and before ReconcileFolders so a session claims its own file first: a row can't be told apart from
+// the one a live recording just opened, so this must never overlap a recording.
+func (r *Recovery) RecoverJournal(ctx context.Context) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
 
@@ -106,6 +106,15 @@ func (r *Recovery) Run(ctx context.Context) {
 			r.log.Error("fsm: could not recover a recording session", "session", session.SessionID, "err", err)
 		}
 	}
+}
+
+// ReconcileFolders adopts the recordings no row refers to. It only reads directories, which can hang on
+// an offline drive, so it runs alongside ingest rather than holding up startup. It holds the maintenance
+// lock throughout, or a mid-move archive copy, not yet in any row, would read as unreferenced residue
+// and be deleted just before the row is repointed at it.
+func (r *Recovery) ReconcileFolders(ctx context.Context) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
 	r.reconcileOrphanVods(ctx)
 }
 
