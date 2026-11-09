@@ -58,3 +58,6 @@ frontend/src/data/hero-portraits/.hero-icons-*.ok
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Task runner state
+.task/
