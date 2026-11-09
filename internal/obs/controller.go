@@ -1,0 +1,495 @@
+package obs
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/clock"
+	"github.com/raorbit/dota-recorder-go/internal/fsm"
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+)
+
+const (
+	requestTimeout = 5 * time.Second
+
+	// readinessTimeout bounds the probes made under the state machine's lock, which also gates arm,
+	// finalize and the watchdog. A connected but wedged OBS must degrade fast to "not ready" and retry
+	// on the next frame rather than stall all of that for a chain of 5-second calls.
+	readinessTimeout = time.Second
+
+	// startConfirmTimeout is how long OBS gets to confirm a recording it accepted. A cold NVENC start
+	// was measured landing at about 8 s, so this leaves room while still bounding a wedged OBS.
+	startConfirmTimeout = 15 * time.Second
+
+	// audioIdleReleaseMS is how long after the last attach the captures stay while nothing records. A
+	// start that isn't ready re-attaches on every frame, so this only runs out once no match is arming.
+	audioIdleReleaseMS = 30_000
+
+	// supportedRPCVersion is the obs-websocket protocol this app speaks.
+	supportedRPCVersion = 1
+
+	renderProbeWidth      = 64
+	renderProbeHeight     = 36
+	renderProbeTempPrefix = "dotarec-render-probe-"
+)
+
+// sceneSetup is what the Controller needs from the scene configurer.
+type sceneSetup interface {
+	EnsureSceneReady(c client, attachAudio bool) error
+	ReconcileAudioInputs(c client, attach bool)
+}
+
+type clientRef struct {
+	client client
+}
+
+// Controller drives OBS over obs-websocket. Connect, disconnect, start and stop share mu, so a
+// reconnect tick can't replace the client in the middle of a start that is waiting for OUTPUT_STARTED.
+// That's safe to hold across the wait because the socket reader never takes mu: it only flips health
+// flags and wakes the waiter.
+type Controller struct {
+	settings *settings.Store
+	health   *Health
+	events   *Events
+	scene    sceneSetup
+	dial     dialFunc
+	clock    clock.Source
+	log      *slog.Logger
+
+	startConfirmWait time.Duration
+
+	mu           sync.Mutex
+	current      atomic.Pointer[clientRef]
+	audioApplied *bool // guarded by mu: the audio state on this connection, nil when unknown
+
+	audioWanted        atomic.Bool
+	audioWantedAtNanos atomic.Int64
+}
+
+// ControllerOptions wires a Controller.
+type ControllerOptions struct {
+	Settings *settings.Store
+	Health   *Health
+	Events   *Events
+	Scene    *SceneConfigurer
+	Clock    clock.Source
+	Logger   *slog.Logger
+}
+
+// NewController returns a Controller that connects with goobs. Nothing connects until asked, so OBS
+// not running at boot is unremarkable.
+func NewController(opts ControllerOptions) *Controller {
+	dial := func(cfg connectConfig) (client, error) {
+		return dialGoobs(cfg, libraryResponseTimeout, opts.Logger)
+	}
+	return newController(opts.Settings, opts.Health, opts.Events, opts.Scene, dial, opts.Clock, opts.Logger)
+}
+
+func newController(store *settings.Store, health *Health, events *Events, scene sceneSetup, dial dialFunc, clk clock.Source, logger *slog.Logger) *Controller {
+	return &Controller{settings: store, health: health, events: events, scene: scene, dial: dial, clock: clk, log: logger, startConfirmWait: startConfirmTimeout}
+}
+
+var _ fsm.Recorder = (*Controller)(nil)
+
+func (c *Controller) client() client {
+	if ref := c.current.Load(); ref != nil {
+		return ref.client
+	}
+	return nil
+}
+
+func (c *Controller) setClient(cl client) {
+	if cl == nil {
+		c.current.Store(nil)
+		return
+	}
+	c.current.Store(&clientRef{client: cl})
+}
+
+// connectedClient returns the live client, or nil when OBS isn't connected.
+func (c *Controller) connectedClient() client {
+	if !c.health.IsConnected() {
+		return nil
+	}
+	return c.client()
+}
+
+// ReconcileAudioOnDemand applies edited audio sources to a live OBS without a reconnect. Between
+// matches the captures are detached, so an edit there only needs persisting.
+func (c *Controller) ReconcileAudioOnDemand() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.health.IsConnected() {
+		c.log.Debug("obs: not connected, skipping the audio reconcile")
+		return
+	}
+	cl := c.client()
+	if cl == nil {
+		return
+	}
+	attach := c.audioWanted.Load()
+	c.scene.ReconcileAudioInputs(cl, attach)
+	c.audioApplied = &attach
+}
+
+// ConfigureScene sets up the recorder scene on a fresh connection.
+func (c *Controller) ConfigureScene() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cl := c.client()
+	if cl == nil {
+		return nil
+	}
+	attach := c.audioWanted.Load()
+	if err := c.scene.EnsureSceneReady(cl, attach); err != nil {
+		return err
+	}
+	c.audioApplied = &attach
+	return nil
+}
+
+// AttachAudio adds the audio captures ahead of a recording. It's a no-op on the start retries that
+// come at 10 Hz.
+func (c *Controller) AttachAudio() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.audioWantedAtNanos.Store(c.clock.Nanos())
+	c.audioWanted.Store(true)
+	if c.audioApplied != nil && *c.audioApplied {
+		return
+	}
+	cl := c.connectedClient()
+	if cl == nil {
+		return // the next connect's scene setup attaches it
+	}
+	c.scene.ReconcileAudioInputs(cl, true)
+	applied := true
+	c.audioApplied = &applied
+	c.log.Info("obs: attached the audio captures for recording")
+}
+
+// DetachIdleAudio removes the captures once nothing has asked for them for a while.
+func (c *Controller) DetachIdleAudio() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.audioWanted.Load() || c.clock.Nanos()-c.audioWantedAtNanos.Load() < audioIdleReleaseMS*1_000_000 {
+		return
+	}
+	c.audioWanted.Store(false)
+	cl := c.connectedClient()
+	if cl == nil {
+		c.audioApplied = nil // the next connect's scene setup leaves it detached
+		return
+	}
+	c.scene.ReconcileAudioInputs(cl, false)
+	applied := false
+	c.audioApplied = &applied
+	c.log.Info("obs: released the audio captures, no match is recording")
+}
+
+// connect replaces any prior connection with one built from the current settings. mu is held.
+func (c *Controller) connect() error {
+	c.disconnectQuietly()
+
+	s := c.settings.Get()
+	var self atomic.Pointer[client]
+	cl, err := c.dial(connectConfig{
+		Address:       net.JoinHostPort(s.OBSHost, strconv.Itoa(s.OBSPort)),
+		Password:      s.OBSPassword,
+		OnRecordState: c.events.HandleRecordState,
+		OnLost: func() {
+			// A session being replaced reports its loss too, and must not mark the new one down.
+			if p := self.Load(); p != nil && *p == c.client() {
+				c.onConnectionLost()
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	self.Store(&cl)
+	c.setClient(cl)
+	c.audioApplied = nil // a new connection, maybe a new OBS, has nothing applied yet
+	c.events.Reset()
+	return nil
+}
+
+// EnsureConnected makes sure there is a live, protocol-checked connection, and never fails loudly on
+// a down OBS.
+func (c *Controller) EnsureConnected() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.health.IsConnected() && c.client() != nil {
+		return true
+	}
+	if err := c.connect(); err != nil {
+		c.log.Debug("obs: not reachable, staying disconnected", "err", err)
+		c.disconnectQuietly()
+		c.health.SetConnected(false)
+		return false
+	}
+	if err := c.verifyProtocol(); err != nil {
+		c.log.Warn("obs: handshake rejected", "err", err)
+		c.disconnectQuietly()
+		c.health.SetConnected(false)
+		return false
+	}
+	c.health.SetConnected(true)
+	c.refreshSceneActive(requestTimeout)
+	c.refreshRecordingActive()
+	c.log.Info("obs: connected", "host", c.settings.Get().OBSHost, "port", c.settings.Get().OBSPort)
+	return true
+}
+
+// verifyProtocol confirms the server speaks v5, so an old OBS that merely accepted the socket gives a
+// clear message rather than a cryptic failure later.
+func (c *Controller) verifyProtocol() error {
+	cl := c.client()
+	if cl == nil {
+		return errors.New("the connection went away during the handshake")
+	}
+	version, err := cl.GetVersion(requestTimeout)
+	if err != nil {
+		return fmt.Errorf("OBS did not answer GetVersion; it may be an old obs-websocket: %w", err)
+	}
+	if version.RPCVersion != supportedRPCVersion {
+		return fmt.Errorf("obs-websocket protocol mismatch: OBS reports rpcVersion %d (%s) but this app speaks v%d",
+			version.RPCVersion, version.WebSocketVersion, supportedRPCVersion)
+	}
+	return nil
+}
+
+// IsReady proves a scene and an audio source are configured, not that pixels are non-black, which
+// still catches the common "green GSI, OBS records nothing" failure before arming.
+func (c *Controller) IsReady() bool {
+	if !c.health.IsConnected() {
+		return false
+	}
+	cl := c.client()
+	if cl == nil {
+		return false
+	}
+	if !c.refreshSceneActive(readinessTimeout) {
+		return false
+	}
+	// Only gate on audio when a source will really yield a live track. An empty, muted-only or
+	// unconfigured list is a choice to record video only, and gating there would disable all recording.
+	return !c.expectsLiveAudio() || c.hasLiveAudio(cl)
+}
+
+func (c *Controller) expectsLiveAudio() bool {
+	for _, source := range c.settings.Get().AudioSources {
+		if kindToOBSKind(source.Kind) != "" && isEffectiveSource(source) && !source.Muted {
+			return true
+		}
+	}
+	return false
+}
+
+// hasLiveAudio scans every owned input and passes on any live one. GetInputList's order is unspecified,
+// so probing only the first would fail a valid config whenever a muted input sorted ahead of the
+// unmuted one.
+func (c *Controller) hasLiveAudio(cl client) bool {
+	inputs, err := cl.GetInputList(readinessTimeout)
+	if err != nil {
+		return false
+	}
+	for _, input := range inputs {
+		if !strings.HasPrefix(input.Name, ownedPrefix) {
+			continue
+		}
+		if muted, err := cl.GetInputMute(input.Name, readinessTimeout); err == nil && !muted {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRecording reports OBS's record output as last known.
+func (c *Controller) IsRecording() bool {
+	return c.health.IsRecording()
+}
+
+// IsRenderBroken screenshots the program scene at a token size. A healthy OBS always renders its
+// scene, black if the game isn't hooked, so a refused screenshot means its renderer is gone. No
+// connection, no scene or any other failure reports not broken, so only a positive refusal can ever
+// lead to a restart.
+func (c *Controller) IsRenderBroken() bool {
+	cl := c.connectedClient()
+	if cl == nil {
+		return false
+	}
+	outcome, _, err := screenshotProgramScene(cl, renderProbeTempPrefix, "png", renderProbeWidth, renderProbeHeight, readinessTimeout, nil)
+	if err != nil {
+		c.log.Debug("obs: render probe failed", "err", err)
+		return false
+	}
+	return outcome == shotRefused
+}
+
+// StartRecording blocks until OBS confirms OUTPUT_STARTED.
+func (c *Controller) StartRecording() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Without this the second match on a connection would anchor on the first's start.
+	c.events.Reset()
+	cl, err := c.requireClient()
+	if err != nil {
+		return err
+	}
+	c.events.ClearRecordConfirmation()
+
+	// A stop that timed out while OBS kept recording leaves recording set, and OBS would reject this
+	// start, silently breaking this and every later match.
+	if c.health.IsRecording() {
+		c.log.Warn("obs: still flagged as recording at StartRecord, issuing a corrective StopRecord")
+		_, stopErr := cl.StopRecord(requestTimeout)
+		switch {
+		case stopErr == nil:
+			c.health.SetRecording(false)
+		case !c.health.IsRecording():
+			c.log.Info("obs: the corrective stop found no active output, proceeding")
+		default:
+			// Keep the flag, so the next match retries this instead of skipping it forever.
+			return fmt.Errorf("corrective StopRecord before StartRecord failed: %w", stopErr)
+		}
+	}
+
+	if err := cl.StartRecord(requestTimeout); err != nil {
+		return fmt.Errorf("OBS StartRecord failed: %w", err)
+	}
+	// Success so far only means OBS accepted the request. Frames are real at OUTPUT_STARTED.
+	if _, confirmed := c.events.AwaitRecordConfirmed(c.startConfirmWait); !confirmed {
+		c.log.Warn("obs: StartRecord was accepted but never confirmed; stopping", "timeout", c.startConfirmWait)
+		c.stopQuietly(cl)
+		return fmt.Errorf("%w within %v", fsm.ErrStartNotConfirmed, c.startConfirmWait)
+	}
+	c.log.Info("obs: recording confirmed started")
+	return nil
+}
+
+// stopQuietly cleans up a start that was never confirmed. On any failure the flag is left, so the next
+// match's corrective stop fires.
+func (c *Controller) stopQuietly(cl client) {
+	if _, err := cl.StopRecord(requestTimeout); err == nil {
+		c.health.SetRecording(false)
+	}
+}
+
+// StopRecording returns the saved file's path, from the response or, failing that, the STOPPED event.
+func (c *Controller) StopRecording() (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	cl, err := c.requireClient()
+	if err != nil {
+		return "", err
+	}
+	path, err := cl.StopRecord(requestTimeout)
+	if err != nil {
+		return "", fmt.Errorf("OBS StopRecord failed: %w", err)
+	}
+	if strings.TrimSpace(path) == "" {
+		path = c.events.LastStoppedOutputPath()
+	}
+	c.health.SetRecording(false)
+	c.log.Info("obs: StopRecord saved the file", "path", path)
+	return path, nil
+}
+
+// LastStoppedOutputPath is the file of a recording OBS already stopped on its own.
+func (c *Controller) LastStoppedOutputPath() string {
+	return c.events.LastStoppedOutputPath()
+}
+
+// RecordConfirmedWallMillis is when OBS confirmed the current or latest recording.
+func (c *Controller) RecordConfirmedWallMillis() (int64, bool) {
+	return c.events.RecordConfirmedWallMillis()
+}
+
+func (c *Controller) refreshSceneActive(timeout time.Duration) bool {
+	cl := c.client()
+	if cl == nil {
+		c.health.SetSceneActive(false)
+		return false
+	}
+	name, err := cl.GetCurrentProgramScene(timeout)
+	active := err == nil && strings.TrimSpace(name) != ""
+	c.health.SetSceneActive(active)
+	return active
+}
+
+// refreshRecordingActive re-syncs the recording flag from OBS on a connect, because a connection loss
+// deliberately doesn't touch it. A failed answer leaves it as it was.
+func (c *Controller) refreshRecordingActive() {
+	cl := c.client()
+	if cl == nil {
+		return
+	}
+	status, err := cl.GetRecordStatus(requestTimeout)
+	if err != nil {
+		c.log.Debug("obs: record status refresh failed", "err", err)
+		return
+	}
+	c.health.SetRecording(status.Active)
+}
+
+// ProbeRecordStatus is a live snapshot for the state machine. It uses the short budget, because the
+// callers hold the state machine's lock, and it deliberately leaves the health flags alone.
+func (c *Controller) ProbeRecordStatus() *fsm.RecordOutputStatus {
+	if !c.health.IsConnected() {
+		return nil
+	}
+	cl := c.client()
+	if cl == nil {
+		return nil
+	}
+	status, err := cl.GetRecordStatus(readinessTimeout)
+	if err != nil {
+		c.log.Debug("obs: record status probe failed", "err", err)
+		return nil
+	}
+	duration, bytes := status.DurationMs, status.Bytes
+	return &fsm.RecordOutputStatus{Active: status.Active, DurationMs: &duration, OutputBytes: &bytes}
+}
+
+func (c *Controller) requireClient() (client, error) {
+	cl := c.client()
+	if cl == nil || !c.health.IsConnected() {
+		return nil, errors.New("OBS is not connected")
+	}
+	return cl, nil
+}
+
+// onConnectionLost leaves recording alone: OBS keeps recording across a socket blip, and clearing it
+// here would make a finalize skip its retry and store the match with no video.
+func (c *Controller) onConnectionLost() {
+	c.health.SetConnected(false)
+	c.health.SetSceneActive(false)
+	c.log.Info("obs: connection lost")
+}
+
+func (c *Controller) disconnectQuietly() {
+	cl := c.client()
+	c.setClient(nil)
+	if cl != nil {
+		cl.Close()
+	}
+}
+
+// Close ends the connection, for shutdown.
+func (c *Controller) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.disconnectQuietly()
+	c.health.SetConnected(false)
+}

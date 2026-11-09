@@ -1,0 +1,137 @@
+package obs
+
+import (
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/clock"
+)
+
+const (
+	// OutputStarted is the one moment frames are really being written, the recording's anchor.
+	OutputStarted = "OBS_WEBSOCKET_OUTPUT_STARTED"
+	OutputStopped = "OBS_WEBSOCKET_OUTPUT_STOPPED"
+)
+
+// Events turns OBS's RecordStateChanged events into the confirmed facts the state machine anchors on.
+// The STARTED event's path is null in obs-websocket v5, so the path comes from the StopRecord
+// response, with the STOPPED event as the fallback. HandleRecordState runs on the socket reader and
+// must not block.
+type Events struct {
+	health *Health
+	clock  clock.Source
+	log    *slog.Logger
+
+	// onStarted arms the black-frame check. It has to return at once.
+	onStarted func()
+
+	mu           sync.Mutex
+	hasConfirmed bool
+	confirmedAt  int64
+	lastStopped  string
+	confirm      chan struct{}
+}
+
+// NewEvents returns Events with nothing recorded.
+func NewEvents(health *Health, clk clock.Source, logger *slog.Logger) *Events {
+	return &Events{health: health, clock: clk, log: logger, onStarted: func() {}}
+}
+
+// OnStarted sets what runs on every confirmed start.
+func (e *Events) OnStarted(hook func()) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onStarted = hook
+}
+
+// HandleRecordState takes one RecordStateChanged event.
+func (e *Events) HandleRecordState(outputState, outputPath string) {
+	switch outputState {
+	case OutputStarted:
+		e.mu.Lock()
+		// The instant first, then recording, then waking any waiter last, so a reader that sees
+		// recording can always read a start instant and a woken waiter sees both.
+		e.confirmedAt = e.clock.WallMillis()
+		e.hasConfirmed = true
+		// A new output owns the STOPPED path from here on. The reset at the start of StartRecording runs
+		// before its corrective stop of the previous recording, whose STOPPED would otherwise leave that
+		// file's path looking like this one's.
+		e.lastStopped = ""
+		e.health.SetRecording(true)
+		if e.confirm != nil {
+			close(e.confirm)
+			e.confirm = nil
+		}
+		hook := e.onStarted
+		e.mu.Unlock()
+		e.log.Info("obs: recording confirmed started (OUTPUT_STARTED)")
+		hook()
+	case OutputStopped:
+		e.mu.Lock()
+		if strings.TrimSpace(outputPath) != "" {
+			e.lastStopped = outputPath
+		}
+		e.mu.Unlock()
+		e.health.SetRecording(false)
+		e.log.Info("obs: recording stopped", "path", outputPath)
+	default:
+		e.log.Debug("obs: record state", "state", outputState)
+	}
+}
+
+// RecordConfirmedWallMillis is when the current or latest recording was confirmed.
+func (e *Events) RecordConfirmedWallMillis() (int64, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.confirmedAt, e.hasConfirmed
+}
+
+// ClearRecordConfirmation arms a fresh wait and drops the previous instant. Call it just before
+// StartRecord, or a back-to-back recording could anchor every marker on the previous match's start.
+func (e *Events) ClearRecordConfirmation() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.hasConfirmed = false
+	e.confirmedAt = 0
+	e.confirm = make(chan struct{})
+}
+
+// AwaitRecordConfirmed blocks for the OUTPUT_STARTED confirming the recording in flight. With no wait
+// armed it reports what is known without blocking.
+func (e *Events) AwaitRecordConfirmed(timeout time.Duration) (int64, bool) {
+	e.mu.Lock()
+	confirm := e.confirm
+	if confirm == nil {
+		defer e.mu.Unlock()
+		return e.confirmedAt, e.hasConfirmed
+	}
+	e.mu.Unlock()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-confirm:
+		return e.RecordConfirmedWallMillis()
+	case <-timer.C:
+		return 0, false
+	}
+}
+
+// LastStoppedOutputPath is the path seen on a STOPPED event since the latest OUTPUT_STARTED.
+func (e *Events) LastStoppedOutputPath() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastStopped
+}
+
+// Reset clears the per-recording state, so a fresh recording can't read a stale start or path.
+func (e *Events) Reset() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.hasConfirmed = false
+	e.confirmedAt = 0
+	e.lastStopped = ""
+	e.confirm = nil
+}

@@ -1,0 +1,85 @@
+package obs
+
+import (
+	"errors"
+	"time"
+)
+
+// errTimeout means OBS didn't answer within the caller's budget. It's a real answer for this layer:
+// the render probe reads it as a refusal and the scene setup must not read it as a verdict.
+var errTimeout = errors.New("OBS did not respond in time")
+
+// errConnectionLost means the websocket went away while a request was waiting.
+var errConnectionLost = errors.New("the connection to OBS was lost")
+
+// rejectedError means OBS answered and said no.
+type rejectedError struct{ message string }
+
+func (e *rejectedError) Error() string { return e.message }
+
+func isRejected(err error) bool {
+	var rejected *rejectedError
+	return errors.As(err, &rejected)
+}
+
+// versionInfo is what GetVersion reports.
+type versionInfo struct {
+	RPCVersion       int
+	OBSVersion       string
+	WebSocketVersion string
+}
+
+// inputInfo is one entry of GetInputList.
+type inputInfo struct {
+	Name string
+	Kind string
+}
+
+// recordStatus is one GetRecordStatus answer.
+type recordStatus struct {
+	Active     bool
+	DurationMs int64
+	Bytes      int64
+}
+
+// canvasFit is the bounds transform that fits a source to the canvas.
+type canvasFit struct {
+	BoundsWidth  float64
+	BoundsHeight float64
+}
+
+// client is what this package needs from obs-websocket. Every call carries its own time budget,
+// because the calls made under the state machine's lock have to fail in a second while the rest may
+// take five.
+type client interface {
+	GetVersion(timeout time.Duration) (versionInfo, error)
+	GetCurrentProgramScene(timeout time.Duration) (string, error)
+	GetSceneList(timeout time.Duration) ([]string, error)
+	CreateScene(name string, timeout time.Duration) error
+	SetCurrentProgramScene(name string, timeout time.Duration) error
+	GetInputList(timeout time.Duration) ([]inputInfo, error)
+	CreateInput(scene, name, kind string, settings map[string]any, timeout time.Duration) error
+	RemoveInput(name string, timeout time.Duration) error
+	SetInputSettings(name string, settings map[string]any, timeout time.Duration) error
+	SetInputVolume(name string, multiplier float64, timeout time.Duration) error
+	SetInputMute(name string, muted bool, timeout time.Duration) error
+	GetInputMute(name string, timeout time.Duration) (bool, error)
+	GetSceneItemID(scene, source string, timeout time.Duration) (int, error)
+	FitSceneItemToCanvas(scene string, itemID int, fit canvasFit, timeout time.Duration) error
+	StartRecord(timeout time.Duration) error
+	StopRecord(timeout time.Duration) (string, error)
+	GetRecordStatus(timeout time.Duration) (recordStatus, error)
+	SaveSourceScreenshot(source, format, path string, width, height int, timeout time.Duration) error
+	Close()
+}
+
+// connectConfig says how to reach OBS and who to tell about what it does.
+type connectConfig struct {
+	Address       string
+	Password      string
+	OnRecordState func(outputState, outputPath string)
+	OnLost        func()
+}
+
+// dialFunc opens an identified connection, or fails. It never blocks long.
+type dialFunc func(connectConfig) (client, error)
