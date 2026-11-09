@@ -1,0 +1,219 @@
+// Package shell is the desktop half of the app: the Wails application, the system tray, toasts and
+// the window's lifecycle. Only this package and cmd/dotarec may import Wails, so the core keeps
+// building without it and the window can still move into its own process if it ever has to.
+package shell
+
+import (
+	"io/fs"
+	"log/slog"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
+	"github.com/wailsapp/wails/v3/pkg/services/notifications"
+
+	"github.com/raorbit/dota-recorder-go/internal/appinfo"
+	"github.com/raorbit/dota-recorder-go/internal/procs"
+)
+
+// HiddenFlag starts the app in the tray with no window. The launch-at-login entry passes it.
+const HiddenFlag = "--hidden"
+
+// windowClass names the app's Win32 windows. scripts/spike-gate.ps1 finds the tray by it.
+const windowClass = "DotarecGoWindow"
+
+const (
+	// memoryReleaseDelay gives WebView2's teardown time to finish before memory is handed back.
+	memoryReleaseDelay = 2 * time.Second
+
+	// startupSettleDelay outlasts the first run of a just-written exe (a fresh install or update),
+	// when Windows maps about 50 MB of extra pages in during the first seconds and leaves them there.
+	startupSettleDelay = 10 * time.Second
+)
+
+// debugBrowserArgs is empty except in `task dev` and `task build:debug`, which set it at link time
+// to open a WebView2 debugging port. Wails blanks WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS, so the
+// environment can't do it.
+var debugBrowserArgs string
+
+// Config is what the shell needs from main.
+type Config struct {
+	// Hidden starts in the tray without opening the window.
+	Hidden bool
+	// BridgeToken is handed to the renderer through the Host binding.
+	BridgeToken string
+	// Assets is the built frontend.
+	Assets fs.FS
+	// Icon is the tray icon, in .ico format.
+	Icon []byte
+	// WebviewDataDir is the WebView2 user data folder.
+	WebviewDataDir string
+	Logger         *slog.Logger
+	// WailsLogger receives the framework's own log lines.
+	WailsLogger *slog.Logger
+	// OnShutdown runs while the app is quitting, before the process exits.
+	OnShutdown func()
+}
+
+// Shell owns the Wails application.
+type Shell struct {
+	app      *application.App
+	notifier *notifications.NotificationService
+	icon     []byte
+	hidden   bool
+	log      *slog.Logger
+
+	quitting atomic.Bool
+
+	mu            sync.Mutex
+	window        *application.WebviewWindow // nil whenever no window exists
+	trayHintShown bool
+}
+
+// New builds the application. It takes the single-instance lock, so a second launch signals the
+// first and exits inside this call: main must not claim any ports before it.
+func New(cfg Config) *Shell {
+	s := &Shell{
+		notifier: notifications.New(),
+		icon:     cfg.Icon,
+		hidden:   cfg.Hidden,
+		log:      cfg.Logger,
+	}
+	s.app = application.New(application.Options{
+		Name:   appinfo.ProductName,
+		Logger: cfg.WailsLogger,
+		Assets: application.AssetOptions{Handler: application.AssetFileServerFS(cfg.Assets)},
+		Services: []application.Service{
+			application.NewService(&Host{token: cfg.BridgeToken, log: cfg.Logger}),
+			application.NewService(s.notifier),
+		},
+		SingleInstance: &application.SingleInstanceOptions{
+			UniqueID:               appinfo.UniqueID,
+			OnSecondInstanceLaunch: s.onSecondInstance,
+		},
+		Windows: application.WindowsOptions{
+			WndClass: windowClass,
+			// Closing the last window must not quit: the app's job is to keep running in the tray.
+			DisableQuitOnLastWindowClosed: true,
+			WebviewUserDataPath:           cfg.WebviewDataDir,
+			AdditionalBrowserArgs:         strings.Fields(debugBrowserArgs),
+		},
+		OnShutdown: cfg.OnShutdown,
+	})
+	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
+	return s
+}
+
+// Run blocks until the app quits.
+func (s *Shell) Run() error {
+	return s.app.Run()
+}
+
+func (s *Shell) onStarted(*application.ApplicationEvent) {
+	// The tray is built here rather than before Run so that SystemTray.New adds the icon before it
+	// returns, which is what makes the "tray ready" line below a true launch-to-tray timestamp.
+	tray := s.app.SystemTray.New()
+	tray.SetIcon(s.icon)
+	tray.SetTooltip(appinfo.ProductName)
+
+	menu := application.NewMenu()
+	menu.Add("Open").OnClick(func(*application.Context) { s.OpenWindow() })
+	menu.AddSeparator()
+	menu.Add("Quit").OnClick(func(*application.Context) { s.quit() })
+	tray.SetMenu(menu)
+
+	// Tray clicks arrive on the UI thread, and OpenWindow waits on that thread: it has to run elsewhere.
+	tray.OnClick(func() { go s.OpenWindow() })
+
+	s.log.Info("shell: tray ready")
+	if !s.hidden {
+		s.OpenWindow()
+	}
+	time.AfterFunc(startupSettleDelay, s.releaseMemoryIfIdle)
+}
+
+func (s *Shell) onSecondInstance(data application.SecondInstanceData) {
+	if slices.Contains(data.Args, HiddenFlag) {
+		return
+	}
+	s.OpenWindow()
+}
+
+// OpenWindow brings the window to the front, creating it if none exists. Call it off the UI thread.
+func (s *Shell) OpenWindow() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.window != nil {
+		if s.window.IsMinimised() {
+			s.window.UnMinimise()
+		}
+		s.window.Show()
+		s.window.Focus()
+		return
+	}
+	window := s.app.Window.NewWithOptions(application.WebviewWindowOptions{
+		Name:                       "main",
+		Title:                      appinfo.ProductName,
+		Width:                      1280,
+		Height:                     820,
+		MinWidth:                   1024,
+		MinHeight:                  640,
+		BackgroundColour:           application.NewRGB(0x0e, 0x0f, 0x12),
+		DefaultContextMenuDisabled: true,
+		URL:                        "/",
+	})
+	window.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) { s.onWindowClosing(window) })
+	s.window = window
+}
+
+// onWindowClosing forgets the window. Wails destroys a window on close and tears down its WebView2
+// controller with it, so the tray's next click builds a fresh one and nothing Chromium stays alive
+// in between. That is the whole point of the idle footprint, and why the memory the window left
+// behind is handed back shortly afterwards.
+func (s *Shell) onWindowClosing(window *application.WebviewWindow) {
+	s.mu.Lock()
+	if s.window == window {
+		s.window = nil
+	}
+	showHint := !s.trayHintShown && !s.quitting.Load()
+	s.trayHintShown = s.trayHintShown || showHint
+	s.mu.Unlock()
+
+	if showHint {
+		s.showTrayHint()
+	}
+	time.AfterFunc(memoryReleaseDelay, s.releaseMemoryIfIdle)
+}
+
+func (s *Shell) releaseMemoryIfIdle() {
+	s.mu.Lock()
+	windowOpen := s.window != nil
+	s.mu.Unlock()
+	if windowOpen {
+		return
+	}
+	if err := procs.ReleaseMemory(); err != nil {
+		s.log.Warn("shell: could not release memory", "err", err)
+	}
+}
+
+// showTrayHint tells the user, once per run, that closing the window didn't quit the app.
+func (s *Shell) showTrayHint() {
+	err := s.notifier.SendNotification(notifications.NotificationOptions{
+		ID:    "tray-hint",
+		Title: "Still running in the tray",
+		Body:  appinfo.ProductName + " keeps running in the tray. Right-click its icon to quit.",
+	})
+	if err != nil {
+		s.log.Warn("shell: could not show the tray hint", "err", err)
+	}
+}
+
+func (s *Shell) quit() {
+	s.quitting.Store(true)
+	s.app.Quit()
+}
