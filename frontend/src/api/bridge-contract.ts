@@ -1,12 +1,10 @@
-// Contract for the contextBridge surface the Electron preload exposes to the
-// renderer. A pure type with NO electron/node imports, so it can be referenced
-// type-only by both the preload (producer) and the renderer's window typing
-// (consumer) without dragging main-process code into the browser bundle.
+// Contract for window.dotarec, the host surface the shell exposes to the renderer
+// (implemented in wails-bridge.ts over the Go bindings). A pure type, so the
+// renderer's window typing can reference it without pulling in the runtime.
 
-// Snapshot of the app-update lifecycle the main process pushes to the renderer.
+// Snapshot of the app-update lifecycle the shell pushes to the renderer.
 // `status` drives the update UI; the other fields populate as the flow advances.
-// Shared verbatim by the main-process UpdateController (its own state) and the
-// renderer store, so the wire shape can never drift between producer and consumer.
+// internal/shell's UpdateState mirrors this shape.
 export interface UpdateState {
   readonly status:
     | 'idle'
@@ -36,23 +34,21 @@ export interface DotaRecBridge {
   readonly healthUrl: string;
   readonly wsUrl: string;
   // Per-launch shared secret the renderer must send on every bridge request (REST
-  // header / WS query param). Empty string when running outside Electron (plain
-  // browser dev), in which case the core also runs with auth disabled.
+  // header / WS query param).
   readonly bridgeToken: string;
-  // Opens the native folder picker (main process) and resolves the chosen path,
-  // or null if the user cancelled. Used by the recording output-folder Browse button.
+  // Opens the native folder picker and resolves the chosen path, or null if the user
+  // cancelled. Used by the recording output-folder Browse button.
   readonly selectFolder: () => Promise<string | null>;
-  // App-level (OS) prefs the main process owns. Launch-at-login starts the app hidden
-  // in the tray when you sign in to Windows. Both resolve the effective value the main
-  // process applied (so the UI stays in sync with the OS).
+  // App-level (OS) prefs the shell owns. Launch-at-login starts the app hidden in the
+  // tray when you sign in to Windows. Both resolve the effective value the shell
+  // applied (so the UI stays in sync with the OS).
   readonly getLaunchAtLogin: () => Promise<boolean>;
   readonly setLaunchAtLogin: (value: boolean) => Promise<boolean>;
   // Reveals a file in the OS file manager (Explorer), selecting it. Backs the recording
-  // right-click "Reveal in folder" action. A blank/missing path is a no-op. The renderer
-  // is sandboxed and has no shell access, so this round-trips to the main process.
+  // right-click "Reveal in folder" action. A blank/missing path is a no-op.
   readonly revealPath: (path: string) => Promise<void>;
-  // App-update pref the main process owns: gates whether electron-updater downloads
-  // in the background. Both resolve the effective value the main process stored.
+  // App-update pref the shell owns: gates whether updates download in the background.
+  // Both resolve the effective value the shell stored.
   readonly getAutoUpdate: () => Promise<boolean>;
   readonly setAutoUpdate: (value: boolean) => Promise<boolean>;
   // Update lifecycle. getUpdateState returns the current snapshot; checkForUpdates
@@ -62,10 +58,10 @@ export interface DotaRecBridge {
   readonly getUpdateState: () => Promise<UpdateState>;
   readonly checkForUpdates: () => Promise<UpdateState>;
   readonly installUpdateNow: () => Promise<void>;
-  // Main → renderer push of update-state transitions. Returns an unsubscribe fn for
-  // React effect cleanup (ipcRenderer.on otherwise leaks a listener per remount).
+  // Shell → renderer push of update-state transitions. Returns an unsubscribe fn for
+  // React effect cleanup.
   readonly onUpdateState: (cb: (state: UpdateState) => void) => () => void;
-  // Opens the GitHub release-notes page for a version in the OS browser. The main
-  // process constructs the URL itself, preserving the window's navigation lockdown.
+  // Opens the GitHub release-notes page for a version in the OS browser. The shell
+  // constructs the URL itself, preserving the window's navigation lockdown.
   readonly openReleaseNotes: (version?: string) => Promise<void>;
 }

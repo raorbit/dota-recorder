@@ -1,8 +1,8 @@
 // Minimal typed client for the local core bridge: REST over fetch plus a
 // WebSocket client with exponential-backoff reconnect.
 //
-// Endpoints resolve from the preload-exposed bridge when present (packaged /
-// Electron), falling back to the known loopback defaults (dev / browser).
+// Endpoints resolve from window.dotarec when present (the app's window), falling
+// back to the known loopback defaults (a plain browser).
 const DEFAULT_BRIDGE_BASE = 'http://127.0.0.1:3324';
 const DEFAULT_WS_URL = 'ws://127.0.0.1:3324/ws';
 
@@ -10,10 +10,10 @@ function bridgeBase(): string {
   return window.dotarec?.bridgeBase ?? DEFAULT_BRIDGE_BASE;
 }
 
-// The bridge requires a per-launch shared secret (see the core's BridgeAuthFilter).
-// The preload injects it as `bridgeToken`; REST calls send it as a header and the
-// WebSocket handshake carries it as a query param (handshakes can't set headers).
-// Absent outside Electron (plain browser dev), where the core runs auth-disabled.
+// The bridge requires a per-launch shared secret (see internal/bridge). window.dotarec
+// carries it as `bridgeToken`; REST calls send it as a header and the WebSocket
+// handshake carries it as a query param (handshakes can't set headers). A plain
+// browser has no token, so the bridge refuses it.
 const TOKEN_HEADER = 'X-Dotarec-Token';
 
 function authHeaders(): Record<string, string> {
@@ -31,8 +31,7 @@ function wsUrl(): string {
 // Points at the authed loopback streaming endpoint (GET /matches/{id}/video/stream),
 // which serves the VOD bytes with HTTP Range support. A <video> element can't send
 // the X-Dotarec-Token header, so — exactly like wsUrl() — the token rides the query
-// string (BridgeAuthFilter accepts ?token= on any gated path). Absent outside
-// Electron (browser dev), where the core runs auth-disabled.
+// string (the bridge accepts ?token= on any path).
 export function videoStreamUrl(id: number): string {
   const base = `${bridgeBase()}/matches/${id}/video/stream`;
   const token = window.dotarec?.bridgeToken;
@@ -41,7 +40,7 @@ export function videoStreamUrl(id: number): string {
 
 // Playback URL for a generated clip's .mp4 (GET /clips/{id}/video/stream). Mirrors
 // videoStreamUrl(): a <video> element can't carry the X-Dotarec-Token header, so the
-// token rides the query string (BridgeAuthFilter accepts ?token= on any gated path).
+// token rides the query string (the bridge accepts ?token= on any path).
 export function clipStreamUrl(clipId: number): string {
   const base = `${bridgeBase()}/clips/${clipId}/video/stream`;
   const token = window.dotarec?.bridgeToken;
@@ -50,9 +49,9 @@ export function clipStreamUrl(clipId: number): string {
 
 // Thumbnail image URL for a clip (GET /clips/{id}/thumb). Mirrors clipStreamUrl():
 // an <img src> can't carry the X-Dotarec-Token header, so the token rides the
-// ?token= query param (BridgeAuthFilter accepts it on any gated path). The endpoint
-// 404s when the thumbnail isn't rendered yet / the file is gone, so callers should
-// render it through an <img onError> fallback. Absent token outside Electron.
+// ?token= query param (the bridge accepts it on any path). The endpoint 404s when
+// the thumbnail isn't rendered yet / the file is gone, so callers should render it
+// through an <img onError> fallback.
 export function clipThumbUrl(clipId: number): string {
   const base = `${bridgeBase()}/clips/${clipId}/thumb`;
   const token = window.dotarec?.bridgeToken;
