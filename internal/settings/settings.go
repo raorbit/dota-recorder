@@ -214,6 +214,16 @@ func ensureBuiltinRow(sources []AudioSource, id, kind, label string) []AudioSour
 	return append(sources, AudioSource{ID: id, Kind: kind, Target: "default", Label: label, Volume: 100, Muted: true})
 }
 
+// NormalizePath is the canonical form used to compare storage paths: absolute, cleaned and lowercase,
+// because Windows paths are case-insensitive.
+func NormalizePath(path string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		absolute = filepath.Clean(path)
+	}
+	return strings.ToLower(absolute)
+}
+
 // newID returns a random RFC 4122 version 4 UUID.
 func newID() string {
 	var b [16]byte

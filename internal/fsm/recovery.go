@@ -1,0 +1,613 @@
+package fsm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/store"
+)
+
+const (
+	// linkWindowGraceMS is the slack on a session's bounds when linking its file by modification time.
+	linkWindowGraceMS = 5 * 60_000
+
+	// quiescenceMS guards orphan adoption. Recovery runs alongside GSI ingest and the OBS loop, so a
+	// recording can arm mid-scan, and OBS reveals the path only at stop, which makes that live file
+	// look unreferenced. A file being written has a fresh modification time and a real orphan doesn't.
+	quiescenceMS = 2 * 60_000
+)
+
+// recorderBasename matches what this recorder writes, the only names the orphan scan may adopt. OBS's
+// default %CCYY-%MM-%DD %hh-%mm-%ss, with " (N)" on a collision; the archiver's "<matchId>-" prefix;
+// and the clip renderer's names. Anything else is the user's own file, and adopting it would hand it
+// to retention's oldest-first delete.
+var recorderBasename = regexp.MustCompile(
+	`^(?:(?:\d+-)?\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}(?: \(\d+\))?\.(?:mp4|mkv|mov)|(?:clip-\d+-)?\d+-clip-\d+\.mp4)$`)
+
+// recordingExtensions covers every container RecFormat2 can produce. It's a fixed list rather than
+// the current setting, because the format may have changed since a crashed recording was written.
+var recordingExtensions = []string{".mp4", ".mkv", ".mov"}
+
+func hasRecorderProvenance(name string) bool {
+	return recorderBasename.MatchString(name)
+}
+
+func isRecordingFile(name string) bool {
+	lower := strings.ToLower(name)
+	for _, extension := range recordingExtensions {
+		if strings.HasSuffix(lower, extension) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecoveryOptions wires a Recovery.
+type RecoveryOptions struct {
+	Store    *store.Store
+	Settings *settings.Store
+	Lock     sync.Locker // the storage maintenance lock shared with the retention passes
+	Now      func() int64
+	Logger   *slog.Logger
+}
+
+// Recovery reconciles what a crash left behind, at startup: every journaled recording becomes a match
+// row, and stray recording files are adopted or re-linked.
+type Recovery struct {
+	store    *store.Store
+	settings *settings.Store
+	lock     sync.Locker
+	now      func() int64
+	log      *slog.Logger
+
+	// bootWallMs is taken before GSI ingest or OBS can arm a recording. A file last modified at or
+	// after it was written by this boot, so it can't belong to a pre-crash journal row.
+	bootWallMs int64
+}
+
+// NewRecovery returns a Recovery. Build it before the GSI listener opens.
+func NewRecovery(opts RecoveryOptions) *Recovery {
+	return &Recovery{
+		store:      opts.Store,
+		settings:   opts.Settings,
+		lock:       opts.Lock,
+		now:        opts.Now,
+		log:        opts.Logger,
+		bootWallMs: opts.Now(),
+	}
+}
+
+// Run reconciles the journal and then the recording folders. It holds the maintenance lock throughout,
+// or a mid-move archive copy, not yet in any row, would read as unreferenced residue and be deleted
+// just before the row is repointed at it.
+func (r *Recovery) Run(ctx context.Context) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+
+	unfinished, err := r.store.FindUnfinished(ctx)
+	if err != nil {
+		r.log.Error("fsm: could not read the recording journal", "err", err)
+		return
+	}
+	if len(unfinished) > 0 {
+		r.log.Warn("fsm: recovering unfinished recording sessions", "count", len(unfinished))
+	}
+	for _, session := range unfinished {
+		if err := r.recover(ctx, session); err != nil {
+			r.log.Error("fsm: could not recover a recording session", "session", session.SessionID, "err", err)
+		}
+	}
+	r.reconcileOrphanVods(ctx)
+}
+
+func (r *Recovery) recover(ctx context.Context, session store.Session) error {
+	events, err := r.store.FindEvents(ctx, session.SessionID)
+	if err != nil {
+		return err
+	}
+	recoveredAt := r.now()
+	// From the confirmed start to the last journal update.
+	elapsedMs := max(0, session.UpdatedAt-session.RecordConfirmedWallMs)
+	durationS := int(elapsedMs / 1000)
+	// Only the stored duration is floored, as in finalize.
+	durationClampS := float64(elapsedMs) / 1000
+
+	videoPath := session.VideoPath
+	if strings.TrimSpace(videoPath) == "" {
+		// OBS reveals the path only on StopRecord, so a crash leaves none. Claim the leftover file for
+		// this match rather than letting the orphan scan import it as a detached row.
+		videoPath = r.linkOrphanVideo(ctx, session)
+	}
+	fileSize := fileSizeOrNil(videoPath, r.log)
+
+	updatedAt := session.UpdatedAt
+	started := session.RecordStartedWallMs
+	return r.store.InTx(ctx, func(tx *store.Tx) error {
+		// Its own row even when the Dota match already has one: finalize deletes a journal in the same
+		// transaction as its insert, so a stranded one always holds footage no other row does.
+		matchID, err := tx.InsertMatch(ctx, store.NewMatch{
+			DotaMatchID:         session.DotaMatchID,
+			RecordKind:          "match",
+			EnrichmentState:     "pending",
+			Hero:                session.Hero,
+			Kills:               session.Kills,
+			Deaths:              session.Deaths,
+			Assists:             session.Assists,
+			DurationS:           &durationS,
+			PlayedAt:            &updatedAt,
+			VideoPath:           videoPath,
+			ThumbPath:           session.ThumbPath,
+			FileSizeBytes:       fileSize,
+			CreatedAt:           recoveredAt,
+			RecordStartedWallMs: &started,
+		})
+		if err != nil {
+			return err
+		}
+		if err := r.recoverMarkers(ctx, tx, matchID, events, durationClampS); err != nil {
+			return err
+		}
+		if err := recoverPauses(ctx, tx, matchID, events, session.UpdatedAt); err != nil {
+			return err
+		}
+		if _, err := tx.DeleteSession(ctx, session.SessionID); err != nil {
+			return err
+		}
+		r.log.Info("fsm: recovered a recording session", "session", session.SessionID, "match_row", matchID, "events", len(events))
+		return nil
+	})
+}
+
+func (r *Recovery) recoverMarkers(ctx context.Context, tx *store.Tx, matchID int64, events []store.EventRow, durationClampS float64) error {
+	for _, event := range events {
+		if event.Type != "marker" {
+			continue
+		}
+		marker, ok := r.parseMarker(event)
+		if !ok || strings.TrimSpace(marker.Type) == "" {
+			continue
+		}
+		offset := max(0, min(marker.VideoOffsetS, durationClampS))
+		if _, err := tx.InsertMarker(ctx, matchID, marker.Type, offset, marker.GameClock, marker.Label, marker.Source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recoverPauses(ctx context.Context, tx *store.Tx, matchID int64, events []store.EventRow, fallbackEndWall int64) error {
+	var openStart *int64
+	for _, event := range events {
+		switch {
+		case event.Type == "pause_open":
+			start := event.WallMs
+			openStart = &start
+		case event.Type == "pause_close" && openStart != nil:
+			end := max(*openStart, event.WallMs)
+			if _, err := tx.InsertPause(ctx, matchID, *openStart, &end); err != nil {
+				return err
+			}
+			openStart = nil
+		}
+	}
+	if openStart != nil {
+		end := max(*openStart, fallbackEndWall)
+		if _, err := tx.InsertPause(ctx, matchID, *openStart, &end); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parseMarker reads a journaled marker field by field, because an absent gameClock falls back to the
+// journal event's own clock rather than becoming null, and a missing offset defaults to zero.
+func (r *Recovery) parseMarker(event store.EventRow) (PendingMarker, bool) {
+	if strings.TrimSpace(event.PayloadJSON) == "" {
+		return PendingMarker{}, false
+	}
+	decoder := json.NewDecoder(strings.NewReader(event.PayloadJSON))
+	decoder.UseNumber()
+	var node map[string]any
+	if err := decoder.Decode(&node); err != nil {
+		r.log.Warn("fsm: skipping a malformed journaled marker", "event", event.ID, "err", err)
+		return PendingMarker{}, false
+	}
+	marker := PendingMarker{
+		Type:         asText(node["type"]),
+		VideoOffsetS: asFloat(node["videoOffsetS"]),
+		GameClock:    event.GameClock,
+		Label:        asText(node["label"]),
+		Source:       asText(node["source"]),
+	}
+	if value, present := node["gameClock"]; present && value != nil {
+		clock := int(asFloat(value))
+		marker.GameClock = &clock
+	}
+	return marker, true
+}
+
+func asText(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case json.Number:
+		return v.String()
+	case bool:
+		return strconv.FormatBool(v)
+	}
+	return ""
+}
+
+func asFloat(value any) float64 {
+	switch v := value.(type) {
+	case json.Number:
+		parsed, _ := v.Float64()
+		return parsed
+	case string:
+		parsed, _ := strconv.ParseFloat(v, 64)
+		return parsed
+	}
+	return 0
+}
+
+func (r *Recovery) reconcileOrphanVods(ctx context.Context) {
+	referenced, err := r.referencedVideoPaths(ctx)
+	if err != nil {
+		r.log.Warn("fsm: could not list referenced recordings, skipping the orphan scan", "err", err)
+		return
+	}
+	// Active drive: an unreferenced recording is a crash that lost its journaled path. Its OBS name
+	// carries no match id, so it's adopted as a standalone row.
+	r.scanOrphans(r.settings.Get().VideoDir, referenced, func(path string) { r.importOrphanVod(ctx, path) })
+	// Archive drives: an unreferenced recording is the residue of an interrupted move, and its
+	// "<matchId>-" name recovers the original row rather than splitting off a duplicate.
+	for _, location := range r.settings.Get().StorageLocations {
+		if strings.TrimSpace(location.Path) == "" {
+			continue
+		}
+		r.scanOrphans(location.Path, referenced, func(path string) { r.recoverArchiveLeftover(ctx, path) })
+	}
+}
+
+// scanOrphans hands each unreferenced recording file in dir to handler. A missing or unplugged drive
+// must never abort startup, or stop the other drives being scanned.
+func (r *Recovery) scanOrphans(dir string, referenced map[string]struct{}, handler func(string)) {
+	if strings.TrimSpace(dir) == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			r.log.Warn("fsm: could not scan for orphan recordings", "dir", dir, "err", err)
+		}
+		return
+	}
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if !isRegularFile(path) || !isRecordingFile(entry.Name()) {
+			continue
+		}
+		if _, known := referenced[settings.NormalizePath(path)]; known {
+			continue
+		}
+		handler(path)
+	}
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func (r *Recovery) referencedVideoPaths(ctx context.Context) (map[string]struct{}, error) {
+	referenced := map[string]struct{}{}
+	add := func(path string) {
+		if strings.TrimSpace(path) != "" {
+			referenced[settings.NormalizePath(path)] = struct{}{}
+		}
+	}
+	matches, err := r.store.FindAllMatches(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, match := range matches {
+		add(match.VideoPath)
+	}
+	sessions, err := r.store.FindUnfinished(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, session := range sessions {
+		add(session.VideoPath)
+	}
+	// An archived clip sits in the archive root beside match recordings. Without this it would be
+	// adopted as a bogus match and retention could delete it out from under its clip row.
+	clips, err := r.store.FindAllClips(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, clip := range clips {
+		add(clip.VideoPath)
+	}
+	return referenced, nil
+}
+
+// recoverArchiveLeftover handles an unreferenced file on an archive drive: re-link it if its row lost
+// its file, delete it if the row is intact and this is provably the same bytes, and otherwise fall
+// back to the provenance-gated import.
+func (r *Recovery) recoverArchiveLeftover(ctx context.Context, path string) {
+	name := filepath.Base(path)
+	if clipID, ok := leadingClipID(name); ok && r.recoverArchivedClipLeftover(ctx, path, clipID) {
+		return
+	}
+	if matchID, ok := leadingMatchID(name); ok {
+		row, err := r.store.FindMatch(ctx, matchID)
+		if err == nil {
+			if r.settleMatchLeftover(ctx, path, matchID, row) {
+				return
+			}
+		} else if err != store.ErrNotFound {
+			r.log.Warn("fsm: could not look up an archive leftover's match", "path", path, "err", err)
+			return
+		}
+	}
+	r.importOrphanVod(ctx, path)
+}
+
+// settleMatchLeftover reports whether it fully handled the file.
+func (r *Recovery) settleMatchLeftover(ctx context.Context, path string, matchID int64, row store.Match) bool {
+	prefix := strconv.FormatInt(matchID, 10) + "-"
+	owner := "match " + strconv.FormatInt(matchID, 10)
+	if videoFileMissing(row.VideoPath) {
+		// Only what is provably its own relocated copy. A bare numeric prefix would let a user-placed
+		// "12-family.mp4" become match 12's video and so become deletable.
+		if !r.isAttributableToLostVideo(path, prefix, row.VideoPath, row.FileSizeBytes, owner) {
+			r.log.Warn("fsm: an archive file shares a match's id prefix but isn't its missing video; not re-linking", "path", path, "match", matchID)
+			return false
+		}
+		thumb := recoverArchivedThumb(filepath.Dir(path), prefix, row.ThumbPath)
+		if _, err := r.store.UpdateVideoPath(ctx, matchID, path, thumb); err != nil {
+			r.log.Warn("fsm: could not re-link an archive recording", "path", path, "match", matchID, "err", err)
+			return true
+		}
+		r.log.Warn("fsm: re-linked a stranded archive recording (interrupted move)", "path", path, "match", matchID)
+		return true
+	}
+	if !r.isGenuineMoveResidue(path, prefix, row.VideoPath, owner) {
+		r.log.Warn("fsm: an archive file shares a match's id prefix but isn't its move residue; not deleting", "path", path, "match", matchID)
+		return false
+	}
+	r.deleteQuietly(path)
+	r.log.Warn("fsm: removed a redundant archive move leftover", "path", path, "match", matchID)
+	return true
+}
+
+// recoverArchivedClipLeftover is the clip equivalent, and reports whether it fully handled the file.
+func (r *Recovery) recoverArchivedClipLeftover(ctx context.Context, path string, clipID int64) bool {
+	row, err := r.store.FindClip(ctx, clipID)
+	if err == store.ErrNotFound {
+		return false
+	}
+	if err != nil {
+		r.log.Warn("fsm: could not look up an archive leftover's clip", "path", path, "err", err)
+		return false
+	}
+	prefix := fmt.Sprintf("clip-%d-", clipID)
+	owner := fmt.Sprintf("clip %d", clipID)
+	if videoFileMissing(row.VideoPath) {
+		if !r.isAttributableToLostVideo(path, prefix, row.VideoPath, row.FileSizeBytes, owner) {
+			r.log.Warn("fsm: an archive file shares a clip's id prefix but isn't its missing video; not re-linking", "path", path, "clip", clipID)
+			return false
+		}
+		thumb := recoverArchivedThumb(filepath.Dir(path), prefix, row.ThumbPath)
+		if err := r.store.UpdateClipVideoPath(ctx, clipID, path, thumb); err != nil {
+			r.log.Warn("fsm: could not re-link an archive clip", "path", path, "clip", clipID, "err", err)
+			return true
+		}
+		r.log.Warn("fsm: re-linked a stranded archive clip (interrupted move)", "path", path, "clip", clipID)
+		return true
+	}
+	if r.isGenuineMoveResidue(path, prefix, row.VideoPath, owner) {
+		r.deleteQuietly(path)
+		r.log.Warn("fsm: removed a redundant archive clip leftover", "path", path, "clip", clipID)
+		return true
+	}
+	r.log.Warn("fsm: an archive file shares a clip's id prefix but isn't its move residue; importing rather than deleting", "path", path, "clip", clipID)
+	return false
+}
+
+// isGenuineMoveResidue requires both of what the archiver guarantees: it named the file
+// <prefix><original name>, and a copy's size equals its source's. A coincidental prefix collision
+// fails one and is left alone rather than destroyed.
+func (r *Recovery) isGenuineMoveResidue(path, prefix, rowVideoPath, owner string) bool {
+	remainder, ok := leftoverRemainder(filepath.Base(path), prefix)
+	if !ok || strings.TrimSpace(rowVideoPath) == "" || remainder != filepath.Base(rowVideoPath) {
+		return false
+	}
+	leftover, err := os.Stat(path)
+	if err == nil {
+		var source os.FileInfo
+		if source, err = os.Stat(rowVideoPath); err == nil {
+			return leftover.Size() == source.Size()
+		}
+	}
+	r.log.Warn("fsm: could not compare an archive leftover's size", "path", path, "owner", owner, "err", err)
+	return false
+}
+
+// isAttributableToLostVideo is the re-link version: the row's file is gone, so its stored fields
+// stand in for it. A row with no recorded name can never attribute a file.
+func (r *Recovery) isAttributableToLostVideo(path, prefix, rowVideoPath string, storedSize *int64, owner string) bool {
+	remainder, ok := leftoverRemainder(filepath.Base(path), prefix)
+	if !ok || strings.TrimSpace(rowVideoPath) == "" || remainder != filepath.Base(rowVideoPath) {
+		return false
+	}
+	if storedSize == nil {
+		return true // the basename match is the best attribution left
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		r.log.Warn("fsm: could not stat an archive leftover", "path", path, "owner", owner, "err", err)
+		return false
+	}
+	return info.Size() == *storedSize
+}
+
+func leftoverRemainder(name, prefix string) (string, bool) {
+	if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
+		return "", false
+	}
+	return name[len(prefix):], true
+}
+
+// leadingClipID parses the archiver's clip-<clipId>-... name.
+func leadingClipID(name string) (int64, bool) {
+	const prefix = "clip-"
+	if !strings.HasPrefix(name, prefix) {
+		return 0, false
+	}
+	return leadingNumber(name[len(prefix):])
+}
+
+// leadingMatchID parses the archiver's <matchId>-... prefix. It's only called for files under archive
+// dirs, so an OBS name's leading year can't misfire.
+func leadingMatchID(name string) (int64, bool) {
+	return leadingNumber(name)
+}
+
+func leadingNumber(name string) (int64, bool) {
+	dash := strings.IndexByte(name, '-')
+	if dash <= 0 || dash == len(name)-1 {
+		return 0, false
+	}
+	for i := range dash {
+		if name[i] < '0' || name[i] > '9' {
+			return 0, false
+		}
+	}
+	id, err := strconv.ParseInt(name[:dash], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+func videoFileMissing(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return true
+	}
+	_, err := os.Stat(path)
+	return err != nil
+}
+
+// recoverArchivedThumb finds the thumbnail the archiver moved alongside a recording, or returns the
+// row's existing one so a re-link never blanks a thumbnail it couldn't improve on.
+func recoverArchivedThumb(archiveDir, prefix, fallback string) string {
+	thumbs := filepath.Join(archiveDir, "thumbs")
+	entries, err := os.ReadDir(thumbs)
+	if err != nil {
+		return fallback
+	}
+	// ReadDir sorts by name, so a same-owner multiple match resolves deterministically.
+	for _, entry := range entries {
+		path := filepath.Join(thumbs, entry.Name())
+		if strings.HasPrefix(entry.Name(), prefix) && isRegularFile(path) {
+			return path
+		}
+	}
+	return fallback
+}
+
+func (r *Recovery) deleteQuietly(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		r.log.Warn("fsm: could not delete an archive move leftover", "path", path, "err", err)
+	}
+}
+
+// linkOrphanVideo finds the leftover for a session that crashed before its path was journaled: the
+// newest unreferenced recording modified within the session's window. Only one file is ever in flight,
+// so the match is unambiguous.
+func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) string {
+	videoDir := r.settings.Get().VideoDir
+	entries, err := os.ReadDir(videoDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			r.log.Warn("fsm: could not link an orphan recording", "session", session.SessionID, "err", err)
+		}
+		return ""
+	}
+	referenced, err := r.referencedVideoPaths(ctx)
+	if err != nil {
+		r.log.Warn("fsm: could not link an orphan recording", "session", session.SessionID, "err", err)
+		return ""
+	}
+	from := session.RecordStartedWallMs - linkWindowGraceMS
+	to := session.UpdatedAt + linkWindowGraceMS
+
+	var best string
+	var bestModified int64
+	for _, entry := range entries {
+		path := filepath.Join(videoDir, entry.Name())
+		if !isRecordingFile(entry.Name()) {
+			continue
+		}
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if _, known := referenced[settings.NormalizePath(path)]; known {
+			continue
+		}
+		modified := info.ModTime().UnixMilli()
+		if modified < from || modified > to || modified >= r.bootWallMs {
+			continue
+		}
+		if best == "" || modified > bestModified {
+			best, bestModified = path, modified
+		}
+	}
+	return best
+}
+
+func (r *Recovery) importOrphanVod(ctx context.Context, path string) {
+	if !hasRecorderProvenance(filepath.Base(path)) {
+		r.log.Debug("fsm: leaving an unreferenced file untouched (not a recorder-produced name)", "path", path)
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		r.log.Warn("fsm: could not import an orphan recording", "path", path, "err", err)
+		return
+	}
+	if info.Size() <= 0 {
+		return
+	}
+	playedAt := info.ModTime().UnixMilli()
+	if r.now()-playedAt < quiescenceMS {
+		r.log.Warn("fsm: skipping an orphan recording as too recent, it may be live", "path", path)
+		return
+	}
+	size := info.Size()
+	id, err := r.store.InsertMatch(ctx, store.NewMatch{
+		RecordKind:      "match",
+		EnrichmentState: "gsi_only",
+		PlayedAt:        &playedAt,
+		VideoPath:       path,
+		FileSizeBytes:   &size,
+		CreatedAt:       r.now(),
+	})
+	if err != nil {
+		r.log.Warn("fsm: could not import an orphan recording", "path", path, "err", err)
+		return
+	}
+	r.log.Warn("fsm: imported an orphan recording", "path", path, "match_row", id)
+}
