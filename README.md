@@ -22,14 +22,16 @@ OBS and ffmpeg carry over unchanged.
 
 ## Status
 
-**M0 — bootstrap and spike** (in progress). See [docs/M0-spike.md](docs/M0-spike.md) once the
-spike gate has run.
+**M0 — bootstrap and spike**: the gate passed ([results](docs/M0-spike.md)). Nothing records yet: the
+app is the tray, the window and a bridge that answers `/health`. M1 adds the record path.
 
 ## Layout
 
 ```
 cmd/dotarec/          main: wires core, tray and window (imports Wails)
 internal/shell/       tray, toasts, window lifecycle (imports Wails)
+internal/appinfo/     the app's identity: name, ports, data folders
+internal/logging/     log/slog into one capped file
 internal/bridge/      REST + WebSocket API on 127.0.0.1:3324, token filter, origin allow-list
 internal/gsi/         Game State Integration ingest on 127.0.0.1:3323
 internal/fsm/         match state machine, force-stop watchdog, journal, crash recovery
@@ -39,31 +41,37 @@ internal/clip/        ffmpeg clipper, rampage detector, clip queue
 internal/enrich/      OpenDota client and retry queue
 internal/retention/   sweeper, archiver, low-disk state
 internal/setup/       Steam discovery, GSI cfg installer, launch options
-internal/procs/       process enumeration, Job Object, taskkill fallback
+internal/procs/       memory release; process enumeration, Job Object, taskkill fallback
 frontend/             the React app (Vite, vitest, eslint, prettier)
 build/                Wails config, NSIS script with the firewall rule, icons
 tools/                fetch-obs, fetch-ffmpeg, fetch-hero-icons as `go run` programs
-scripts/              measure-footprint.ps1 (+ gsi-replay / verify-release, ported in M1 / M4)
+scripts/              measure-footprint.ps1, spike-gate.ps1 (+ gsi-replay / verify-release, ported in M1 / M4)
 docs/                 ARCHITECTURE.md, milestone notes, media
 ```
 
-Only `cmd/dotarec` and `internal/shell` import Wails; every other package builds and tests without
-it, so the two-process fallback (a window-only child) stays cheap if the one-process model ever
-has to go.
+So far only `appinfo`, `logging`, `bridge`, `gsi`, `procs` and `shell` exist; the rest arrive with
+their milestones. Only `cmd/dotarec` and `internal/shell` may import Wails (a test enforces it);
+every other package builds and tests without it, so the two-process fallback (a window-only child)
+stays cheap if the one-process model ever has to go.
 
 ## Building
 
 Requires Go 1.26+, Node 22+, [Task](https://taskfile.dev), [Wails v3](https://v3.wails.io)
-(`wails3`) and NSIS (for `task package`). cgo stays off everywhere: every dependency is pure Go,
-so `go build` needs no C toolchain and yields one static exe.
+(`wails3`) and NSIS (for `task package`). cgo stays off in the product: every dependency is pure Go,
+so `go build` needs no C toolchain and yields one static exe. The race detector is the exception;
+`task test` uses it when gcc is installed and says so when it isn't.
 
 ```sh
 task fetch     # OBS, ffmpeg and hero portraits (pinned versions, sha256-verified) into build/
 task dev       # Vite dev server + the app, with hot reload
-task test      # go test -race ./... + the frontend typecheck, vitest and eslint
+task test      # go vet, go test (-race with gcc) + the frontend typecheck, vitest and eslint
 task build     # bin/dotarec.exe with the frontend embedded
 task package   # the NSIS installer under bin/
 ```
+
+`task dev` and `task build:debug` open a WebView2 debugging port on 9333. After `task build`,
+`powershell -File scripts/spike-gate.ps1` re-runs the footprint and window-lifecycle checks, which is
+worth doing after a Wails upgrade.
 
 ## Coexistence with the installed 0.1.x
 

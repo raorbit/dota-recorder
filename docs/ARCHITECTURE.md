@@ -49,13 +49,17 @@ window-control bindings from 0.1.x are gone). Rules:
   (`DisableQuitOnLastWindowClosed`), because the app's job is to keep recording from the tray.
 - The toast for "still running in the tray" and the background notifications (orphaned recording,
   low disk) are owned by the always-alive process, never by the renderer.
+- Shortly after a close, and 10 s after startup, the process hands its idle memory back to Windows
+  (`procs.ReleaseMemory`). WebView2's client DLLs and the embedded frontend would otherwise stay
+  resident for hours with nothing reading them.
 
 ### Spike gate and the fallback
 
-M0 proves the one-process model before anything is built on it: closing the window must free every
-`msedgewebview2.exe` within a few seconds while the tray process keeps running, reopening must work
-repeatedly, a toast must show, the NSIS installer must install beside 0.1.x, and the idle process
-must stay under 30 MB. If WebView2 processes ever outlive the window in Wails v3, the fallback is a
+M0 proved the one-process model before anything was built on it ([results](M0-spike.md)): closing
+the window must free every `msedgewebview2.exe` within a few seconds while the tray process keeps
+running, reopening must work repeatedly, a toast must show, the NSIS installer must install beside
+0.1.x, and the idle process must stay under 30 MB. `scripts/spike-gate.ps1` re-runs those checks,
+which is worth doing after a Wails upgrade. If WebView2 processes ever outlive the window, the fallback is a
 window-only child (`cmd/dotarec-ui`) that the core spawns on demand and that exits on close. The
 core packages never import Wails so that fallback stays cheap: only `cmd/dotarec` and
 `internal/shell` may import it.
@@ -65,6 +69,8 @@ core packages never import Wails so that fallback stays cheap: only `cmd/dotarec
 ```
 cmd/dotarec/        main: wires core, tray and window              imports Wails
 internal/shell/     tray, toasts, window lifecycle, single instance imports Wails
+internal/appinfo/   the app's identity: name, ports, data folders
+internal/logging/   log/slog into one capped file
 internal/bridge/    REST + WS on 127.0.0.1:3324, token filter, origins, range streaming
 internal/gsi/       /gsi handler on 127.0.0.1:3323, token check, frame normalization
 internal/fsm/       match state machine, force-stop watchdog, journal, crash recovery
@@ -74,7 +80,7 @@ internal/clip/      ffmpeg clipper, rampage detector, clip queue
 internal/enrich/    OpenDota client and retry queue
 internal/retention/ sweeper, archiver, low-disk state, maintenance lock
 internal/setup/     Steam discovery (registry), GSI cfg installer, launch options
-internal/procs/     process enumeration, Job Object, taskkill fallback
+internal/procs/     memory release, process enumeration, Job Object, taskkill fallback
 ```
 
 Everything under `internal/` except `shell` builds and tests with plain `go test -race ./...` and
@@ -96,7 +102,7 @@ no desktop dependency.
 | Tray and toasts        | Electron Tray + Notification           | Wails v3 systray + notifications service                                                                 |
 | Updater                | electron-updater                       | own: GitHub release JSON, SHA-256 from checksums.txt, silent NSIS install when idle                      |
 | Logging                | Logback + RotatingLog                  | `log/slog` + lumberjack, one capped file under `%APPDATA%\dota-recorder-go\log`                         |
-| Packaging              | electron-builder NSIS                  | `wails3 package` (NSIS) + the firewall `.nsh`                                                           |
+| Packaging              | electron-builder NSIS                  | `makensis` on `build/windows/installer.nsi`, which carries the firewall rule                            |
 
 ## Security model (unchanged in scope)
 
@@ -107,8 +113,9 @@ design defends; a hostile process running as the same user is explicitly out of 
   `X-Dotarec-Token` header, or `?token=` for the WebSocket handshake and `<video>`/`<img>` sources
   that cannot set headers. The renderer gets the token through a Wails binding (`BridgeToken()`);
   it is never persisted.
-- The bridge answers only to the Wails window's origin and, in dev, the Vite dev server; the GSI
-  listener serves `/gsi` only, so bridge endpoints are never reachable on the unauthenticated port.
+- The bridge answers only to the Wails window's origin, `http://wails.localhost` (with the Vite port
+  added under `task dev`), and there is no unauthenticated mode. The GSI listener serves `/gsi`
+  only, so bridge endpoints are never reachable on the unauthenticated port.
 - GSI frames carry their own installed token, also compared constant-time; unauthenticated frames
   are dropped without counting toward the feed's liveness.
 - File serving and deletion stay containment-checked against the configured storage roots.
