@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -24,7 +26,19 @@ const (
 	// frontend/src/api/client.ts plus the CSP in frontend/index.html name this port too.
 	BridgePort = 3324
 
-	dataDirName = "dota-recorder-go"
+	// OBSVersion is the bundled OBS. tools/fetch-obs downloads this one, and the first-run copy stamps
+	// it, so bumping it re-copies OBS on the next launch.
+	OBSVersion = "32.1.2"
+
+	// LegacyExecutable is the installed 0.1.x app, which records Dota with its own Game Capture.
+	LegacyExecutable = "Dota 2 Recorder.exe"
+
+	// BundledOBSEnv overrides where the read-only copy of OBS is found.
+	BundledOBSEnv = "DOTAREC_OBS_SOURCE"
+
+	dataDirName     = "dota-recorder-go"
+	databaseName    = "dota-recorder.sqlite"
+	videoFolderName = "Dota2RecGo"
 )
 
 // Version is stamped at link time (see the Taskfile). A plain go build reports "dev".
@@ -47,6 +61,59 @@ func LogDir() (string, error) {
 // WebviewDataDir returns the WebView2 user data folder.
 func WebviewDataDir() (string, error) {
 	return underDataDir("webview2")
+}
+
+// DatabasePath returns the SQLite database file. Same file name as 0.1.x, so the one-time import at
+// cut-over is a copy, but never the same folder.
+func DatabasePath() (string, error) {
+	return underDataDir(databaseName)
+}
+
+// OBSDir returns the writable portable OBS, %LOCALAPPDATA%\dota-recorder-go\obs. It's large and can be
+// regenerated, so it doesn't belong in the roaming profile.
+func OBSDir() (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("locate the local app data dir: %w", err)
+	}
+	return filepath.Join(base, dataDirName, "obs"), nil
+}
+
+// DefaultVideoDir returns where recordings go until the user picks somewhere else. It isn't 0.1.x's
+// Dota2Rec folder, because the orphan scan adopts any recording it finds in its own folders and would
+// claim 0.1.x's. The known-folder lookup follows a Videos folder the user has moved to another drive.
+func DefaultVideoDir() (string, error) {
+	videos, err := windows.KnownFolderPath(windows.FOLDERID_Videos, 0)
+	if err == nil {
+		return filepath.Join(videos, videoFolderName), nil
+	}
+	home, homeErr := os.UserHomeDir()
+	if homeErr != nil {
+		return "", fmt.Errorf("locate the videos folder: %w", err)
+	}
+	return filepath.Join(home, "Videos", videoFolderName), nil
+}
+
+// BundledOBSDir returns the read-only OBS to copy from, or blank if there is none: the override, then
+// beside the executable as an install lays it out, then the fetched copy in a development tree.
+func BundledOBSDir() string {
+	if dir := os.Getenv(BundledOBSEnv); dir != "" {
+		return dir
+	}
+	var candidates []string
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(dir, "obs"), filepath.Join(dir, "..", "build", "obs", "obs-portable"))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, "build", "obs", "obs-portable"))
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
 }
 
 func underDataDir(name string) (string, error) {
