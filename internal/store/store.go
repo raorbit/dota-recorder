@@ -127,6 +127,13 @@ func (s *Store) InTx(ctx context.Context, fn func(*Tx) error) error {
 	return nil
 }
 
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func nullableString(s string) sql.NullString {
 	return sql.NullString{String: s, Valid: s != ""}
 }

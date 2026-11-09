@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 )
 
@@ -66,10 +65,6 @@ func insertMatch(ctx context.Context, db dbtx, m NewMatch) (int64, error) {
 	if enrichment == "" {
 		enrichment = "pending"
 	}
-	starred := 0
-	if m.Starred {
-		starred = 1
-	}
 	result, err := db.ExecContext(ctx, `INSERT INTO matches (
 			dota_match_id, record_kind, enrichment_state, hero,
 			kills, deaths, assists, gpm, xpm, net_worth, last_hits,
@@ -84,7 +79,7 @@ func insertMatch(ctx context.Context, db dbtx, m NewMatch) (int64, error) {
 		nullableInt(m.MmrDelta), nullableInt(m.DurationS),
 		nullableInt64(m.RecordStartedWallMs),
 		nullableInt64(m.PlayedAt), nullableString(m.VideoPath), nullableString(m.ThumbPath),
-		nullableInt64(m.FileSizeBytes), starred, m.CreatedAt)
+		nullableInt64(m.FileSizeBytes), boolToInt(m.Starred), m.CreatedAt)
 	if err != nil {
 		return 0, fmt.Errorf("insert a match: %w", err)
 	}
@@ -179,6 +174,37 @@ func (s *Store) UpdateVideoPath(ctx context.Context, id int64, videoPath, thumbP
 		nullableString(videoPath), nullableString(thumbPath), id)
 	if err != nil {
 		return 0, fmt.Errorf("update the video path of match %d: %w", id, err)
+	}
+	return result.RowsAffected()
+}
+
+// SetMatchStarred sets a match's star and returns the rows changed. A starred recording is exempt from
+// the retention sweep.
+func (s *Store) SetMatchStarred(ctx context.Context, id int64, starred bool) (int64, error) {
+	result, err := s.writer.ExecContext(ctx, `UPDATE matches SET starred = ? WHERE id = ?`, boolToInt(starred), id)
+	if err != nil {
+		return 0, fmt.Errorf("set the star on match %d: %w", id, err)
+	}
+	return result.RowsAffected()
+}
+
+// DeleteMatch removes a row and returns the rows deleted. Its markers, pauses and clips cascade. Its
+// files are the caller's to remove.
+func (s *Store) DeleteMatch(ctx context.Context, id int64) (int64, error) {
+	result, err := s.writer.ExecContext(ctx, `DELETE FROM matches WHERE id = ?`, id)
+	if err != nil {
+		return 0, fmt.Errorf("delete match %d: %w", id, err)
+	}
+	return result.RowsAffected()
+}
+
+// NullVideoPath marks a recording as gone while keeping the row, so its stats, markers and clips stay
+// browsable.
+func (s *Store) NullVideoPath(ctx context.Context, id int64) (int64, error) {
+	result, err := s.writer.ExecContext(ctx, `UPDATE matches
+		SET video_path = NULL, thumb_path = NULL, file_size_bytes = NULL WHERE id = ?`, id)
+	if err != nil {
+		return 0, fmt.Errorf("null the video path of match %d: %w", id, err)
 	}
 	return result.RowsAffected()
 }
@@ -291,69 +317,4 @@ func (s *Store) FindPauses(ctx context.Context, matchID int64) ([]Pause, error) 
 		out = append(out, pause)
 	}
 	return out, rows.Err()
-}
-
-// Clip is the part of a clips row that crash recovery needs. M3 adds the rest with the clip queue.
-type Clip struct {
-	ID            int64
-	VideoPath     string
-	ThumbPath     string
-	FileSizeBytes *int64
-}
-
-// FindClip returns one clip, or ErrNotFound.
-func (s *Store) FindClip(ctx context.Context, id int64) (Clip, error) {
-	row := s.reader.QueryRowContext(ctx, `SELECT id, video_path, thumb_path, file_size_bytes FROM clips WHERE id = ?`, id)
-	clip, err := scanClip(row.Scan)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Clip{}, ErrNotFound
-	}
-	if err != nil {
-		return Clip{}, fmt.Errorf("read clip %d: %w", id, err)
-	}
-	return clip, nil
-}
-
-// FindAllClips returns every clip.
-func (s *Store) FindAllClips(ctx context.Context) ([]Clip, error) {
-	rows, err := s.reader.QueryContext(ctx, `SELECT id, video_path, thumb_path, file_size_bytes FROM clips`)
-	if err != nil {
-		return nil, fmt.Errorf("query clips: %w", err)
-	}
-	defer rows.Close()
-
-	var out []Clip
-	for rows.Next() {
-		clip, err := scanClip(rows.Scan)
-		if err != nil {
-			return nil, fmt.Errorf("read a clip: %w", err)
-		}
-		out = append(out, clip)
-	}
-	return out, rows.Err()
-}
-
-func scanClip(scan func(...any) error) (Clip, error) {
-	var (
-		clip                 Clip
-		videoPath, thumbPath sql.NullString
-		size                 sql.NullInt64
-	)
-	if err := scan(&clip.ID, &videoPath, &thumbPath, &size); err != nil {
-		return Clip{}, err
-	}
-	clip.VideoPath = videoPath.String
-	clip.ThumbPath = thumbPath.String
-	clip.FileSizeBytes = int64OrNil(size)
-	return clip, nil
-}
-
-// UpdateClipVideoPath repoints a clip at a file.
-func (s *Store) UpdateClipVideoPath(ctx context.Context, id int64, videoPath, thumbPath string) error {
-	_, err := s.writer.ExecContext(ctx, `UPDATE clips SET video_path = ?, thumb_path = ? WHERE id = ?`,
-		nullableString(videoPath), nullableString(thumbPath), id)
-	if err != nil {
-		return fmt.Errorf("update the video path of clip %d: %w", id, err)
-	}
-	return nil
 }
