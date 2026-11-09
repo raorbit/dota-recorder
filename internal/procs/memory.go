@@ -1,5 +1,5 @@
-// Package procs holds the app's dealings with Windows processes. M0 needs only the memory release;
-// M1 adds process enumeration and the Job Object that ties OBS and ffmpeg to this process.
+// Package procs holds the app's dealings with Windows processes: giving idle memory back, the Job Object
+// that ties OBS and ffmpeg to this process, and finding and ending processes by executable.
 package procs
 
 import (
