@@ -1,0 +1,275 @@
+// Package settings reads and writes the user's settings as settings.json in the data directory, the
+// same file and shape as 0.1.x so the one-time import at cut-over is a copy.
+package settings
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	// ManagedOBSPort is the obs-websocket port of the app's own OBS. It's private so it never clashes
+	// with a user's own OBS or with 0.1.x, which uses 4466.
+	ManagedOBSPort = 4467
+
+	// BuiltinMicrophoneID and BuiltinDesktopID are the reserved ids of the two mixer rows that always
+	// exist. A row shows up in the UI whether or not it's capturing, so nothing is ever captured
+	// invisibly, and they start muted so a fresh recording leaks neither the mic nor the desktop mix.
+	BuiltinMicrophoneID = "builtin-microphone"
+	BuiltinDesktopID    = "builtin-desktop"
+
+	fileName  = "settings.json"
+	tmpSuffix = ".tmp"
+	bakSuffix = ".bak"
+)
+
+// AudioSource is one audio capture in the recording. The JSON shape is frozen: the renderer sends and
+// reads exactly these keys. Kind is one of application, output or input; Target selects the device or
+// process and may be blank; Volume is a 0 to 100 percentage.
+type AudioSource struct {
+	ID     string `json:"id"`
+	Kind   string `json:"kind"`
+	Target string `json:"target"`
+	Label  string `json:"label"`
+	Volume int    `json:"volume"`
+	Muted  bool   `json:"muted"`
+}
+
+// StorageLocation is one archive drive and its disk budget.
+type StorageLocation struct {
+	ID    string `json:"id"`
+	Path  string `json:"path"`
+	CapGB int    `json:"capGb"`
+}
+
+// Settings is the persisted shape. A Settings returned by Store.Get is shared between goroutines and
+// must not be modified: change settings through Store.Update.
+type Settings struct {
+	Resolution string `json:"resolution"`
+	// Encoder blank means auto: the OBS config writer probes the GPU each launch.
+	Encoder             string            `json:"encoder"`
+	FPS                 int               `json:"fps"`
+	Quality             string            `json:"quality"`
+	Format              string            `json:"format"`
+	RetentionCapGB      int               `json:"retentionCapGb"`
+	StorageLocations    []StorageLocation `json:"storageLocations"`
+	OBSHost             string            `json:"obsHost"`
+	OBSPort             int               `json:"obsPort"`
+	OBSPassword         string            `json:"obsPassword"`
+	VideoDir            string            `json:"videoDir"`
+	PreviousVideoDirs   []string          `json:"previousVideoDirs"`
+	PreviousArchiveDirs []string          `json:"previousArchiveDirs"`
+	AccountID           *int64            `json:"accountId"`
+	OpenDotaAPIKey      string            `json:"opendotaApiKey"`
+	// GSIAuthToken blank accepts every frame, so a half-configured install never goes dark.
+	GSIAuthToken string `json:"gsiAuthToken"`
+	// AudioSources nil means a fresh install or a file predating the field, and only then is the
+	// Dota capture seeded. An empty list is the user clearing every source and stays empty.
+	AudioSources       []AudioSource `json:"audioSources"`
+	AutoClipOnRampage  bool          `json:"autoClipOnRampage"`
+	ClipPaddingSeconds int           `json:"clipPaddingSeconds"`
+	RecordDemoMatches  bool          `json:"recordDemoMatches"`
+}
+
+func defaults() Settings {
+	return Settings{
+		Resolution:         "1920x1080",
+		FPS:                30,
+		Quality:            "Stream",
+		Format:             "hybrid_mp4",
+		RetentionCapGB:     50,
+		OBSHost:            "127.0.0.1",
+		OBSPort:            ManagedOBSPort,
+		ClipPaddingSeconds: 8,
+	}
+}
+
+// clone copies the settings deeply enough that mutating the copy can't reach the original.
+func (s *Settings) clone() *Settings {
+	c := *s
+	c.StorageLocations = slices.Clone(s.StorageLocations)
+	c.PreviousVideoDirs = slices.Clone(s.PreviousVideoDirs)
+	c.PreviousArchiveDirs = slices.Clone(s.PreviousArchiveDirs)
+	c.AudioSources = slices.Clone(s.AudioSources)
+	if s.AccountID != nil {
+		account := *s.AccountID
+		c.AccountID = &account
+	}
+	return &c
+}
+
+// Store holds the current settings and persists changes.
+type Store struct {
+	file    string
+	log     *slog.Logger
+	mu      sync.Mutex // serializes Update
+	current atomic.Pointer[Settings]
+}
+
+// Load reads settings.json from dir, falling back to its backup and then to defaults, so a first run
+// or a torn write always leaves a working app. defaultVideoDir fills a blank video folder.
+func Load(dir, defaultVideoDir string, logger *slog.Logger) (*Store, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create the settings directory: %w", err)
+	}
+	store := &Store{file: filepath.Join(dir, fileName), log: logger}
+
+	loaded := readOrNil(store.file)
+	if loaded == nil {
+		if loaded = readOrNil(store.file + bakSuffix); loaded != nil {
+			logger.Warn("settings: settings.json unreadable, recovered from its backup")
+			// Heal the primary without rolling the backup, which is currently the only good copy.
+			// Left corrupt, the next save would copy it over that backup.
+			if err := store.writePrimary(loaded); err != nil {
+				logger.Warn("settings: could not rewrite settings.json from the backup", "err", err)
+			}
+		}
+	}
+	if loaded == nil {
+		fresh := defaults()
+		loaded = &fresh
+	}
+	backfill(loaded, defaultVideoDir)
+	store.current.Store(loaded)
+	return store, nil
+}
+
+// readOrNil parses a settings file, or returns nil when it is absent, unreadable or corrupt. Decoding
+// over the defaults means a key the file doesn't have keeps its default.
+func readOrNil(path string) *Settings {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	parsed := defaults()
+	if err := json.Unmarshal(content, &parsed); err != nil {
+		return nil
+	}
+	return &parsed
+}
+
+// backfill repairs what a legacy or hand-edited file can leave out or zero.
+func backfill(s *Settings, defaultVideoDir string) {
+	base := defaults()
+	if strings.TrimSpace(s.VideoDir) == "" {
+		s.VideoDir = defaultVideoDir
+	}
+	if strings.TrimSpace(s.OBSHost) == "" {
+		s.OBSHost = base.OBSHost
+	}
+	if s.OBSPort <= 0 {
+		s.OBSPort = base.OBSPort
+	}
+	if s.FPS <= 0 {
+		s.FPS = base.FPS
+	}
+	if strings.TrimSpace(s.Quality) == "" {
+		s.Quality = base.Quality
+	}
+	if strings.TrimSpace(s.Format) == "" {
+		s.Format = base.Format
+	}
+	if s.ClipPaddingSeconds <= 0 {
+		s.ClipPaddingSeconds = base.ClipPaddingSeconds
+	}
+	if s.AudioSources == nil {
+		// "::dota2.exe" is an encoded title:class:exe with only the exe filled in, which WASAPI process
+		// capture resolves to the live Dota window. Game Capture needs the full triple instead.
+		s.AudioSources = []AudioSource{{
+			ID:     newID(),
+			Kind:   "application",
+			Target: "::dota2.exe",
+			Label:  "Dota 2",
+			Volume: 100,
+		}}
+	}
+	s.AudioSources = ensureBuiltinRow(s.AudioSources, BuiltinMicrophoneID, "input", "Microphone")
+	s.AudioSources = ensureBuiltinRow(s.AudioSources, BuiltinDesktopID, "output", "Desktop audio")
+	if s.StorageLocations == nil {
+		s.StorageLocations = []StorageLocation{}
+	}
+	if s.PreviousVideoDirs == nil {
+		s.PreviousVideoDirs = []string{}
+	}
+	if s.PreviousArchiveDirs == nil {
+		s.PreviousArchiveDirs = []string{}
+	}
+}
+
+func ensureBuiltinRow(sources []AudioSource, id, kind, label string) []AudioSource {
+	for _, source := range sources {
+		if source.ID == id {
+			return sources
+		}
+	}
+	return append(sources, AudioSource{ID: id, Kind: kind, Target: "default", Label: label, Volume: 100, Muted: true})
+}
+
+// newID returns a random RFC 4122 version 4 UUID.
+func newID() string {
+	var b [16]byte
+	rand.Read(b[:]) // never fails: crypto/rand aborts the program rather than return an error
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
+
+// Get returns the current settings. Treat the result as read-only.
+func (s *Store) Get() *Settings {
+	return s.current.Load()
+}
+
+// Update applies mutate to a private copy and persists it. Readers see the old settings or the new
+// ones whole, never a half-applied state. On a failed save the settings don't change.
+func (s *Store) Update(mutate func(*Settings)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	next := s.current.Load().clone()
+	mutate(next)
+	if err := s.save(next); err != nil {
+		return err
+	}
+	s.current.Store(next)
+	return nil
+}
+
+// save rolls the last good file to a one-deep backup and then replaces it atomically, so a crash
+// mid-write can only leave the discardable temp file or the intact old one. A truncated settings.json
+// would otherwise cost the user their tokens.
+func (s *Store) save(updated *Settings) error {
+	previous, err := os.ReadFile(s.file)
+	if err == nil {
+		if err := os.WriteFile(s.file+bakSuffix, previous, 0o644); err != nil {
+			return fmt.Errorf("back up settings: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read settings before saving: %w", err)
+	}
+	return s.writePrimary(updated)
+}
+
+func (s *Store) writePrimary(updated *Settings) error {
+	content, err := json.MarshalIndent(updated, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode settings: %w", err)
+	}
+	tmp := s.file + tmpSuffix
+	if err := os.WriteFile(tmp, content, 0o644); err != nil {
+		return fmt.Errorf("write settings: %w", err)
+	}
+	if err := os.Rename(tmp, s.file); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("replace settings: %w", err)
+	}
+	return nil
+}

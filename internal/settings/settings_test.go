@@ -1,0 +1,374 @@
+package settings
+
+import (
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const testVideoDir = `C:\videos`
+
+func quietLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func load(t *testing.T, dir string) *Store {
+	t.Helper()
+	store, err := Load(dir, testVideoDir, quietLog())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return store
+}
+
+func update(t *testing.T, store *Store, mutate func(*Settings)) {
+	t.Helper()
+	if err := store.Update(mutate); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+}
+
+func byID(t *testing.T, store *Store, id string) AudioSource {
+	t.Helper()
+	for _, source := range store.Get().AudioSources {
+		if source.ID == id {
+			return source
+		}
+	}
+	t.Fatalf("no audio source with id %q", id)
+	return AudioSource{}
+}
+
+func writeSettings(t *testing.T, dir, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, fileName), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(content)
+}
+
+func TestFreshStoreHasBlankGSIAuthToken(t *testing.T) {
+	if got := load(t, t.TempDir()).Get().GSIAuthToken; got != "" {
+		t.Fatalf("token = %q", got)
+	}
+}
+
+func TestGSIAuthTokenSurvivesUpdateAndReload(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	update(t, store, func(s *Settings) { s.GSIAuthToken = "tok-abc123" })
+
+	if got := store.Get().GSIAuthToken; got != "tok-abc123" {
+		t.Fatalf("in memory: %q", got)
+	}
+	if got := load(t, dir).Get().GSIAuthToken; got != "tok-abc123" {
+		t.Fatalf("after reload: %q", got)
+	}
+}
+
+func TestUnrelatedUpdateDoesNotWipeAPreviouslySetToken(t *testing.T) {
+	store := load(t, t.TempDir())
+	update(t, store, func(s *Settings) { s.GSIAuthToken = "keep-me" })
+	update(t, store, func(s *Settings) { s.Resolution = "2560x1440" })
+
+	got := store.Get()
+	if got.GSIAuthToken != "keep-me" || got.Resolution != "2560x1440" {
+		t.Fatalf("settings = %+v", got)
+	}
+}
+
+func TestFreshStoreHasVideoControlDefaults(t *testing.T) {
+	got := load(t, t.TempDir()).Get()
+	if got.FPS != 30 || got.Quality != "Stream" || got.Format != "hybrid_mp4" {
+		t.Fatalf("settings = %+v", got)
+	}
+}
+
+func TestVideoControlsSurviveUpdateAndReload(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	update(t, store, func(s *Settings) {
+		s.FPS = 60
+		s.Quality = "HQ"
+		s.Format = "mkv"
+	})
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+
+	for _, got := range []*Settings{store.Get(), load(t, dir).Get()} {
+		if got.FPS != 60 || got.Quality != "HQ" || got.Format != "mkv" {
+			t.Fatalf("settings = %+v", got)
+		}
+	}
+}
+
+func TestRecordDemoMatchesDefaultsOffAndSurvivesUpdateAndReload(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	if store.Get().RecordDemoMatches {
+		t.Fatal("demo recording must default off")
+	}
+	update(t, store, func(s *Settings) { s.RecordDemoMatches = true })
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+
+	if !store.Get().RecordDemoMatches || !load(t, dir).Get().RecordDemoMatches {
+		t.Fatal("the setting was lost")
+	}
+}
+
+func TestLoadBackfillsVideoControlsFromLegacyJSON(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{"resolution":"1920x1080","fps":0,"quality":null}`)
+
+	got := load(t, dir).Get()
+	if got.FPS != 30 || got.Quality != "Stream" || got.Format != "hybrid_mp4" {
+		t.Fatalf("settings = %+v", got)
+	}
+}
+
+func TestLoadRestoresOBSConnectionDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{"obsHost":"","obsPort":0}`)
+
+	got := load(t, dir).Get()
+	if got.OBSHost != "127.0.0.1" || got.OBSPort != ManagedOBSPort {
+		t.Fatalf("settings = %+v", got)
+	}
+}
+
+func TestBlankVideoDirFallsBackToTheDefault(t *testing.T) {
+	if got := load(t, t.TempDir()).Get().VideoDir; got != testVideoDir {
+		t.Fatalf("video dir = %q", got)
+	}
+}
+
+func TestLoadBackfillsClipPadding(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{"clipPaddingSeconds":0}`)
+
+	if got := load(t, dir).Get().ClipPaddingSeconds; got != 8 {
+		t.Fatalf("clip padding = %d", got)
+	}
+}
+
+func TestFreshStoreSeedsDotaOnPlusTwoBuiltinRowsOff(t *testing.T) {
+	store := load(t, t.TempDir())
+
+	sources := store.Get().AudioSources
+	if len(sources) != 3 {
+		t.Fatalf("sources = %+v", sources)
+	}
+	game := sources[0]
+	if game.Kind != "application" || game.Target != "::dota2.exe" || game.Volume != 100 || game.Muted || game.ID == "" {
+		t.Fatalf("game = %+v", game)
+	}
+	if mic := byID(t, store, BuiltinMicrophoneID); mic.Kind != "input" || !mic.Muted {
+		t.Fatalf("microphone must be present and off: %+v", mic)
+	}
+	if desktop := byID(t, store, BuiltinDesktopID); desktop.Kind != "output" || !desktop.Muted {
+		t.Fatalf("desktop must be present and off: %+v", desktop)
+	}
+}
+
+func TestLoadBackfillsBuiltinRowsForAnExistingListPreservingTheUsersApps(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{"audioSources":[{"id":"dota-1","kind":"application","target":"::dota2.exe","label":"Dota 2","volume":100,"muted":false}]}`)
+
+	store := load(t, dir)
+
+	if got := len(store.Get().AudioSources); got != 3 {
+		t.Fatalf("sources = %d", got)
+	}
+	if got := byID(t, store, "dota-1").Target; got != "::dota2.exe" {
+		t.Fatalf("target = %q", got)
+	}
+	if !byID(t, store, BuiltinMicrophoneID).Muted || !byID(t, store, BuiltinDesktopID).Muted {
+		t.Fatal("built-in rows must come back off")
+	}
+}
+
+func TestLoadDoesNotDuplicateOrResetAnAlreadyPresentBuiltinRow(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{"audioSources":[{"id":"`+BuiltinMicrophoneID+`","kind":"input","target":"default","label":"Microphone","volume":60,"muted":false}]}`)
+
+	store := load(t, dir)
+
+	mics := 0
+	for _, source := range store.Get().AudioSources {
+		if source.ID == BuiltinMicrophoneID {
+			mics++
+		}
+	}
+	if mics != 1 {
+		t.Fatalf("microphone rows = %d", mics)
+	}
+	if mic := byID(t, store, BuiltinMicrophoneID); mic.Muted || mic.Volume != 60 {
+		t.Fatalf("the user's mic state was reset: %+v", mic)
+	}
+	if !byID(t, store, BuiltinDesktopID).Muted {
+		t.Fatal("desktop must be backfilled off")
+	}
+}
+
+// An empty list is the user clearing every source. It stays cleared, apart from the built-in rows.
+func TestAnExplicitlyEmptyAudioListIsNotReseeded(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{"audioSources":[]}`)
+
+	sources := load(t, dir).Get().AudioSources
+	if len(sources) != 2 {
+		t.Fatalf("sources = %+v, want only the two built-in rows", sources)
+	}
+	for _, source := range sources {
+		if source.Kind == "application" {
+			t.Fatalf("the removed app capture came back: %+v", source)
+		}
+	}
+}
+
+func TestSaveLeavesNoTempFileAndParses(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+	update(t, store, func(s *Settings) { s.Resolution = "2560x1440" })
+
+	if _, err := os.Stat(filepath.Join(dir, fileName+tmpSuffix)); !os.IsNotExist(err) {
+		t.Fatalf("temp file: %v", err)
+	}
+	if got := load(t, dir).Get().Resolution; got != "2560x1440" {
+		t.Fatalf("resolution = %q", got)
+	}
+}
+
+func TestSaveWritesOneDeepBackupOfThePreviousVersion(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	update(t, store, func(s *Settings) { s.Resolution = "AAA-version" })
+	update(t, store, func(s *Settings) { s.Resolution = "BBB-version" })
+
+	backup := read(t, filepath.Join(dir, fileName+bakSuffix))
+	if !strings.Contains(backup, "AAA-version") || strings.Contains(backup, "BBB-version") {
+		t.Fatalf("backup = %s", backup)
+	}
+	if got := load(t, dir).Get().Resolution; got != "BBB-version" {
+		t.Fatalf("resolution = %q", got)
+	}
+}
+
+func TestLoadRecoversFromBackupWhenPrimaryIsCorrupt(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	account := int64(96828122)
+	update(t, store, func(s *Settings) {
+		s.GSIAuthToken = "secret-token"
+		s.AccountID = &account
+	})
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+	writeSettings(t, dir, "{ this is not valid json")
+
+	got := load(t, dir).Get()
+	if got.GSIAuthToken != "secret-token" || got.AccountID == nil || *got.AccountID != account {
+		t.Fatalf("settings = %+v", got)
+	}
+}
+
+// The primary has to be healed at once: left corrupt, the next save would roll it over the good
+// backup before the atomic move, and a crash in that window would lose both copies.
+func TestBackupRecoveryRewritesThePrimarySoTheNextSaveCannotPoisonTheBackup(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	update(t, store, func(s *Settings) { s.GSIAuthToken = "secret-token" })
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+	writeSettings(t, dir, "{ this is not valid json")
+
+	reloaded := load(t, dir)
+
+	if got := reloaded.Get().GSIAuthToken; got != "secret-token" {
+		t.Fatalf("token = %q", got)
+	}
+	if got := read(t, filepath.Join(dir, fileName)); !strings.Contains(got, "secret-token") {
+		t.Fatalf("primary = %s", got)
+	}
+	if got := read(t, filepath.Join(dir, fileName+bakSuffix)); !strings.Contains(got, "secret-token") {
+		t.Fatalf("backup = %s", got)
+	}
+
+	update(t, reloaded, func(s *Settings) { s.Resolution = "2560x1440" })
+	backup := read(t, filepath.Join(dir, fileName+bakSuffix))
+	if !strings.Contains(backup, "secret-token") || strings.Contains(backup, "not valid json") {
+		t.Fatalf("backup = %s", backup)
+	}
+}
+
+func TestCorruptPrimaryAndNoBackupFallsBackToDefaults(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, "{ nope")
+
+	if got := load(t, dir).Get().Resolution; got != "1920x1080" {
+		t.Fatalf("resolution = %q", got)
+	}
+}
+
+func TestAudioSourcesSurviveAnUnrelatedUpdate(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	update(t, store, func(s *Settings) {
+		s.AudioSources = []AudioSource{{ID: "a", Kind: "input", Target: "mic", Label: "Mic", Volume: 70, Muted: true}}
+	})
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+
+	sources := store.Get().AudioSources
+	if len(sources) != 1 || sources[0].ID != "a" || !sources[0].Muted {
+		t.Fatalf("sources = %+v", sources)
+	}
+
+	reloaded := load(t, dir)
+	if len(reloaded.Get().AudioSources) != 3 {
+		t.Fatalf("sources = %+v", reloaded.Get().AudioSources)
+	}
+	if got := byID(t, reloaded, "a").Target; got != "mic" {
+		t.Fatalf("target = %q", got)
+	}
+}
+
+func TestFreshStoreHasEmptyHistoricalAndArchiveLists(t *testing.T) {
+	got := load(t, t.TempDir()).Get()
+	if got.PreviousVideoDirs == nil || got.PreviousArchiveDirs == nil || got.StorageLocations == nil {
+		t.Fatalf("settings = %+v, want empty lists rather than nil", got)
+	}
+}
+
+// What Get returns is shared with every reader, so an Update must not write through it.
+func TestUpdateDoesNotMutateASnapshotAlreadyHandedOut(t *testing.T) {
+	store := load(t, t.TempDir())
+	before := store.Get()
+	firstVolume := before.AudioSources[0].Volume
+
+	update(t, store, func(s *Settings) {
+		s.AudioSources[0].Volume = 1
+		s.Resolution = "1x1"
+	})
+
+	if before.Resolution == "1x1" || before.AudioSources[0].Volume != firstVolume {
+		t.Fatalf("the snapshot changed: %+v", before)
+	}
+}
+
+func TestLoadWritesNothingUntilTheFirstUpdate(t *testing.T) {
+	dir := t.TempDir()
+	load(t, dir)
+
+	if _, err := os.Stat(filepath.Join(dir, fileName)); !os.IsNotExist(err) {
+		t.Fatalf("settings.json: %v", err)
+	}
+}
