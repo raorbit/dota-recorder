@@ -120,9 +120,6 @@ function Get-WebviewCount([int]$rootId) {
   return @(Get-Tree $rootId | Where-Object { $_.Name -eq 'msedgewebview2.exe' }).Count
 }
 
-# Under an hour-long idle Windows trims a process anyway; this is the state right after the window
-# closes, which is the worst case the target has to hold for.
-
 function Wait-Until([scriptblock]$condition, [double]$timeoutSeconds) {
   $clock = [Diagnostics.Stopwatch]::StartNew()
   while ($clock.Elapsed.TotalSeconds -lt $timeoutSeconds) {
