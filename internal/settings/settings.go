@@ -241,11 +241,23 @@ func (s *Store) Get() *Settings {
 // Update applies mutate to a private copy and persists it. Readers see the old settings or the new
 // ones whole, never a half-applied state. On a failed save the settings don't change.
 func (s *Store) Update(mutate func(*Settings)) error {
+	return s.Try(func(next *Settings) error {
+		mutate(next)
+		return nil
+	})
+}
+
+// Try is Update for a change that can be refused. When mutate returns an error nothing is saved and
+// that error comes back unchanged, so a check that has to see the latest settings can run under the
+// same lock as the change it guards.
+func (s *Store) Try(mutate func(*Settings) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	next := s.current.Load().clone()
-	mutate(next)
+	if err := mutate(next); err != nil {
+		return err
+	}
 	if err := s.save(next); err != nil {
 		return err
 	}

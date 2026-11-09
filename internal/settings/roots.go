@@ -1,0 +1,107 @@
+package settings
+
+import (
+	"os"
+	"slices"
+	"strings"
+)
+
+// Roots returns every folder a recording may live in: the video folder, the archive drives and the
+// folders either used to be. The historical ones are for reading and deleting only: rows recorded
+// before a move keep absolute paths under the old folder, and without them those files would stop
+// playing and could never be deleted.
+func (s *Settings) Roots() []string {
+	roots := make([]string, 0, 1+len(s.StorageLocations)+len(s.PreviousVideoDirs)+len(s.PreviousArchiveDirs))
+	roots = append(roots, s.VideoDir)
+	for _, location := range s.StorageLocations {
+		roots = append(roots, location.Path)
+	}
+	roots = append(roots, s.PreviousVideoDirs...)
+	roots = append(roots, s.PreviousArchiveDirs...)
+	return roots
+}
+
+// DirPrefix turns a normalized folder into the prefix of the paths inside it. The trailing separator
+// keeps C:\vid from matching a sibling like C:\video2.
+func DirPrefix(normalizedDir string) string {
+	separator := string(os.PathSeparator)
+	if strings.HasSuffix(normalizedDir, separator) {
+		return normalizedDir
+	}
+	return normalizedDir + separator
+}
+
+// IsUnder reports whether path lies inside one of roots. It's the one definition of the storage
+// boundary, so the routes that read and delete files can't disagree about it. Blank roots are skipped.
+func IsUnder(path string, roots []string) bool {
+	normalized := NormalizePath(path)
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if strings.HasPrefix(normalized, DirPrefix(NormalizePath(root))) {
+			return true
+		}
+	}
+	return false
+}
+
+// RecordPreviousVideoDir keeps oldDir reachable after the video folder moves off it. Call it from
+// inside an update, after assigning the new VideoDir, because it compares against the current value.
+// Moving back to a folder that was retained drops it from the list until the next move.
+func RecordPreviousVideoDir(s *Settings, oldDir string) {
+	if strings.TrimSpace(oldDir) == "" || oldDir == s.VideoDir {
+		return
+	}
+	s.PreviousVideoDirs = slices.DeleteFunc(s.PreviousVideoDirs, func(dir string) bool { return dir == s.VideoDir })
+	if !slices.Contains(s.PreviousVideoDirs, oldDir) {
+		s.PreviousVideoDirs = append(s.PreviousVideoDirs, oldDir)
+	}
+}
+
+// RecordPreviousArchiveDirs retains each folder in outgoing that the active roots no longer cover, so
+// recordings already archived there stay reachable. It also drops a retained folder that is now equal
+// to or inside an active root. One that merely contains an active root stays: that root doesn't cover
+// the files directly under the parent. Call it from inside an update, after assigning the new folders.
+// A nil outgoing only prunes.
+func RecordPreviousArchiveDirs(s *Settings, outgoing []StorageLocation) {
+	var active []string
+	if strings.TrimSpace(s.VideoDir) != "" {
+		active = append(active, canonicalDir(s.VideoDir))
+	}
+	for _, location := range s.StorageLocations {
+		if strings.TrimSpace(location.Path) != "" {
+			active = append(active, canonicalDir(location.Path))
+		}
+	}
+
+	s.PreviousArchiveDirs = slices.DeleteFunc(s.PreviousArchiveDirs, func(dir string) bool {
+		return strings.TrimSpace(dir) == "" || coveredByAny(canonicalDir(dir), active)
+	})
+	for _, location := range outgoing {
+		if strings.TrimSpace(location.Path) == "" {
+			continue
+		}
+		canonical := canonicalDir(location.Path)
+		if coveredByAny(canonical, active) {
+			continue
+		}
+		tracked := slices.ContainsFunc(s.PreviousArchiveDirs, func(dir string) bool { return canonicalDir(dir) == canonical })
+		if !tracked {
+			s.PreviousArchiveDirs = append(s.PreviousArchiveDirs, strings.TrimSpace(location.Path))
+		}
+	}
+}
+
+func canonicalDir(path string) string {
+	return NormalizePath(strings.TrimSpace(path))
+}
+
+func coveredByAny(dir string, roots []string) bool {
+	for _, root := range roots {
+		if dir == root || strings.HasPrefix(dir, DirPrefix(root)) {
+			return true
+		}
+	}
+	return false
+}
