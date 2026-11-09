@@ -65,7 +65,8 @@ foreach ($root in $roots) {
     }
   } while ($ids.Count -ne $before)
 
-  $rows = $all | Where-Object { $ids -contains $_.ProcessId } | ForEach-Object {
+  # @() keeps $rows an array when the tree is one process, the normal idle state.
+  $rows = @($all | Where-Object { $ids -contains $_.ProcessId } | ForEach-Object {
     [pscustomobject]@{
       Role      = Get-Role $_ $root.ProcessId
       PID       = $_.ProcessId
@@ -74,7 +75,7 @@ foreach ($root in $roots) {
       'Commit MB' = [math]::Round($_.PrivatePageCount / 1MB, 1)
       Threads   = $_.ThreadCount
     }
-  } | Sort-Object 'WS MB' -Descending
+  } | Sort-Object 'WS MB' -Descending)
 
   $dota = Get-Process dota2 -ErrorAction SilentlyContinue
   Write-Output ("{0} (pid {1}) started {2}; Dota {3}" -f $root.Name, $root.ProcessId,
