@@ -1,0 +1,185 @@
+package bridge
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+const (
+	testToken  = "test-token"
+	testOrigin = "http://wails.localhost"
+)
+
+func newServer(t *testing.T) *Server {
+	t.Helper()
+	s, err := New(Options{
+		Token:   testToken,
+		Version: "1.2.3",
+		Origins: []string{testOrigin},
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return s
+}
+
+func request(t *testing.T, s *Server, method, target string, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, target, nil)
+	for name, value := range headers {
+		req.Header.Set(name, value)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestNewRefusesAnEmptyToken(t *testing.T) {
+	if _, err := New(Options{Logger: slog.Default()}); err == nil {
+		t.Fatal("New with no token succeeded; the bridge must not run unauthenticated")
+	}
+}
+
+func TestNewTokenIs256BitsAndUnique(t *testing.T) {
+	first, err := NewToken()
+	if err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	second, err := NewToken()
+	if err != nil {
+		t.Fatalf("NewToken: %v", err)
+	}
+	if len(first) != 64 {
+		t.Fatalf("token length = %d hex chars, want 64", len(first))
+	}
+	if first == second {
+		t.Fatal("two tokens were identical")
+	}
+}
+
+func TestHealthRequiresTheToken(t *testing.T) {
+	cases := []struct {
+		name    string
+		target  string
+		headers map[string]string
+		want    int
+	}{
+		{"no token", "/health", nil, http.StatusUnauthorized},
+		{"wrong header", "/health", map[string]string{TokenHeader: "nope"}, http.StatusUnauthorized},
+		{"wrong query", "/health?token=nope", nil, http.StatusUnauthorized},
+		{"right header", "/health", map[string]string{TokenHeader: testToken}, http.StatusOK},
+		{"right query", "/health?token=" + testToken, nil, http.StatusOK},
+		{
+			"a wrong header is not rescued by a right query",
+			"/health?token=" + testToken,
+			map[string]string{TokenHeader: "nope"},
+			http.StatusUnauthorized,
+		},
+	}
+	s := newServer(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := request(t, s, http.MethodGet, tc.target, tc.headers).Code; got != tc.want {
+				t.Fatalf("status = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHealthBodyMatchesTheRendererContract(t *testing.T) {
+	rec := request(t, newServer(t), http.MethodGet, "/health", map[string]string{TokenHeader: testToken})
+
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("body is not JSON: %v (%q)", err, rec.Body.String())
+	}
+	want := map[string]any{"status": "ok", "version": "1.2.3", "dbReady": false, "schemaVersion": float64(0)}
+	if len(body) != len(want) {
+		t.Fatalf("body = %v, want %v", body, want)
+	}
+	for key, value := range want {
+		if body[key] != value {
+			t.Fatalf("%s = %v, want %v", key, body[key], value)
+		}
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+}
+
+func TestDisallowedOriginIsRefusedEvenWithTheToken(t *testing.T) {
+	rec := request(t, newServer(t), http.MethodGet, "/health", map[string]string{
+		"Origin":    "https://evil.example",
+		TokenHeader: testToken,
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("a disallowed origin got Access-Control-Allow-Origin: %q", got)
+	}
+}
+
+func TestAllowedOriginGetsCORSHeaders(t *testing.T) {
+	rec := request(t, newServer(t), http.MethodGet, "/health", map[string]string{
+		"Origin":    testOrigin,
+		TokenHeader: testToken,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != testOrigin {
+		t.Fatalf("Access-Control-Allow-Origin = %q", got)
+	}
+	if got := rec.Header().Get("Vary"); got != "Origin" {
+		t.Fatalf("Vary = %q", got)
+	}
+}
+
+func TestAllowedOriginStillNeedsTheToken(t *testing.T) {
+	rec := request(t, newServer(t), http.MethodGet, "/health", map[string]string{"Origin": testOrigin})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+	}
+}
+
+func TestPreflightFromAnAllowedOriginNeedsNoToken(t *testing.T) {
+	rec := request(t, newServer(t), http.MethodOptions, "/health", map[string]string{
+		"Origin":                        testOrigin,
+		"Access-Control-Request-Method": http.MethodGet,
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusNoContent)
+	}
+	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "Accept, Content-Type, "+TokenHeader {
+		t.Fatalf("Access-Control-Allow-Headers = %q", got)
+	}
+}
+
+func TestPreflightFromADisallowedOriginIsRefused(t *testing.T) {
+	rec := request(t, newServer(t), http.MethodOptions, "/health", map[string]string{"Origin": "https://evil.example"})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+	}
+}
+
+func TestOptionsWithoutAnOriginIsNotTreatedAsAPreflight(t *testing.T) {
+	if got := request(t, newServer(t), http.MethodOptions, "/health", nil).Code; got != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", got, http.StatusUnauthorized)
+	}
+}
+
+func TestUnknownRouteIsHiddenBehindTheToken(t *testing.T) {
+	s := newServer(t)
+	if got := request(t, s, http.MethodGet, "/nope", nil).Code; got != http.StatusUnauthorized {
+		t.Fatalf("without the token: status = %d, want %d", got, http.StatusUnauthorized)
+	}
+	if got := request(t, s, http.MethodGet, "/nope", map[string]string{TokenHeader: testToken}).Code; got != http.StatusNotFound {
+		t.Fatalf("with the token: status = %d, want %d", got, http.StatusNotFound)
+	}
+}
