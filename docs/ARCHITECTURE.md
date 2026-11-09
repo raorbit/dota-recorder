@@ -70,7 +70,10 @@ core packages never import Wails so that fallback stays cheap: only `cmd/dotarec
 cmd/dotarec/        main: wires core, tray and window              imports Wails
 internal/shell/     tray, toasts, window lifecycle, single instance imports Wails
 internal/appinfo/   the app's identity: name, ports, data folders
+internal/core/      assembles the recorder and owns its lifetime
 internal/logging/   log/slog into one capped file
+internal/clock/     the monotonic and wall clocks, as a seam for tests
+internal/settings/  settings.json, same file and shape as 0.1.x
 internal/bridge/    REST + WS on 127.0.0.1:3324, token filter, origins, range streaming
 internal/gsi/       /gsi handler on 127.0.0.1:3323, token check, frame normalization
 internal/fsm/       match state machine, force-stop watchdog, journal, crash recovery
@@ -130,6 +133,7 @@ Recorder without touching it:
 | Product name    | Dota 2 Recorder                     | Dota 2 Recorder (Go)                   |
 | Data dir        | `%APPDATA%\dota-recorder`           | `%APPDATA%\dota-recorder-go`           |
 | OBS copy        | `%LOCALAPPDATA%\dota-recorder\obs`  | `%LOCALAPPDATA%\dota-recorder-go\obs`  |
+| Default videos  | `Videos\Dota2Rec`                   | `Videos\Dota2RecGo`                    |
 | GSI port        | 3223                                | 3323                                   |
 | Bridge port     | 3224                                | 3324                                   |
 | obs-websocket   | 4466                                | 4467                                   |
@@ -137,7 +141,13 @@ Recorder without touching it:
 | NSIS GUID / dir | electron-builder's                  | its own                                |
 
 The two apps never open the same database file: a one-time import copies the 0.1.x database and
-settings at cut-over (recordings stay where they are, `video_path` is absolute).
+settings at cut-over (recordings stay where they are, `video_path` is absolute). The videos folders
+differ because the orphan scan adopts any recording it finds in its own folders.
+
+Two Game Capture hooks on one Dota conflict, so only one app may record a match. `dotarec.exe
+--dry-run` ingests GSI, runs the state machine and writes the journal without ever starting OBS, so
+it can watch matches 0.1.x is recording; each one ends as a row with no video. Without the flag the
+app still won't launch its OBS while 0.1.x and Dota are both running.
 
 ## Parity checklist
 
