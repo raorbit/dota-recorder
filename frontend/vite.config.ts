@@ -4,7 +4,7 @@ import react from '@vitejs/plugin-react';
 
 // The app version, read from frontend/package.json at build time and inlined into the bundle as
 // __APP_VERSION__ so the sidebar shows the real version — a hardcoded label once sat at v0.1.5 for
-// three releases before anyone noticed. Keep it in lockstep with the version in build/config.yml.
+// three releases before anyone noticed. build/windows/info.json must match it (a Go test checks).
 const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as {
   version: string;
 };
@@ -24,6 +24,8 @@ export default defineConfig({
     target: 'chrome130',
   },
   server: {
+    // IPv4 explicitly: `localhost` can resolve to ::1, and the Wails asset proxy dials 127.0.0.1.
+    host: '127.0.0.1',
     port: 5173,
     strictPort: true,
   },

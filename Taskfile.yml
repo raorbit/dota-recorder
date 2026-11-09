@@ -1,0 +1,111 @@
+# The one entry point for development: `task --list` shows what's here.
+version: '3'
+
+vars:
+  MODULE: github.com/raorbit/dota-recorder-go
+  VERSION:
+    sh: node -p "require('./frontend/package.json').version"
+  # go test -race needs cgo, so it needs gcc. Without gcc the tests still run, just without the
+  # race detector.
+  RACE:
+    sh: if command -v gcc >/dev/null 2>&1; then echo -race; fi
+
+tasks:
+  default:
+    silent: true
+    cmds:
+      - task --list
+
+  fetch:
+    desc: Download OBS, ffmpeg and the hero portraits (pinned, sha256-verified)
+    cmds:
+      - go run ./tools/fetch-obs
+      - go run ./tools/fetch-ffmpeg
+      - go run ./tools/fetch-hero-icons
+
+  deps:
+    desc: Install the frontend's npm dependencies
+    dir: frontend
+    sources:
+      - package.json
+      - package-lock.json
+    generates:
+      - node_modules/.package-lock.json
+    cmds:
+      - npm ci
+
+  bindings:
+    desc: Regenerate the renderer's bindings for the Go services
+    cmds:
+      - wails3 generate bindings -ts -i -noevents -clean -silent -d frontend/bindings ./internal/shell
+
+  frontend:
+    desc: Build the frontend into frontend/dist
+    deps: [deps, bindings]
+    dir: frontend
+    cmds:
+      - npm run build
+
+  syso:
+    internal: true
+    desc: Compile the exe's icon, manifest and file properties into a .syso the Go linker picks up
+    cmds:
+      - wails3 generate syso -arch amd64 -icon build/icon.ico -manifest build/windows/wails.exe.manifest -info build/windows/info.json -out cmd/dotarec/wails_windows_amd64.syso
+
+  build:
+    desc: Build bin/dotarec.exe with the frontend embedded
+    deps: [frontend, syso]
+    env:
+      CGO_ENABLED: '0'
+    cmds:
+      - go build -tags production -trimpath -buildvcs=false -ldflags="-w -s -H windowsgui -X {{.MODULE}}/internal/appinfo.Version={{.VERSION}}" -o bin/dotarec.exe ./cmd/dotarec
+
+  build:debug:
+    desc: Build bin/dotarec-debug.exe, the release build with a WebView2 debugging port on 9333
+    deps: [frontend, syso]
+    env:
+      CGO_ENABLED: '0'
+    cmds:
+      - go build -tags production -trimpath -buildvcs=false -ldflags="-H windowsgui -X {{.MODULE}}/internal/appinfo.Version={{.VERSION}}-debug -X {{.MODULE}}/internal/shell.debugBrowserArgs=--remote-debugging-port=9333" -o bin/dotarec-debug.exe ./cmd/dotarec
+
+  # Run by `wails3 dev` (build/config.yml), so it can't be internal. The dev build loads the frontend
+  # from the Vite dev server.
+  build:dev:
+    deps: [syso]
+    env:
+      CGO_ENABLED: '0'
+    cmds:
+      - go build -buildvcs=false -gcflags=all=-l -ldflags="-X {{.MODULE}}/internal/appinfo.Version={{.VERSION}}-dev -X {{.MODULE}}/internal/shell.debugBrowserArgs=--remote-debugging-port=9333" -o bin/dotarec-dev.exe ./cmd/dotarec
+
+  dev:
+    desc: Run the app with the Vite dev server and hot reload
+    deps: [deps, bindings]
+    cmds:
+      # The embed in frontend/embed.go needs dist/ to exist even though dev serves from Vite.
+      - npm --prefix frontend run build
+      - wails3 dev -config ./build/config.yml -port 5173
+
+  test:
+    desc: Run go vet, go test and the frontend's typecheck, tests and lint
+    deps: [frontend]
+    env:
+      CGO_ENABLED: '{{if .RACE}}1{{else}}0{{end}}'
+    cmds:
+      - cmd: '{{if not .RACE}}echo "gcc not found, so go test runs without -race"{{end}}'
+        silent: true
+      - go vet ./...
+      - go test {{.RACE}} ./...
+      - npm --prefix frontend run typecheck
+      - npm --prefix frontend test
+      - npm --prefix frontend run lint
+
+  package:
+    desc: Build the NSIS installer into bin/
+    deps: [build]
+    cmds:
+      - makensis -V2 -DVERSION={{.VERSION}} build/windows/installer.nsi
+
+  footprint:
+    desc: Print the running app's memory footprint, process by process
+    cmds:
+      - powershell -NoProfile -File scripts/measure-footprint.ps1
