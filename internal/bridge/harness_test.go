@@ -187,6 +187,21 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+// hookedLock is a maintenance lock that runs beforeLock once, just before it's first taken, which
+// is the moment the archiver could slip in between a delete's probe and its work.
+type hookedLock struct {
+	sync.Mutex
+	beforeLock func()
+}
+
+func (l *hookedLock) Lock() {
+	if hook := l.beforeLock; hook != nil {
+		l.beforeLock = nil
+		hook()
+	}
+	l.Mutex.Lock()
+}
+
 // fakeRecorder stands in for the state machine behind the manual stop.
 type fakeRecorder struct {
 	mu            sync.Mutex
