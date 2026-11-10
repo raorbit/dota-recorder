@@ -59,6 +59,11 @@ func kindToOBSKind(kind string) string {
 	return ""
 }
 
+// IsAudioKind reports whether kind is one of the audio source kinds a settings save may carry.
+func IsAudioKind(kind string) bool {
+	return kindToOBSKind(kind) != ""
+}
+
 // isEffectiveSource reports whether a source would capture anything. An application capture needs a
 // chosen window, while a blank device target means the system default.
 func isEffectiveSource(source settings.AudioSource) bool {
