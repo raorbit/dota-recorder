@@ -2,11 +2,12 @@ package bridge
 
 import (
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
 const (
@@ -16,16 +17,7 @@ const (
 
 func newServer(t *testing.T) *Server {
 	t.Helper()
-	s, err := New(Options{
-		Token:   testToken,
-		Version: "1.2.3",
-		Origins: []string{testOrigin},
-		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	return s
+	return newFixture(t).server
 }
 
 func request(t *testing.T, s *Server, method, target string, headers map[string]string) *httptest.ResponseRecorder {
@@ -40,9 +32,43 @@ func request(t *testing.T, s *Server, method, target string, headers map[string]
 }
 
 func TestNewRefusesAnEmptyToken(t *testing.T) {
-	if _, err := New(Options{Logger: slog.Default()}); err == nil {
+	_, err := New(Options{Logger: slog.Default()})
+	if err == nil {
 		t.Fatal("New with no token succeeded; the bridge must not run unauthenticated")
 	}
+	newFixture(t, func(opts *Options) {
+		opts.Token = ""
+		if _, err := New(*opts); err == nil {
+			t.Fatal("New with everything but a token succeeded")
+		}
+		opts.Token = testToken
+	})
+}
+
+func TestNewRefusesAMissingPart(t *testing.T) {
+	cases := map[string]func(*Options){
+		"store":       func(opts *Options) { opts.Store = nil },
+		"settings":    func(opts *Options) { opts.Settings = nil },
+		"maintenance": func(opts *Options) { opts.Maintenance = nil },
+		"hub":         func(opts *Options) { opts.Hub = nil },
+		"recorder":    func(opts *Options) { opts.Recorder = nil },
+	}
+	for name, remove := range cases {
+		t.Run(name, func(t *testing.T) {
+			newFixture(t, func(opts *Options) {
+				broken := *opts
+				remove(&broken)
+				if _, err := New(broken); err == nil {
+					t.Fatalf("New without the %s succeeded; a route would panic on first use", name)
+				}
+			})
+		})
+	}
+}
+
+func TestNewAllowsNoOBS(t *testing.T) {
+	// A dry run has no OBS to apply settings to.
+	newFixture(t, func(opts *Options) { opts.OBS = nil })
 }
 
 func TestNewTokenIs256BitsAndUnique(t *testing.T) {
@@ -98,7 +124,7 @@ func TestHealthBodyMatchesTheRendererContract(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("body is not JSON: %v (%q)", err, rec.Body.String())
 	}
-	want := map[string]any{"status": "ok", "version": "1.2.3", "dbReady": false, "schemaVersion": float64(0)}
+	want := map[string]any{"status": "ok", "version": "1.2.3", "dbReady": true, "schemaVersion": float64(store.LatestVersion)}
 	if len(body) != len(want) {
 		t.Fatalf("body = %v, want %v", body, want)
 	}

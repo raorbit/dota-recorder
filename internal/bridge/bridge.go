@@ -1,5 +1,5 @@
-// Package bridge is the loopback API the window talks to: REST today, the status WebSocket and the
-// library routes as later milestones add them.
+// Package bridge is the loopback API the window talks to: REST for the library, the settings and the
+// recorder, and a WebSocket for live status.
 //
 // Binding to 127.0.0.1 keeps the LAN out but does not stop a web page open in the user's own browser
 // from sending requests to 127.0.0.1, so that page is the threat the two checks here defend against:
@@ -16,10 +16,13 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
+	"sync"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
 // TokenHeader carries the token on REST calls.
@@ -33,6 +36,19 @@ const tokenParam = "token"
 // `task dev`, where Wails keeps the same host but adds the Vite dev server's port.
 var DefaultOrigins = []string{"http://wails.localhost", "http://wails.localhost:5173"}
 
+// SettingsStore is where settings live. It's an interface so a test can see what happens inside an
+// update.
+type SettingsStore interface {
+	Get() *settings.Settings
+	Try(mutate func(*settings.Settings) error) error
+}
+
+// OBSSettings applies saved settings to OBS.
+type OBSSettings interface {
+	ReconcileAudioOnDemand()
+	ApplyProfile() error
+}
+
 // Options configures a Server.
 type Options struct {
 	// Token is the per-launch secret from NewToken. It is required: there is no unauthenticated mode.
@@ -42,15 +58,30 @@ type Options struct {
 	// Origins are the browser origins allowed to call the bridge.
 	Origins []string
 	Logger  *slog.Logger
+
+	Store    *store.Store
+	Settings SettingsStore
+	// Maintenance serializes everything that moves or deletes recordings.
+	Maintenance sync.Locker
+	Hub         *Hub
+	Recorder    Recorder
+	// OBS applies saved settings, and is nil in a dry run.
+	OBS OBSSettings
 }
 
 // Server is the bridge's http.Handler.
 type Server struct {
-	token   []byte
-	version string
-	origins map[string]struct{}
-	log     *slog.Logger
-	mux     *http.ServeMux
+	token       []byte
+	version     string
+	origins     map[string]struct{}
+	log         *slog.Logger
+	mux         *http.ServeMux
+	store       *store.Store
+	settings    SettingsStore
+	maintenance sync.Locker
+	hub         *Hub
+	recorder    Recorder
+	obs         OBSSettings
 }
 
 // NewToken returns a fresh 256-bit token as hex.
@@ -67,18 +98,38 @@ func New(opts Options) (*Server, error) {
 	if opts.Token == "" {
 		return nil, errors.New("bridge: a token is required")
 	}
+	// Named here rather than left to panic inside the first request that needs one.
+	switch {
+	case opts.Store == nil:
+		return nil, errors.New("bridge: a store is required")
+	case opts.Settings == nil:
+		return nil, errors.New("bridge: settings are required")
+	case opts.Maintenance == nil:
+		return nil, errors.New("bridge: a maintenance lock is required")
+	case opts.Hub == nil:
+		return nil, errors.New("bridge: a hub is required")
+	case opts.Recorder == nil:
+		return nil, errors.New("bridge: a recorder is required")
+	}
 	origins := make(map[string]struct{}, len(opts.Origins))
 	for _, origin := range opts.Origins {
 		origins[origin] = struct{}{}
 	}
 	s := &Server{
-		token:   []byte(opts.Token),
-		version: opts.Version,
-		origins: origins,
-		log:     opts.Logger,
-		mux:     http.NewServeMux(),
+		token:       []byte(opts.Token),
+		version:     opts.Version,
+		origins:     origins,
+		log:         opts.Logger,
+		mux:         http.NewServeMux(),
+		store:       opts.Store,
+		settings:    opts.Settings,
+		maintenance: opts.Maintenance,
+		hub:         opts.Hub,
+		recorder:    opts.Recorder,
+		obs:         opts.OBS,
 	}
-	s.mux.HandleFunc("GET /health", s.handleHealth)
+	s.route("GET /health", s.handleHealth)
+	s.registerStatusRoutes()
 	return s, nil
 }
 
@@ -126,10 +177,11 @@ type health struct {
 	SchemaVersion int    `json:"schemaVersion"`
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	// M0 has no database yet, so it reports exactly that rather than a made-up schema version.
-	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(health{Status: "ok", Version: s.version}); err != nil {
-		s.log.Warn("bridge: could not write /health", "err", err)
-	}
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) error {
+	return writeJSON(w, http.StatusOK, health{
+		Status:        "ok",
+		Version:       s.version,
+		DBReady:       s.store.Ready(),
+		SchemaVersion: s.store.SchemaVersion(),
+	})
 }

@@ -1,0 +1,146 @@
+package bridge
+
+import (
+	"math"
+	"net/http"
+
+	"github.com/raorbit/dota-recorder-go/internal/fsm"
+)
+
+// StatusSnapshot is the live state of the recorder, as GET /status returns it and every status frame
+// carries it. It mirrors StatusSnapshot in frontend/src/api/client.ts.
+type StatusSnapshot struct {
+	GSI     GSIStatus     `json:"gsi"`
+	OBS     OBSStatus     `json:"obs"`
+	FSM     FSMStatus     `json:"fsm"`
+	Storage StorageStatus `json:"storage"`
+}
+
+// GSIStatus is the feed's liveness. LastFrameAgoMs is null until the first frame.
+type GSIStatus struct {
+	Connected      bool   `json:"connected"`
+	LastFrameAgoMs *int64 `json:"lastFrameAgoMs"`
+}
+
+// OBSStatus is what's known about OBS. CaptureBlack stays set after the recording ends, until the next
+// one arms, because the user only sees the app afterwards. Wanted separates OBS on standby from OBS
+// that's failed to come up.
+type OBSStatus struct {
+	Connected    bool `json:"connected"`
+	SceneActive  bool `json:"sceneActive"`
+	Recording    bool `json:"recording"`
+	CaptureBlack bool `json:"captureBlack"`
+	Wanted       bool `json:"wanted"`
+}
+
+// FSMStatus is the state machine's state. ActiveMatchID is always null, as in 0.1.x: the renderer
+// reads the state and never needed the id.
+type FSMStatus struct {
+	State         string `json:"state"`
+	ActiveMatchID *int64 `json:"activeMatchId"`
+}
+
+// StorageStatus carries the latest low-disk observation, null while the drive is healthy. It's here as
+// well as in a one-off frame so a window opened later still shows the banner.
+type StorageStatus struct {
+	LowDisk *LowDisk `json:"lowDisk"`
+}
+
+// LowDisk is one low-disk observation. ObservedAtMs tells a new observation from the same one reported
+// again.
+type LowDisk struct {
+	FreeBytes      int64  `json:"freeBytes"`
+	ThresholdBytes int64  `json:"thresholdBytes"`
+	Message        string `json:"message"`
+	ObservedAtMs   int64  `json:"observedAtMs"`
+}
+
+// GSIHealth is the part of the heartbeat the snapshot reads.
+type GSIHealth interface {
+	IsAlive() bool
+	LastFrameAgoMillis() int64
+}
+
+// OBSHealth is the part of the OBS health the snapshot reads.
+type OBSHealth interface {
+	IsConnected() bool
+	IsSceneActive() bool
+	IsRecording() bool
+	IsCaptureBlack() bool
+}
+
+// StateReader reads the state machine without taking its lock.
+type StateReader interface {
+	State() fsm.State
+}
+
+// StatusSources are what a snapshot is assembled from. It's the single source of truth for the status
+// card: GET /status, the frame a new connection receives and every broadcast all go through Snapshot,
+// so the views can't disagree.
+type StatusSources struct {
+	Heartbeat GSIHealth
+	Health    OBSHealth
+	Machine   StateReader
+	// Wanted reports whether OBS should be running.
+	Wanted func() bool
+	// LowDisk returns the latest observation, or nil. Nil means no retention sweeper is running.
+	LowDisk func() *LowDisk
+}
+
+// Snapshot reads the current status.
+func (s StatusSources) Snapshot() StatusSnapshot {
+	var lastFrameAgo *int64
+	if ago := s.Heartbeat.LastFrameAgoMillis(); ago != math.MaxInt64 {
+		lastFrameAgo = &ago
+	}
+	var lowDisk *LowDisk
+	if s.LowDisk != nil {
+		lowDisk = s.LowDisk()
+	}
+	return StatusSnapshot{
+		GSI: GSIStatus{Connected: s.Heartbeat.IsAlive(), LastFrameAgoMs: lastFrameAgo},
+		OBS: OBSStatus{
+			Connected:    s.Health.IsConnected(),
+			SceneActive:  s.Health.IsSceneActive(),
+			Recording:    s.Health.IsRecording(),
+			CaptureBlack: s.Health.IsCaptureBlack(),
+			Wanted:       s.Wanted(),
+		},
+		FSM:     FSMStatus{State: s.Machine.State().String()},
+		Storage: StorageStatus{LowDisk: lowDisk},
+	}
+}
+
+func (s *Server) registerStatusRoutes() {
+	s.route("GET /status", s.getStatus)
+	s.route("POST /recording/stop", s.stopRecording)
+	s.mux.HandleFunc("GET /ws", s.hub.serve)
+}
+
+func (s *Server) getStatus(w http.ResponseWriter, _ *http.Request) error {
+	return writeJSON(w, http.StatusOK, s.hub.snapshot())
+}
+
+// Recorder is the part of the state machine the manual stop drives.
+type Recorder interface {
+	StateReader
+	ForceFinalize()
+	StopOrphanedRecording() bool
+}
+
+// stopRecording is the user's way out of a match that never sends POST_GAME: a bot game or custom
+// lobby keeps posting menu frames, so the silence watchdog never trips. It also stops an output the
+// machine has lost track of, whose status card still says Recording and whose button has to work.
+func (s *Server) stopRecording(w http.ResponseWriter, _ *http.Request) error {
+	wasRecording := s.recorder.State() == fsm.StateRecording
+	if wasRecording {
+		s.log.Info("bridge: manual stop requested, finalizing the recording")
+	}
+	s.recorder.ForceFinalize()
+	stoppedOrphan := s.recorder.StopOrphanedRecording()
+	// Without this the card keeps saying Recording until the next five-second tick.
+	s.hub.PublishStatus()
+	return writeJSON(w, http.StatusOK, struct {
+		WasRecording bool `json:"wasRecording"`
+	}{wasRecording || stoppedOrphan})
+}
