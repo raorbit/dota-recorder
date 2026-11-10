@@ -3,6 +3,7 @@ package fsm
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -911,5 +912,61 @@ func TestDeleteIfEmptyOnlyTouchesEmptyFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(full); err != nil {
 		t.Errorf("file with bytes: %v", err)
+	}
+}
+
+// The clipper gets the kills only, at their live offsets, with the unfloored duration to clamp to.
+func TestAFinalizedRecordingOffersItsKillsToTheAutoClipper(t *testing.T) {
+	f := newFixture(t)
+	const anchor = int64(2_000_000_000_000)
+	finalize := anchor + 300_750_000_000
+	machine := f.newMachine(steppingClock(func(read int) int64 {
+		if read == 0 {
+			return anchor
+		}
+		return finalize
+	}, wallNow))
+
+	machine.OnFrame(frame().mono(anchor).state(inProgress).hero("npc_dota_hero_lina").kills(0).deaths(0).assists(0).build())
+	machine.OnFrame(frame().mono(anchor + 100*1_000_000_000).state(inProgress).hero("npc_dota_hero_lina").kills(1).deaths(0).assists(0).build())
+	machine.OnFrame(frame().mono(anchor + 150*1_000_000_000).state(inProgress).hero("npc_dota_hero_lina").kills(1).deaths(1).assists(0).build())
+	machine.OnFrame(frame().mono(anchor + 250*1_000_000_000).state(inProgress).hero("npc_dota_hero_lina").kills(2).deaths(1).assists(0).build())
+	if len(f.clipper.recorded()) != 0 {
+		t.Fatal("the clipper was asked before the recording was saved")
+	}
+	machine.OnFrame(postGameFrame())
+
+	calls := f.clipper.recorded()
+	if len(calls) != 1 {
+		t.Fatalf("clipper calls = %d, want 1", len(calls))
+	}
+	call := calls[0]
+	if call.matchRowID != f.matches()[0].ID {
+		t.Errorf("match row = %d, want %d", call.matchRowID, f.matches()[0].ID)
+	}
+	if len(call.kills) != 2 || math.Abs(call.kills[0]-100) > 0.001 || math.Abs(call.kills[1]-250) > 0.001 {
+		t.Errorf("kills = %v, want the two kill offsets and not the death", call.kills)
+	}
+	if math.Abs(call.durationClampS-300.75) > 0.001 {
+		t.Errorf("duration clamp = %v, want the unfloored 300.75", call.durationClampS)
+	}
+}
+
+func TestAMachineWithoutAnAutoClipperStillFinalizes(t *testing.T) {
+	f := newFixture(t)
+	machine := New(Options{
+		Recorder: f.obs,
+		Thumbs:   f.thumbs,
+		Store:    f.store,
+		Settings: f.settings,
+		Clock:    clock.New(f.nanos.Load, wallNow),
+		Logger:   slog.New(slog.NewTextHandler(f.logs, nil)),
+	})
+
+	machine.OnFrame(frame().state(inProgress).hero("npc_dota_hero_lina").kills(0).deaths(0).assists(0).build())
+	machine.OnFrame(postGameFrame())
+
+	if len(f.matches()) != 1 || machine.State() != StateIdle {
+		t.Fatalf("matches = %d, state = %v", len(f.matches()), machine.State())
 	}
 }

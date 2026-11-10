@@ -141,7 +141,13 @@ type Restarter interface {
 	RestartOBS(reason string) bool
 }
 
-// Publisher tells the UI about what happened. The status WebSocket arrives in M2.
+// AutoClipper cuts highlight clips out of a recording that has just been saved. It decides for itself
+// whether the user wants them, and it must not block: it runs on the frame that ended the match.
+type AutoClipper interface {
+	AutoClipRampages(ctx context.Context, matchRowID int64, killOffsetsS []float64, durationClampS float64)
+}
+
+// Publisher tells the UI about what happened.
 type Publisher interface {
 	Publish(event string, payload map[string]any)
 }
@@ -163,7 +169,9 @@ type Options struct {
 	Publisher Publisher // optional
 	Clock     clock.Source
 	Restarter Restarter // optional
-	Logger    *slog.Logger
+	// AutoClipper is optional. Without one no highlight clips are cut.
+	AutoClipper AutoClipper
+	Logger      *slog.Logger
 }
 
 // Machine interprets frames. Every transition holds mu, so the 10 Hz feed, the watchdog and the
@@ -178,6 +186,7 @@ type Machine struct {
 	publisher Publisher
 	clock     clock.Source
 	restarter Restarter
+	clipper   AutoClipper
 	log       *slog.Logger
 	diff      func(prev, curr *gsi.Frame, state *taggerState, recordConfirmedNanos int64, durationS float64) []PendingMarker
 
@@ -208,6 +217,7 @@ func New(opts Options) *Machine {
 		publisher: opts.Publisher,
 		clock:     opts.Clock,
 		restarter: opts.Restarter,
+		clipper:   opts.AutoClipper,
 		log:       opts.Logger,
 		diff:      diff,
 	}
@@ -647,7 +657,25 @@ func (m *Machine) finalizeRecording() {
 		"durationS":   durationS,
 		"markerCount": len(s.markers),
 	})
+	m.autoClip(matchRowID, s, durationClampS)
 	m.log.Info("fsm: recording finalized", "match_row", matchRowID, "markers", len(s.markers), "seconds", durationS)
+}
+
+// autoClip offers the saved recording's kills to the clipper. It runs only once the row is committed:
+// a clip needs its parent row, and a clip that fails must not be able to undo a saved match. The
+// offsets are the live ones and the clamp is the unfloored duration, so a span in the last partial
+// second isn't pulled short.
+func (m *Machine) autoClip(matchRowID int64, s *session, durationClampS float64) {
+	if m.clipper == nil {
+		return
+	}
+	var kills []float64
+	for _, marker := range s.markers {
+		if marker.Type == "kill" {
+			kills = append(kills, marker.VideoOffsetS)
+		}
+	}
+	m.clipper.AutoClipRampages(background, matchRowID, kills, durationClampS)
 }
 
 // captureAndStop takes the thumbnail and then stops, in that order, and never loses the recording to

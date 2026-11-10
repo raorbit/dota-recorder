@@ -217,6 +217,30 @@ type publishedEvent struct {
 	payload map[string]any
 }
 
+type autoClipCall struct {
+	matchRowID     int64
+	kills          []float64
+	durationClampS float64
+}
+
+// fakeAutoClipper records what the machine offered for clipping.
+type fakeAutoClipper struct {
+	mu    sync.Mutex
+	calls []autoClipCall
+}
+
+func (c *fakeAutoClipper) AutoClipRampages(_ context.Context, matchRowID int64, kills []float64, durationClampS float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls = append(c.calls, autoClipCall{matchRowID, kills, durationClampS})
+}
+
+func (c *fakeAutoClipper) recorded() []autoClipCall {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]autoClipCall(nil), c.calls...)
+}
+
 type fakePublisher struct {
 	mu     sync.Mutex
 	events []publishedEvent
@@ -274,6 +298,7 @@ type fixture struct {
 	settings  *settings.Store
 	events    *fakePublisher
 	restarter *fakeRestarter
+	clipper   *fakeAutoClipper
 	nanos     atomic.Int64
 	logs      *syncBuffer
 	machine   *Machine
@@ -324,6 +349,7 @@ func newFixture(t *testing.T) *fixture {
 		settings:  userSettings,
 		events:    &fakePublisher{},
 		restarter: &fakeRestarter{succeeds: true},
+		clipper:   &fakeAutoClipper{},
 		logs:      &syncBuffer{},
 	}
 	f.nanos.Store(anchorNanos)
@@ -337,10 +363,11 @@ func (f *fixture) newMachine(clk clock.Source) *Machine {
 		Thumbs:    f.thumbs,
 		Store:     f.store,
 		Settings:  f.settings,
-		Publisher: f.events,
-		Clock:     clk,
-		Restarter: f.restarter,
-		Logger:    slog.New(slog.NewTextHandler(f.logs, nil)),
+		Publisher:   f.events,
+		Clock:       clk,
+		Restarter:   f.restarter,
+		AutoClipper: f.clipper,
+		Logger:      slog.New(slog.NewTextHandler(f.logs, nil)),
 	})
 }
 
