@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/raorbit/dota-recorder-go/internal/appinfo"
+	"github.com/raorbit/dota-recorder-go/internal/bridge"
 	"github.com/raorbit/dota-recorder-go/internal/clock"
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
 	"github.com/raorbit/dota-recorder-go/internal/gsi"
@@ -21,9 +22,15 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
-// shutdownGrace bounds the wait for background loops at quit. A first-run OBS copy can outlast it,
-// which is safe: the copy's version stamp is written last, so the next launch redoes a partial one.
-const shutdownGrace = 3 * time.Second
+const (
+	// shutdownGrace bounds the wait for background loops at quit. A first-run OBS copy can outlast it,
+	// which is safe: the copy's version stamp is written last, so the next launch redoes a partial one.
+	shutdownGrace = 3 * time.Second
+
+	// statusEvery is how often an open window hears the status when nothing else is telling it. The
+	// OBS scheduler ticks at the same rate and publishes on each tick, so this only runs without one.
+	statusEvery = 5 * time.Second
+)
 
 // Options configures the recorder.
 type Options struct {
@@ -36,7 +43,12 @@ type Options struct {
 	OBSVersion string
 	// DryRun ingests GSI, runs the state machine and writes the journal without ever starting OBS.
 	DryRun bool
-	Logger *slog.Logger
+	// BridgeToken is this launch's secret for the window's API, and BridgeOrigins the origins a window
+	// can have. Version is what /health reports.
+	BridgeToken   string
+	BridgeOrigins []string
+	Version       string
+	Logger        *slog.Logger
 }
 
 // Core is the running recorder.
@@ -46,6 +58,9 @@ type Core struct {
 	receiver *gsi.Receiver
 	machine  *fsm.Machine
 	live     *liveOBS // nil in a dry run
+	hub      *bridge.Hub
+	api      *bridge.Server
+	status   bridge.StatusSources
 
 	cancel context.CancelFunc
 	loops  sync.WaitGroup
@@ -89,19 +104,37 @@ func Start(opts Options) (*Core, error) {
 	c.loops.Go(func() { recovery.ReconcileFolders(ctx) })
 
 	heartbeat := gsi.NewHeartbeat(clk)
-	machineOptions := fsm.Options{Store: db, Settings: config, Clock: clk, Logger: logger}
+	c.hub = bridge.NewHub(logger)
+	machineOptions := fsm.Options{Store: db, Settings: config, Publisher: hubEvents{c.hub}, Clock: clk, Logger: logger}
+	// Assigned only when there is an OBS, so the bridge sees a nil interface in a dry run.
+	var obsSettings bridge.OBSSettings
 	if opts.DryRun {
 		logger.Info("core: dry run, observing matches without OBS")
 		dryRun := obs.NewDryRun(clk, logger)
 		machineOptions.Recorder, machineOptions.Thumbs = dryRun, dryRun
 		c.machine = fsm.New(machineOptions)
+		c.status = bridge.StatusSources{
+			Heartbeat: heartbeat,
+			Health:    &obs.Health{},
+			Machine:   c.machine,
+			Wanted:    func() bool { return false },
+		}
+		c.loops.Go(func() { publishStatusEvery(ctx, c.hub) })
 	} else {
-		c.live = newLiveOBS(opts, config, clk, logger)
+		c.live = newLiveOBS(opts, config, clk, c.hub, logger)
 		machineOptions.Recorder, machineOptions.Thumbs, machineOptions.Restarter = c.live.controller, c.live.thumbnails, c.live.healer
 		c.machine = fsm.New(machineOptions)
 		c.live.attach(c.machine, heartbeat)
+		c.status = bridge.StatusSources{
+			Heartbeat: heartbeat,
+			Health:    c.live.health,
+			Machine:   c.machine,
+			Wanted:    c.live.demand.IsWanted,
+		}
+		obsSettings = c.live
 		c.loops.Go(func() { c.live.run(ctx) })
 	}
+	c.hub.SetStatus(c.status.Snapshot)
 
 	c.receiver = gsi.New(gsi.Options{
 		Settings:  config,
@@ -112,6 +145,23 @@ func Start(opts Options) (*Core, error) {
 	})
 	watchdog := fsm.NewWatchdog(c.machine, heartbeat, logger)
 	c.loops.Go(func() { watchdog.Run(ctx) })
+
+	c.api, err = bridge.New(bridge.Options{
+		Token:       opts.BridgeToken,
+		Version:     opts.Version,
+		Origins:     opts.BridgeOrigins,
+		Logger:      logger,
+		Store:       db,
+		Settings:    config,
+		Maintenance: &c.maintenance,
+		Hub:         c.hub,
+		Recorder:    c.machine,
+		OBS:         obsSettings,
+	})
+	if err != nil {
+		c.Shutdown()
+		return nil, err
+	}
 	return c, nil
 }
 
@@ -120,10 +170,22 @@ func (c *Core) GSIHandler() http.Handler {
 	return c.receiver.Handler()
 }
 
+// BridgeHandler serves the window's REST and WebSocket API.
+func (c *Core) BridgeHandler() http.Handler {
+	return c.api
+}
+
+// Status reads the recorder's live status, the same one the window is sent.
+func (c *Core) Status() bridge.StatusSnapshot {
+	return c.status.Snapshot()
+}
+
 // Shutdown stops OBS, then everything else. A recording still running is left to the journal, and the
-// next launch finalizes it. Stop the GSI listener first, so no frame arrives at a closing database.
+// next launch finalizes it. Stop the listeners first, so no frame arrives at a closing database.
 func (c *Core) Shutdown() {
 	c.cancel()
+	// A WebSocket outlives its listener, and its window would otherwise wait on a dead recorder.
+	c.hub.Close()
 	if !waitFor(&c.loops, shutdownGrace) {
 		c.log.Warn("core: background work was still running at shutdown")
 	}
@@ -149,9 +211,33 @@ func waitFor(group *sync.WaitGroup, limit time.Duration) bool {
 	}
 }
 
+// hubEvents hands the state machine's events to the Hub.
+type hubEvents struct {
+	hub *bridge.Hub
+}
+
+func (e hubEvents) Publish(event string, payload map[string]any) {
+	e.hub.Publish(event, payload)
+}
+
+// publishStatusEvery keeps an open window's status card current until ctx ends.
+func publishStatusEvery(ctx context.Context, hub *bridge.Hub) {
+	ticker := time.NewTicker(statusEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			hub.PublishStatus()
+		}
+	}
+}
+
 // liveOBS is everything that exists only when the app really records.
 type liveOBS struct {
 	log        *slog.Logger
+	hub        *bridge.Hub
 	layout     obs.Layout
 	config     *settings.Store
 	clock      clock.Source
@@ -162,11 +248,12 @@ type liveOBS struct {
 	thumbnails *obs.Thumbnails
 	healer     *obs.Healer
 	guard      *obs.BlackFrameGuard
+	demand     *obs.Demand
 	scheduler  *obs.Scheduler
 	manager    *obs.Manager
 }
 
-func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, logger *slog.Logger) *liveOBS {
+func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, hub *bridge.Hub, logger *slog.Logger) *liveOBS {
 	layout := obs.NewLayout(opts.OBSRoot)
 	health := &obs.Health{}
 	events := obs.NewEvents(health, clk, logger)
@@ -178,7 +265,7 @@ func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, logger *
 		Clock:    clk,
 		Logger:   logger,
 	})
-	guard := obs.NewBlackFrameGuard(controller, health, nil, logger)
+	guard := obs.NewBlackFrameGuard(controller, health, hub, logger)
 	events.OnStarted(guard.ArmCheck)
 
 	job, err := procs.NewJob()
@@ -189,6 +276,7 @@ func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, logger *
 	}
 	return &liveOBS{
 		log:    logger,
+		hub:    hub,
 		layout: layout,
 		config: config,
 		clock:  clk,
@@ -211,13 +299,13 @@ func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, logger *
 
 // attach finishes the parts that read the machine, which itself needs the controller.
 func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
-	demand := obs.NewDemand(heartbeat, l.health, machine, l.clock, l.log)
-	l.scheduler = obs.NewScheduler(l.controller, l.health, demand, nil, l.log)
+	l.demand = obs.NewDemand(heartbeat, l.health, machine, l.clock, l.log)
+	l.scheduler = obs.NewScheduler(l.controller, l.health, l.demand, l.hub, l.log)
 	options := obs.ManagerOptions{
 		Layout:        l.layout,
 		Password:      func() string { return l.config.Get().OBSPassword },
 		Port:          func() int { return l.config.Get().OBSPort },
-		Demand:        demand,
+		Demand:        l.demand,
 		Health:        l.health,
 		Machine:       machine,
 		Log:           func(line string) { l.log.Info("obs-process: " + line) },
@@ -235,12 +323,24 @@ func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
 func (l *liveOBS) run(ctx context.Context) {
 	if err := l.writer.Configure(); err != nil {
 		l.log.Error("core: could not set up OBS, nothing will record until the next launch", "err", err)
+		// The scheduler would have published the status. The card still has to follow the feed.
+		publishStatusEvery(ctx, l.hub)
 		return
 	}
 	var loops sync.WaitGroup
 	loops.Go(func() { l.scheduler.Run(ctx) })
 	loops.Go(func() { l.manager.Run(ctx) })
 	loops.Wait()
+}
+
+// ReconcileAudioOnDemand applies edited audio sources to a running OBS.
+func (l *liveOBS) ReconcileAudioOnDemand() {
+	l.controller.ReconcileAudioOnDemand()
+}
+
+// ApplyProfile rewrites the recording profile for the next OBS launch.
+func (l *liveOBS) ApplyProfile() error {
+	return l.writer.ApplyProfile()
 }
 
 func (l *liveOBS) shutdown() {

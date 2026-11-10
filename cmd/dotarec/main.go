@@ -58,20 +58,11 @@ func serve(logger, wailsLogger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("mint the bridge token: %w", err)
 	}
-	api, err := bridge.New(bridge.Options{
-		Token:   token,
-		Version: appinfo.Version,
-		Origins: bridge.DefaultOrigins,
-		Logger:  logger,
-	})
-	if err != nil {
-		return err
-	}
-
 	options, err := recorderOptions(logger)
 	if err != nil {
 		return err
 	}
+	options.BridgeToken = token
 
 	servers := &loopbackServers{log: logger}
 	var recorder *core.Core
@@ -98,7 +89,7 @@ func serve(logger, wailsLogger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	if err := servers.start("bridge", appinfo.BridgePort, api); err != nil {
+	if err := servers.start("bridge", appinfo.BridgePort, recorder.BridgeHandler()); err != nil {
 		return err
 	}
 	if err := servers.start("gsi", appinfo.GSIPort, recorder.GSIHandler()); err != nil {
@@ -132,6 +123,8 @@ func recorderOptions(logger *slog.Logger) (core.Options, error) {
 		OBSSource:       appinfo.BundledOBSDir(),
 		OBSVersion:      appinfo.OBSVersion,
 		DryRun:          slices.Contains(os.Args[1:], dryRunFlag),
+		BridgeOrigins:   bridge.DefaultOrigins,
+		Version:         appinfo.Version,
 		Logger:          logger,
 	}, nil
 }

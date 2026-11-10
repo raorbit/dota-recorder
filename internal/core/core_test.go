@@ -10,13 +10,20 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
+	"github.com/raorbit/dota-recorder-go/internal/bridge"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
 var background = context.Background()
+
+const testBridgeToken = "test-token"
 
 func startDryRun(t *testing.T, dir string) *Core {
 	t.Helper()
@@ -25,6 +32,8 @@ func startDryRun(t *testing.T, dir string) *Core {
 		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
+		BridgeToken:     testBridgeToken,
+		Version:         "1.2.3",
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -175,6 +184,8 @@ func TestShutdownIsPromptWithNothingRecording(t *testing.T) {
 		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
+		BridgeToken:     testBridgeToken,
+		Version:         "1.2.3",
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err != nil {
@@ -186,5 +197,167 @@ func TestShutdownIsPromptWithNothingRecording(t *testing.T) {
 
 	if elapsed := time.Since(started); elapsed >= shutdownGrace {
 		t.Fatalf("shutdown took %v", elapsed)
+	}
+}
+
+func TestStartRefusesToRunWithoutABridgeToken(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Start(Options{
+		DataDir:         filepath.Join(dir, "data"),
+		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
+		DefaultVideoDir: filepath.Join(dir, "video"),
+		DryRun:          true,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil {
+		c.Shutdown()
+		t.Fatal("Start with no bridge token succeeded; the window's API must not run open")
+	}
+	// The database has to be closed again, or the temp folder can't be removed.
+	if err := os.Remove(filepath.Join(dir, "data", "dota-recorder.sqlite")); err != nil {
+		t.Fatalf("the database was left open: %v", err)
+	}
+}
+
+// bridgeGet reads a route of the window's API the way the window does.
+func bridgeGet[T any](t *testing.T, c *Core, path string) T {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	request.Header.Set(bridge.TokenHeader, testBridgeToken)
+	recorder := httptest.NewRecorder()
+	c.BridgeHandler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d (%s)", path, recorder.Code, recorder.Body.String())
+	}
+	var body T
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatalf("GET %s: %v (%s)", path, err, recorder.Body.String())
+	}
+	return body
+}
+
+func TestTheWindowSeesTheMatchTheRecorderWrote(t *testing.T) {
+	c := startDryRun(t, t.TempDir())
+	match := newReplay(t, c)
+
+	if got := bridgeGet[bridge.StatusSnapshot](t, c, "/status"); got.GSI.Connected || got.FSM.State != "IDLE" {
+		t.Fatalf("status before any frame = %+v", got)
+	}
+
+	match.post(frameOptions{gameState: "HERO_SELECTION", clock: -75})
+	match.post(frameOptions{gameState: "GAME_IN_PROGRESS", clock: 30})
+
+	during := bridgeGet[bridge.StatusSnapshot](t, c, "/status")
+	if !during.GSI.Connected || during.FSM.State != "RECORDING" {
+		t.Fatalf("status mid-match = %+v", during)
+	}
+	if direct := c.Status(); direct.FSM != during.FSM || direct.GSI.Connected != during.GSI.Connected {
+		t.Fatalf("the route and Status disagree: %+v and %+v", during, direct)
+	}
+
+	match.post(frameOptions{gameState: "GAME_IN_PROGRESS", kills: 1, clock: 120})
+	match.post(frameOptions{gameState: "POST_GAME", kills: 1, clock: 420})
+
+	type row struct {
+		ID   int64  `json:"id"`
+		Hero string `json:"hero"`
+	}
+	matches := bridgeGet[[]row](t, c, "/matches")
+	if len(matches) != 1 || matches[0].Hero != "npc_dota_hero_drow_ranger" {
+		t.Fatalf("matches = %+v", matches)
+	}
+	markers := bridgeGet[[]map[string]any](t, c, "/matches/"+strconv.FormatInt(matches[0].ID, 10)+"/markers")
+	if len(markers) != 1 {
+		t.Fatalf("markers = %v", markers)
+	}
+	if got := bridgeGet[bridge.StatusSnapshot](t, c, "/status"); got.FSM.State != "IDLE" {
+		t.Fatalf("status after the match = %+v", got)
+	}
+}
+
+func dialBridge(t *testing.T, c *Core) *websocket.Conn {
+	t.Helper()
+	server := httptest.NewServer(c.BridgeHandler())
+	t.Cleanup(server.Close)
+	ctx, cancel := context.WithTimeout(background, 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/ws?token="+testBridgeToken, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { conn.CloseNow() })
+	return conn
+}
+
+// readFrame returns the next frame's type and payload.
+func readFrame(t *testing.T, conn *websocket.Conn) (string, map[string]any, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(background, 5*time.Second)
+	defer cancel()
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	var frame struct {
+		Type    string         `json:"type"`
+		Payload map[string]any `json:"payload"`
+	}
+	if err := json.Unmarshal(data, &frame); err != nil {
+		t.Fatalf("frame: %v (%s)", err, data)
+	}
+	return frame.Type, frame.Payload, nil
+}
+
+// The library has no poll: without this frame a window left open would not show the match it just
+// watched being recorded.
+func TestAFinishedMatchIsAnnouncedToAnOpenWindow(t *testing.T) {
+	c := startDryRun(t, t.TempDir())
+	conn := dialBridge(t, c)
+	if kind, _, err := readFrame(t, conn); err != nil || kind != "status" {
+		t.Fatalf("first frame = %q, err = %v", kind, err)
+	}
+	match := newReplay(t, c)
+
+	match.post(frameOptions{gameState: "GAME_IN_PROGRESS", clock: 30})
+	match.post(frameOptions{gameState: "GAME_IN_PROGRESS", kills: 1, clock: 120})
+	match.post(frameOptions{gameState: "POST_GAME", kills: 1, clock: 420})
+
+	for {
+		kind, payload, err := readFrame(t, conn)
+		if err != nil {
+			t.Fatalf("no match.recorded frame arrived: %v", err)
+		}
+		if kind != "match.recorded" {
+			continue
+		}
+		if payload["hero"] != "npc_dota_hero_drow_ranger" || payload["markerCount"] != float64(1) || payload["id"] == nil {
+			t.Fatalf("payload = %v", payload)
+		}
+		return
+	}
+}
+
+func TestShutdownDisconnectsAnOpenWindow(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Start(Options{
+		DataDir:         filepath.Join(dir, "data"),
+		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
+		DefaultVideoDir: filepath.Join(dir, "video"),
+		DryRun:          true,
+		BridgeToken:     testBridgeToken,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := dialBridge(t, c)
+	if _, _, err := readFrame(t, conn); err != nil {
+		t.Fatal(err)
+	}
+
+	c.Shutdown()
+
+	if _, _, err := readFrame(t, conn); err == nil {
+		t.Fatal("the window's socket was still open after Shutdown")
 	}
 }
