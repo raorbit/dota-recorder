@@ -725,3 +725,28 @@ func TestTheGateIsAskedAfterTheInstallerIsVerifiedNotBefore(t *testing.T) {
 	}
 	h.wantState(State{Status: StatusDownloaded, Version: "4.0.0", Recording: true})
 }
+
+// A newer release was about to replace the staged installer, its download waiting on a match. With
+// background downloads then turned off it never arrives, and the staged one has to be the update
+// again, or the window has no install button for an installer that is sitting on disk.
+func TestTurningAutoUpdateOffBringsBackAStagedUpdateANewerOneWasReplacing(t *testing.T) {
+	h := newHarness(t, harnessOpts{busy: BusyRecording})
+	h.downloaded("1.2.0")
+	h.available("1.3.0")
+	h.wantState(State{Status: StatusAvailable, Version: "1.3.0", NotesURL: notes("1.3.0"), Recording: true})
+
+	h.c.SetAutoUpdate(false)
+
+	h.wantStatus(StatusDownloaded)
+	if got := h.c.State(); got.Version != "1.2.0" || got.Recording {
+		t.Fatalf("state = %+v, want the staged 1.2.0 back with no deferral flag", got)
+	}
+	if !h.armed(testIdleEvery) {
+		t.Fatal("the watch for a quiet moment to install was not armed again")
+	}
+	h.set(func(h *harness) { h.busy = NotBusy })
+	h.c.InstallNow()
+	if len(h.installs) != 1 || h.installs[0] != h.installerPath("1.2.0") {
+		t.Fatalf("installs = %v, want the staged 1.2.0", h.installs)
+	}
+}

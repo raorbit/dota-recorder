@@ -436,11 +436,23 @@ func (c *Controller) SetAutoUpdate(on bool) bool {
 	defer c.mu.Unlock()
 	if c.snapshot.Status == StatusAvailable {
 		c.clearRetryLocked()
-		if c.snapshot.Recording || c.snapshot.Unreachable {
+		if !c.fallBackToStagedLocked() && (c.snapshot.Recording || c.snapshot.Unreachable) {
 			c.set(c.snapshot.plain())
 		}
 	}
 	return applied
+}
+
+// fallBackToStagedLocked makes a staged installer the update again when the newer release that was
+// about to replace it won't be downloaded after all. Left showing the newer one as available, the
+// window would have no install button, and nothing would ever install the installer already on disk.
+func (c *Controller) fallBackToStagedLocked() bool {
+	if c.staged == nil {
+		return false
+	}
+	c.set(c.stagedState())
+	c.armIdleCheckLocked()
+	return true
 }
 
 // InstallNow installs the downloaded update (the window's "Restart to update"). It asks the gate
@@ -674,6 +686,7 @@ func (c *Controller) tryDownload() {
 	// recording could otherwise fire after the user turned auto-update off.
 	if !c.prefs.AutoUpdate() {
 		c.clearRetryLocked()
+		c.fallBackToStagedLocked()
 		c.mu.Unlock()
 		return
 	}
@@ -688,6 +701,9 @@ func (c *Controller) tryDownload() {
 	if !c.prefs.AutoUpdate() || c.snapshot.Status != StatusAvailable {
 		c.downloading = false
 		c.clearRetryLocked()
+		if c.snapshot.Status == StatusAvailable {
+			c.fallBackToStagedLocked()
+		}
 		return
 	}
 	if busy != NotBusy {
