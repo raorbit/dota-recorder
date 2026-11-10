@@ -19,7 +19,7 @@ Nothing here has been done. Each step says what would count as passing.
 | Clips, enrichment, retention (M3)            | yes, with race  | no               | no (ffmpeg cut tested for real) |
 | Setup, preview, audio pickers (M4)           | yes             | no               | no                              |
 | Updater, sign-in start, folder picker (M4)   | yes             | no               | no                              |
-| Installer, release workflow (M4)             | script compiles | no               | never run                       |
+| Installer, release workflow (M4)             | builds, checks pass | no               | never run                       |
 
 ## 2. Checks that need a person, in order
 
@@ -178,4 +178,6 @@ them is mechanical, and the tests name most of them, so a missed one fails.
   its page. Wails v3.1.0 has no navigation veto. The page has a strict CSP and no external links,
   and Wails dispatches bound calls only from its own origin, but this has not been tested.
 - **Window-open memory.** 357 MB against a 170 MB target, from M0.
-- **The installer's size.** The plan estimated about 250 MB. No real installer has been built.
+- **The installer has been built once and never run.** With OBS 32.1.2 and ffmpeg inside it came
+  to 170 MB (0.1.20's is 344 MB; the plan estimated about 250), `makensis` took under three minutes,
+  and `tools/release` wrote its checksums and passed it. Whether it installs is check 3 above.
