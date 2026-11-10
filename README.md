@@ -22,8 +22,12 @@ OBS and ffmpeg carry over unchanged.
 
 ## Status
 
-**M0 — bootstrap and spike**: the gate passed ([results](docs/M0-spike.md)). Nothing records yet: the
-app is the tray, the window and a bridge that answers `/health`. M1 adds the record path.
+**M2 — library and playback.** The M0 gate passed ([results](docs/M0-spike.md)), M1 added the record
+path, and the window can now browse, filter, play, seek to markers, star and delete recordings, with
+the status card and the library kept live over the WebSocket. Still to come: cutting clips,
+enrichment and retention (M3), then setup, the scene preview, the audio pickers, the updater and
+packaging (M4). `dotarec.exe --dry-run` watches matches without starting OBS, which is how the app
+runs beside an installed 0.1.x.
 
 ## Layout
 
@@ -49,8 +53,7 @@ scripts/              measure-footprint.ps1, spike-gate.ps1 (+ gsi-replay / veri
 docs/                 ARCHITECTURE.md, milestone notes, media
 ```
 
-So far only `appinfo`, `logging`, `bridge`, `gsi`, `procs` and `shell` exist; the rest arrive with
-their milestones. Only `cmd/dotarec` and `internal/shell` may import Wails (a test enforces it);
+`clip`, `enrich`, `retention` and `setup` don't exist yet; they arrive with M3 and M4. Only `cmd/dotarec` and `internal/shell` may import Wails (a test enforces it);
 every other package builds and tests without it, so the two-process fallback (a window-only child)
 stays cheap if the one-process model ever has to go.
 

@@ -44,11 +44,13 @@ because there is no second process to watch, and `taskkill` stays only for order
 The window is a Wails v3 `WebviewWindow` with the native title bar (the custom frame and its three
 window-control bindings from 0.1.x are gone). Rules:
 
-- At most one window. Closing it destroys it; the tray re-creates it on the next click.
+- At most one window. Closing it destroys it; the tray re-creates it on the next click, where the
+  last one was (and maximised if that one was), unless that place is no longer on a display.
 - Quit only from the tray menu. Closing the last window never quits
   (`DisableQuitOnLastWindowClosed`), because the app's job is to keep recording from the tray.
 - The toast for "still running in the tray" and the background notifications (orphaned recording,
-  low disk) are owned by the always-alive process, never by the renderer.
+  low disk) are owned by the always-alive process, never by the renderer. The shell reads the
+  recorder's status every 3 s for them, in process, and a click on one brings the window back.
 - Shortly after a close, and 10 s after startup, the process hands its idle memory back to Windows
   (`procs.ReleaseMemory`). WebView2's client DLLs and the embedded frontend would otherwise stay
   resident for hours with nothing reading them.
@@ -106,6 +108,32 @@ no desktop dependency.
 | Updater                | electron-updater                       | own: GitHub release JSON, SHA-256 from checksums.txt, silent NSIS install when idle                      |
 | Logging                | Logback + RotatingLog                  | `log/slog` + lumberjack, one capped file under `%APPDATA%\dota-recorder-go\log`                         |
 | Packaging              | electron-builder NSIS                  | `makensis` on `build/windows/installer.nsi`, which carries the firewall rule                            |
+
+## The window's API
+
+`internal/bridge` serves the React app the same REST and WebSocket contract 0.1.x did, so the
+renderer's client code is unchanged apart from the port.
+
+| Route                                                  | Since | Notes                                                           |
+| ------------------------------------------------------ | ----- | --------------------------------------------------------------- |
+| `GET /health`                                          | M0    | version, schema version                                         |
+| `GET /status`, `GET /ws`                               | M2    | one snapshot source for both; a status frame every 5 s          |
+| `POST /recording/stop`                                 | M2    | force-finalize, and stop an output the machine lost track of    |
+| `GET /matches`, `/matches/{id}`, `/markers`, `/pauses` | M2    | filters: `bucket`, `result`, `q`, `from`, `to`                  |
+| `PATCH`, `DELETE /matches/{id}`                        | M2    | star; delete under the maintenance lock, files before rows      |
+| `GET /matches/{id}/video/stream`                       | M2    | HTTP Range, capped at 4 MB a response                           |
+| `GET /buckets/counts`                                  | M2    | always all seven keys                                           |
+| `GET /clips`, `/matches/{id}/clips`, `PATCH`, `DELETE` | M2    | `clip.deleted` goes to every open view                          |
+| `GET /clips/{id}/video/stream`, `/clips/{id}/thumb`    | M2    | same containment check as the match stream                      |
+| `POST /matches/{id}/clips`                             | M3    | answers 501 with a plain message until the clipper exists       |
+| `GET`, `PUT /settings`                                 | M2    | partial update; storage paths probed before the settings lock   |
+| `GET /storage/usage`                                   | M2    | per-drive used, free and total                                  |
+| `/obs/preview`, `/audio/inputs`, `/setup/gsi/*`        | M4    | not served yet                                                  |
+
+The frames on `/ws` are `status`, `match.recorded` and `clip.deleted` today; the clip progress,
+enrichment, retention and low-disk frames arrive with the packages that send them (M3). A client
+that stops reading is dropped rather than waited on, because events are published from inside the
+state machine.
 
 ## Security model (unchanged in scope)
 
@@ -171,8 +199,9 @@ code (the milestone that owns it in brackets). The 0.1.x document explains each 
   timestamped file backup; a 0.1.x database opens untouched. [M1]
 - Game Capture bound to `Dota 2:SDL_app:dota2.exe` in window mode, inner-fit bounds re-asserted on
   every connect (the 4K crop and the wrong-app capture). [M1]
-- Range streaming for playback, thumbnails, the status WebSocket, origin rules including the
-  `null` / `file://` Origin quirk. [M2]
+- Range streaming for playback, clip thumbnails, the status WebSocket with its first frame always
+  the status, and the origin allow-list. The window has a real http origin under Wails, so the
+  `null` / `file://` Origin quirk of the packaged 0.1.x cannot occur. [M2]
 - Clips: stream-copy cut with `-ss` before `-i`, x264 veryfast fallback, 480 px thumbnail; the
   rampage detector and clip queue. [M3]
 - Retention: files deleted before rows, offline drives excluded, per-item failures skipped; the
