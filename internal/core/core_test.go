@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
+	"github.com/raorbit/dota-recorder-go/internal/retention"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
@@ -442,5 +443,31 @@ func TestAFinishedMatchIsLookedUpWithoutWaitingForThePoll(t *testing.T) {
 	matches, err := c.db.FindAllMatches(background)
 	if err != nil || len(matches) != 1 || matches[0].EnrichmentState != "pending" {
 		t.Fatalf("matches = %+v, err = %v", matches, err)
+	}
+}
+
+// A dry run watches matches another app is recording, and may be shown that app's library. Sweeping or
+// archiving there would delete or move recordings that aren't this app's to manage.
+func TestADryRunNeverRunsRetention(t *testing.T) {
+	c := startDryRun(t, t.TempDir())
+
+	if c.sweeper != nil {
+		t.Fatal("a dry run built the retention sweeper")
+	}
+	if got := c.Status().Storage.LowDisk; got != nil {
+		t.Fatalf("low disk = %+v from a recorder with no free-space check", got)
+	}
+}
+
+func TestALowDiskObservationKeepsItsFieldsInTheStatus(t *testing.T) {
+	if got := lowDiskStatus(nil); got != nil {
+		t.Fatalf("a healthy drive became %+v", got)
+	}
+
+	got := lowDiskStatus(&retention.LowDisk{FreeBytes: 1 << 30, ThresholdBytes: 5 << 30, Message: "Low disk space", ObservedAtMs: 7})
+
+	want := bridge.LowDisk{FreeBytes: 1 << 30, ThresholdBytes: 5 << 30, Message: "Low disk space", ObservedAtMs: 7}
+	if got == nil || *got != want {
+		t.Fatalf("status = %+v, want %+v", got, want)
 	}
 }

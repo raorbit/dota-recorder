@@ -20,6 +20,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/gsi"
 	"github.com/raorbit/dota-recorder-go/internal/obs"
 	"github.com/raorbit/dota-recorder-go/internal/procs"
+	"github.com/raorbit/dota-recorder-go/internal/retention"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
@@ -64,6 +65,8 @@ type Core struct {
 	receiver *gsi.Receiver
 	machine  *fsm.Machine
 	live     *liveOBS // nil in a dry run
+	// sweeper keeps recordings inside the disk budgets. Nil in a dry run.
+	sweeper *retention.Sweeper
 	// job holds OBS and ffmpeg, so they die with this process however it ends. Nil if Windows
 	// refused to make one.
 	job    *procs.Job
@@ -187,6 +190,23 @@ func Start(opts Options) (*Core, error) {
 		}
 		obsSettings = c.live
 		c.loops.Go(func() { c.live.run(ctx) })
+
+		// Not in a dry run: what a dry run can see may be another app's library, and it must never
+		// delete or move a recording on its own.
+		lowDisk := &retention.LowDiskState{}
+		c.sweeper = retention.NewSweeper(retention.SweeperOptions{
+			Store:     db,
+			Settings:  config,
+			Lock:      &c.maintenance,
+			Publisher: c.hub,
+			LowDisk:   lowDisk,
+			Clock:     clk,
+			Logger:    logger,
+		})
+		archiver := retention.NewArchiver(retention.ArchiverOptions{Sweeper: c.sweeper, Logger: logger})
+		c.loops.Go(func() { c.sweeper.Run(ctx) })
+		c.loops.Go(func() { archiver.Run(ctx) })
+		c.status.LowDisk = func() *bridge.LowDisk { return lowDiskStatus(lowDisk.Current()) }
 	}
 	c.hub.SetStatus(c.status.Snapshot)
 
@@ -269,6 +289,20 @@ func waitFor(group *sync.WaitGroup, limit time.Duration) bool {
 		return true
 	case <-time.After(limit):
 		return false
+	}
+}
+
+// lowDiskStatus puts a low-disk observation in the status snapshot's shape, nil while the drive is
+// healthy.
+func lowDiskStatus(observed *retention.LowDisk) *bridge.LowDisk {
+	if observed == nil {
+		return nil
+	}
+	return &bridge.LowDisk{
+		FreeBytes:      observed.FreeBytes,
+		ThresholdBytes: observed.ThresholdBytes,
+		Message:        observed.Message,
+		ObservedAtMs:   observed.ObservedAtMs,
 	}
 }
 
