@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/raorbit/dota-recorder-go/internal/clip"
+	"github.com/raorbit/dota-recorder-go/internal/clock"
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
@@ -59,6 +61,14 @@ func newFixture(t *testing.T, customize ...func(*Options)) *fixture {
 	f.hub.SetStatus(func() StatusSnapshot { return *f.status.Load() })
 	t.Cleanup(f.hub.Close)
 
+	// The real service, never started: a clip is queued and stays pending.
+	clips, err := clip.New(clip.Options{
+		Store: db, Settings: config, Publisher: f.hub, Clock: clock.System(), Logger: quietLog(), Maintenance: f.lock,
+	})
+	if err != nil {
+		t.Fatalf("build the clip service: %v", err)
+	}
+
 	opts := Options{
 		Token:       testToken,
 		Version:     "1.2.3",
@@ -69,6 +79,7 @@ func newFixture(t *testing.T, customize ...func(*Options)) *fixture {
 		Maintenance: f.lock,
 		Hub:         f.hub,
 		Recorder:    f.recorder,
+		Clips:       clips,
 		OBS:         f.obs,
 	}
 	for _, change := range customize {

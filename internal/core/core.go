@@ -13,6 +13,7 @@ import (
 
 	"github.com/raorbit/dota-recorder-go/internal/appinfo"
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
+	"github.com/raorbit/dota-recorder-go/internal/clip"
 	"github.com/raorbit/dota-recorder-go/internal/clock"
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
 	"github.com/raorbit/dota-recorder-go/internal/gsi"
@@ -41,6 +42,8 @@ type Options struct {
 	OBSRoot    string
 	OBSSource  string
 	OBSVersion string
+	// FFmpegPath is the ffmpeg that cuts clips. Blank leaves it to the PATH.
+	FFmpegPath string
 	// DryRun ingests GSI, runs the state machine and writes the journal without ever starting OBS.
 	DryRun bool
 	// BridgeToken is this launch's secret for the window's API, and BridgeOrigins the origins a window
@@ -58,9 +61,12 @@ type Core struct {
 	receiver *gsi.Receiver
 	machine  *fsm.Machine
 	live     *liveOBS // nil in a dry run
-	hub      *bridge.Hub
-	api      *bridge.Server
-	status   bridge.StatusSources
+	// job holds OBS and ffmpeg, so they die with this process however it ends. Nil if Windows
+	// refused to make one.
+	job    *procs.Job
+	hub    *bridge.Hub
+	api    *bridge.Server
+	status bridge.StatusSources
 
 	cancel context.CancelFunc
 	loops  sync.WaitGroup
@@ -105,7 +111,42 @@ func Start(opts Options) (*Core, error) {
 
 	heartbeat := gsi.NewHeartbeat(clk)
 	c.hub = bridge.NewHub(logger)
-	machineOptions := fsm.Options{Store: db, Settings: config, Publisher: hubEvents{c.hub}, Clock: clk, Logger: logger}
+
+	c.job, err = procs.NewJob()
+	if err != nil {
+		// Only the hard-crash reaping is lost: an orderly quit still ends OBS and ffmpeg.
+		logger.Warn("core: no job object, OBS or ffmpeg could outlive a crash of this process", "err", err)
+		c.job = nil
+	}
+	// Assigned only when there is a job, so the clipper sees a nil interface without one.
+	var clipJob clip.JobAssigner
+	if c.job != nil {
+		clipJob = c.job
+	}
+	clips, err := clip.New(clip.Options{
+		Store:       db,
+		Settings:    config,
+		Publisher:   c.hub,
+		Clock:       clk,
+		Logger:      logger,
+		FFmpeg:      opts.FFmpegPath,
+		Job:         clipJob,
+		Maintenance: &c.maintenance,
+	})
+	if err != nil {
+		c.Shutdown()
+		return nil, fmt.Errorf("build the clip service: %w", err)
+	}
+	c.loops.Go(func() { clips.Run(ctx) })
+
+	machineOptions := fsm.Options{
+		Store:       db,
+		Settings:    config,
+		Publisher:   hubEvents{c.hub},
+		Clock:       clk,
+		AutoClipper: clips,
+		Logger:      logger,
+	}
 	// Assigned only when there is an OBS, so the bridge sees a nil interface in a dry run.
 	var obsSettings bridge.OBSSettings
 	if opts.DryRun {
@@ -121,7 +162,7 @@ func Start(opts Options) (*Core, error) {
 		}
 		c.loops.Go(func() { publishStatusEvery(ctx, c.hub) })
 	} else {
-		c.live = newLiveOBS(opts, config, clk, c.hub, logger)
+		c.live = newLiveOBS(opts, config, clk, c.hub, c.job, logger)
 		machineOptions.Recorder, machineOptions.Thumbs, machineOptions.Restarter = c.live.controller, c.live.thumbnails, c.live.healer
 		c.machine = fsm.New(machineOptions)
 		c.live.attach(c.machine, heartbeat)
@@ -156,6 +197,7 @@ func Start(opts Options) (*Core, error) {
 		Maintenance: &c.maintenance,
 		Hub:         c.hub,
 		Recorder:    c.machine,
+		Clips:       clips,
 		OBS:         obsSettings,
 	})
 	if err != nil {
@@ -191,6 +233,11 @@ func (c *Core) Shutdown() {
 	}
 	if c.live != nil {
 		c.live.shutdown()
+	}
+	if c.job != nil {
+		if err := c.job.Close(); err != nil {
+			c.log.Warn("core: closing the job object", "err", err)
+		}
 	}
 	if err := c.db.Close(); err != nil {
 		c.log.Warn("core: closing the database", "err", err)
@@ -253,7 +300,7 @@ type liveOBS struct {
 	manager    *obs.Manager
 }
 
-func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, hub *bridge.Hub, logger *slog.Logger) *liveOBS {
+func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, hub *bridge.Hub, job *procs.Job, logger *slog.Logger) *liveOBS {
 	layout := obs.NewLayout(opts.OBSRoot)
 	health := &obs.Health{}
 	events := obs.NewEvents(health, clk, logger)
@@ -268,12 +315,6 @@ func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, hub *bri
 	guard := obs.NewBlackFrameGuard(controller, health, hub, logger)
 	events.OnStarted(guard.ArmCheck)
 
-	job, err := procs.NewJob()
-	if err != nil {
-		// Only the hard-crash reaping is lost: an orderly quit still ends OBS.
-		logger.Warn("core: no job object, OBS could outlive a crash of this process", "err", err)
-		job = nil
-	}
 	return &liveOBS{
 		log:    logger,
 		hub:    hub,
@@ -348,11 +389,6 @@ func (l *liveOBS) shutdown() {
 	// Before the socket closes, so the client sees OBS go away rather than the reverse.
 	l.manager.Shutdown()
 	l.controller.Close()
-	if l.job != nil {
-		if err := l.job.Close(); err != nil {
-			l.log.Warn("core: closing the job object", "err", err)
-		}
-	}
 }
 
 // legacyIsCapturingDota reports that the installed 0.1.x app and Dota are both running. 0.1.x's Game

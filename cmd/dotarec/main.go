@@ -137,6 +137,7 @@ func recorderOptions(logger *slog.Logger) (core.Options, error) {
 		OBSRoot:         obsDir,
 		OBSSource:       appinfo.BundledOBSDir(),
 		OBSVersion:      appinfo.OBSVersion,
+		FFmpegPath:      appinfo.FFmpegPath(),
 		DryRun:          slices.Contains(os.Args[1:], dryRunFlag),
 		BridgeOrigins:   bridge.DefaultOrigins,
 		Version:         appinfo.Version,

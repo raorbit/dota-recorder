@@ -65,6 +65,8 @@ type Options struct {
 	Maintenance sync.Locker
 	Hub         *Hub
 	Recorder    Recorder
+	// Clips cuts clips.
+	Clips ClipCutter
 	// OBS applies saved settings, and is nil in a dry run.
 	OBS OBSSettings
 }
@@ -81,6 +83,7 @@ type Server struct {
 	maintenance sync.Locker
 	hub         *Hub
 	recorder    Recorder
+	clips       ClipCutter
 	obs         OBSSettings
 }
 
@@ -110,6 +113,8 @@ func New(opts Options) (*Server, error) {
 		return nil, errors.New("bridge: a hub is required")
 	case opts.Recorder == nil:
 		return nil, errors.New("bridge: a recorder is required")
+	case opts.Clips == nil:
+		return nil, errors.New("bridge: a clip cutter is required")
 	}
 	origins := make(map[string]struct{}, len(opts.Origins))
 	for _, origin := range opts.Origins {
@@ -126,6 +131,7 @@ func New(opts Options) (*Server, error) {
 		maintenance: opts.Maintenance,
 		hub:         opts.Hub,
 		recorder:    opts.Recorder,
+		clips:       opts.Clips,
 		obs:         opts.OBS,
 	}
 	s.route("GET /health", s.handleHealth)

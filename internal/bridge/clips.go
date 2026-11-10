@@ -5,8 +5,15 @@ import (
 	"errors"
 	"net/http"
 
+	"github.com/raorbit/dota-recorder-go/internal/clip"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
+
+// ClipCutter queues a clip of a match's recording and returns the new clip's id. A refusal the user
+// should read comes back as a *clip.ValidationError.
+type ClipCutter interface {
+	CreateManual(ctx context.Context, matchRowID int64, startS, endS float64, label string) (int64, error)
+}
 
 // clipJSON is the row as the renderer reads it (Clip in frontend/src/api/client.ts).
 type clipJSON struct {
@@ -86,8 +93,8 @@ func (s *Server) listMatchClips(w http.ResponseWriter, r *http.Request) error {
 	return writeJSON(w, http.StatusOK, toClipsJSON(clips))
 }
 
-// createClip is where the ffmpeg clipper plugs in, and until then says so plainly instead of failing
-// with a bare 404 the renderer can't explain.
+// createClip queues a clip and answers 202 with its row, still pending: the cut happens in the
+// background and its progress arrives as clip.progress and clip.ready frames.
 func (s *Server) createClip(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
@@ -96,7 +103,27 @@ func (s *Server) createClip(w http.ResponseWriter, r *http.Request) error {
 	if _, err := s.findMatch(r.Context(), id); err != nil {
 		return err
 	}
-	return &apiError{status: http.StatusNotImplemented, message: "Cutting clips isn't available in this build yet."}
+	var request struct {
+		StartOffsetS float64 `json:"startOffsetS"`
+		EndOffsetS   float64 `json:"endOffsetS"`
+		Label        string  `json:"label"`
+	}
+	if err := decodeBody(w, r, &request); err != nil {
+		return err
+	}
+	clipID, err := s.clips.CreateManual(r.Context(), id, request.StartOffsetS, request.EndOffsetS, request.Label)
+	var refused *clip.ValidationError
+	if errors.As(err, &refused) {
+		return badRequest("%s", refused.Message)
+	}
+	if err != nil {
+		return err
+	}
+	created, err := s.findClip(r.Context(), clipID)
+	if err != nil {
+		return err
+	}
+	return writeJSON(w, http.StatusAccepted, toClipJSON(created))
 }
 
 func (s *Server) findClip(ctx context.Context, id int64) (store.Clip, error) {

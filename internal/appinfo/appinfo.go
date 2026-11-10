@@ -36,6 +36,9 @@ const (
 	// BundledOBSEnv overrides where the read-only copy of OBS is found.
 	BundledOBSEnv = "DOTAREC_OBS_SOURCE"
 
+	// FFmpegEnv overrides which ffmpeg cuts clips. 0.1.x read the same variable.
+	FFmpegEnv = "DOTAREC_FFMPEG_PATH"
+
 	dataDirName     = "dota-recorder-go"
 	databaseName    = "dota-recorder.sqlite"
 	videoFolderName = "Dota2RecGo"
@@ -114,6 +117,32 @@ func BundledOBSDir() string {
 		}
 	}
 	return ""
+}
+
+// FFmpegPath returns the ffmpeg that cuts clips: the override if that file exists, then beside the
+// executable as an install lays it out, then the fetched copy in a development tree. With none of
+// those it is plain "ffmpeg", left for the PATH to resolve, so a clip fails with a clear error from
+// the launch rather than here.
+func FFmpegPath() string {
+	var candidates []string
+	if override := os.Getenv(FFmpegEnv); override != "" {
+		candidates = append(candidates, override)
+	}
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates,
+			filepath.Join(dir, "ffmpeg", "ffmpeg.exe"),
+			filepath.Join(dir, "..", "build", "ffmpeg", "ffmpeg.exe"))
+	}
+	if wd, err := os.Getwd(); err == nil {
+		candidates = append(candidates, filepath.Join(wd, "build", "ffmpeg", "ffmpeg.exe"))
+	}
+	for _, candidate := range candidates {
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate
+		}
+	}
+	return "ffmpeg"
 }
 
 func underDataDir(name string) (string, error) {

@@ -361,3 +361,26 @@ func TestShutdownDisconnectsAnOpenWindow(t *testing.T) {
 		t.Fatal("the window's socket was still open after Shutdown")
 	}
 }
+
+// A dry run has no video to cut, so the refusal is the proof: it comes from the clip service, with
+// its reason, rather than from a route with nothing behind it.
+func TestTheWindowsClipRequestReachesTheClipService(t *testing.T) {
+	c := startDryRun(t, t.TempDir())
+	match := newReplay(t, c)
+	match.post(frameOptions{gameState: "GAME_IN_PROGRESS", clock: 30})
+	match.post(frameOptions{gameState: "POST_GAME", clock: 420})
+	matches, err := c.db.FindAllMatches(background)
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("matches = %d, err = %v", len(matches), err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "/matches/"+strconv.FormatInt(matches[0].ID, 10)+"/clips",
+		strings.NewReader(`{"startOffsetS": 5, "endOffsetS": 15}`))
+	request.Header.Set(bridge.TokenHeader, testBridgeToken)
+	recorder := httptest.NewRecorder()
+	c.BridgeHandler().ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "no recorded video") {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}

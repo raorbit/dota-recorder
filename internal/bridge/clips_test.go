@@ -114,13 +114,69 @@ func TestCuttingAClipForAnUnknownMatchIsNotFound(t *testing.T) {
 	wantStatus(t, rec, http.StatusNotFound)
 }
 
-func TestCuttingAClipIsNotImplementedYet(t *testing.T) {
-	// The clipper lands in a later milestone. Until then the renderer gets a message it can show.
+func TestCuttingAClipQueuesItAndAnswersWithThePendingRow(t *testing.T) {
 	f := newClipFixture(t)
-	rec := f.do(http.MethodPost, fmt.Sprintf("/matches/%d/clips", f.matchID), map[string]any{"startOffsetS": 0, "endOffsetS": 5})
-	wantStatus(t, rec, http.StatusNotImplemented)
-	if got := failureMessage(t, rec); got == "" {
-		t.Fatal("the 501 has no message")
+	events := tapClipEvents(t, f.hub)
+
+	rec := f.do(http.MethodPost, fmt.Sprintf("/matches/%d/clips", f.matchID),
+		map[string]any{"startOffsetS": 30, "endOffsetS": 45.5, "label": "triple kill"})
+
+	wantStatus(t, rec, http.StatusAccepted)
+	row := decode[clipJSON](t, rec)
+	if row.ParentMatchID != f.matchID || row.Kind != "manual" || row.Status != "pending" {
+		t.Fatalf("row = %+v, want a pending manual clip of match %d", row, f.matchID)
+	}
+	if row.StartOffsetS != 30 || row.EndOffsetS != 45.5 || row.Label == nil || *row.Label != "triple kill" {
+		t.Fatalf("row = %+v", row)
+	}
+	if row.VideoPath != nil {
+		t.Fatalf("video path = %q before anything was cut", *row.VideoPath)
+	}
+	if _, err := f.db.FindClip(context.Background(), row.ID); err != nil {
+		t.Fatalf("the clip was not stored: %v", err)
+	}
+	// Every open view hears about it, so the player's strip shows the pending clip at once.
+	select {
+	case raw := <-events.frames:
+		var frame hubFrame
+		if err := json.Unmarshal(raw, &frame); err != nil || frame.Type != "clip.created" {
+			t.Fatalf("frame = %s, err = %v, want clip.created", raw, err)
+		}
+	case <-time.After(hubTestTimeout):
+		t.Fatal("no clip.created frame arrived")
+	}
+}
+
+func TestABadClipRequestIsRefusedWithAReasonAndStoresNothing(t *testing.T) {
+	f := newClipFixture(t)
+	noVideo := f.insertMatch(store.NewMatch{Hero: "lina"})
+	cases := []struct {
+		name    string
+		matchID int64
+		body    any
+		want    string
+	}{
+		{"an empty range", f.matchID, map[string]any{"startOffsetS": 30, "endOffsetS": 30}, "empty range"},
+		{"a range longer than the limit", f.matchID, map[string]any{"startOffsetS": 0, "endOffsetS": 5 * 60 * 60}, "exceeds max"},
+		{"a label longer than the limit", f.matchID, map[string]any{"startOffsetS": 0, "endOffsetS": 5, "label": strings.Repeat("x", 201)}, "label exceeds"},
+		{"a match with no recording", noVideo, map[string]any{"startOffsetS": 0, "endOffsetS": 5}, "no recorded video"},
+		// JSON has no NaN or infinity, so a number too large for a float is the nearest a client gets.
+		{"a number that isn't finite", f.matchID, `{"startOffsetS": 1e999, "endOffsetS": 5}`, "invalid request body"},
+		{"no body", f.matchID, nil, "request body"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := f.do(http.MethodPost, fmt.Sprintf("/matches/%d/clips", tc.matchID), tc.body)
+
+			wantStatus(t, rec, http.StatusBadRequest)
+			if message := failureMessage(t, rec); !strings.Contains(message, tc.want) {
+				t.Fatalf("message = %q, want it to mention %q", message, tc.want)
+			}
+		})
+	}
+	clips, err := f.db.FindAllClips(context.Background())
+	if err != nil || len(clips) != 0 {
+		t.Fatalf("clips = %d, err = %v, want none stored", len(clips), err)
 	}
 }
 
