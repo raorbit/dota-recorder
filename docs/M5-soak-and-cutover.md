@@ -33,12 +33,14 @@ Do them in this order: each one is cheaper than the next and catches what would 
    (`%APPDATA%\dota-recorder-go\log`). This is the check M1 has been waiting on.
 2. **The window, by hand.** With that match in the library: play, seek, cut a clip from the player
    and watch its progress, star, delete, the settings pages (scene preview, audio pickers, the
-   folder picker, launch at sign-in), close to tray and reopen. Pass: nothing that 0.1.20 does is
-   missing or broken.
+   folder picker), close to tray and reopen. Pass: nothing that 0.1.20 does is missing or broken.
+   Launch at sign-in and updates do nothing in a copy run from `bin\`, on purpose, so they wait
+   for the next two checks.
 3. **The installer on a clean Windows user.** `task fetch`, `task package`, then run the installer
    as a user who has never had either app. Pass: it installs without the firewall prompt failing
-   the install, the app starts, OBS is copied on first run, a match records, and the uninstaller
-   leaves the library and removes the rest.
+   the install, the app starts, OBS is copied on first run, a match records, launch at sign-in
+   brings it back in the tray after signing out and in, and the uninstaller leaves the library and
+   removes the rest.
 4. **An update from a staged release.** Publish a real release, install it, then publish a newer
    one (section 5 says how to keep this from reaching anyone else). Pass: the app finds it,
    downloads and verifies it, "Restart to update" installs it and the app comes back; then again

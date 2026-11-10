@@ -44,6 +44,9 @@ const (
 	ReleaseOwner = "raorbit"
 	ReleaseRepo  = "dota-recorder-go"
 
+	// uninstallerName is the file build/windows/installer.nsi writes beside the exe.
+	uninstallerName = "uninstall.exe"
+
 	dataDirName     = "dota-recorder-go"
 	databaseName    = "dota-recorder.sqlite"
 	videoFolderName = "Dota2RecGo"
@@ -52,11 +55,25 @@ const (
 // Version is stamped at link time (see the Taskfile). A plain go build reports "dev".
 var Version = "dev"
 
-// IsInstalledBuild reports whether this executable is one a user would install, as opposed to a
-// development or debug build sitting in a source tree. Only an installed build updates itself or
-// registers itself to start at sign-in: either would otherwise point Windows at a build folder.
+// IsInstalledBuild reports whether this is a copy the installer put on the machine, as opposed to a
+// build sitting in a source tree. Only an installed copy updates itself or registers itself to start
+// at sign-in: from a build folder, either would point Windows at that folder, and an update would
+// install over the real app from it. A release version alone doesn't tell them apart, because `task
+// build` stamps one too, so the installer's own uninstaller beside the exe is the evidence.
 func IsInstalledBuild() bool {
-	return isInstalledVersion(Version)
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	return isInstalled(Version, filepath.Dir(exe))
+}
+
+func isInstalled(version, exeDir string) bool {
+	if !isInstalledVersion(version) {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(exeDir, uninstallerName))
+	return err == nil && info.Mode().IsRegular()
 }
 
 func isInstalledVersion(version string) bool {

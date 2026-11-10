@@ -179,9 +179,12 @@ those are methods on `shell.Host`, bound by Wails behind the same `window.dotare
 | `InstallUpdateNow`                     | runs the staged installer and quits, never during a match               |
 | `OpenReleaseNotes`                     | the release page, with the URL built here from a version                |
 
-The two preferences live in `app-prefs.json` beside `settings.json`, as in 0.1.x. A development or
-debug build keeps them but neither registers itself at sign-in nor updates itself: both would point
-Windows at a build folder.
+The two preferences live in `app-prefs.json` beside `settings.json`, as in 0.1.x. Only a copy the
+installer put on the machine acts on them. A build run from a source tree keeps them but neither
+registers itself at sign-in nor updates itself: the first would point Windows at a build folder,
+and the second would install over the real app from one. A release version doesn't tell the two
+apart, since `task build` stamps one too, so the test is the installer's `uninstall.exe` beside the
+exe.
 
 ### The updater
 
