@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/raorbit/dota-recorder-go/internal/obs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
@@ -43,10 +44,14 @@ type SettingsStore interface {
 	Try(mutate func(*settings.Settings) error) error
 }
 
-// OBSSettings applies saved settings to OBS.
-type OBSSettings interface {
+// OBS is what the settings pages reach of OBS: saved settings are applied to it, and the scene
+// preview and the audio pickers are read from it.
+type OBS interface {
 	ReconcileAudioOnDemand()
 	ApplyProfile() error
+	// ScenePreview returns a data URI of the scene, blank when OBS has no frame to give.
+	ScenePreview() string
+	AudioInputs(kind string) ([]obs.AudioInputOption, error)
 }
 
 // Options configures a Server.
@@ -68,8 +73,8 @@ type Options struct {
 	// Clips cuts clips, and Enricher retries a match's OpenDota lookup.
 	Clips    ClipCutter
 	Enricher Requeuer
-	// OBS applies saved settings, and is nil in a dry run.
-	OBS OBSSettings
+	// OBS is nil in a dry run.
+	OBS OBS
 }
 
 // Server is the bridge's http.Handler.
@@ -86,7 +91,7 @@ type Server struct {
 	recorder    Recorder
 	clips       ClipCutter
 	enricher    Requeuer
-	obs         OBSSettings
+	obs         OBS
 }
 
 // NewToken returns a fresh 256-bit token as hex.
@@ -146,6 +151,7 @@ func New(opts Options) (*Server, error) {
 	s.registerSettingsRoutes()
 	s.registerStorageRoutes()
 	s.registerStatusRoutes()
+	s.registerOBSRoutes()
 	return s, nil
 }
 

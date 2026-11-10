@@ -16,6 +16,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/clock"
 	"github.com/raorbit/dota-recorder-go/internal/enrich"
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
+	"github.com/raorbit/dota-recorder-go/internal/obs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
@@ -259,12 +260,28 @@ func (r *fakeRecorder) StopOrphanedRecording() bool {
 	return stopped
 }
 
-// fakeOBS records what a settings save asked OBS to do.
+// fakeOBS records what a settings save asked OBS to do, and answers the settings pages' reads.
 type fakeOBS struct {
 	mu         sync.Mutex
 	reconciles int
 	applies    int
 	applyErr   error
+	preview    string
+	inputs     []obs.AudioInputOption
+	kindsAsked []string
+}
+
+func (o *fakeOBS) ScenePreview() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.preview
+}
+
+func (o *fakeOBS) AudioInputs(kind string) ([]obs.AudioInputOption, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.kindsAsked = append(o.kindsAsked, kind)
+	return o.inputs, nil
 }
 
 func (o *fakeOBS) ReconcileAudioOnDemand() {

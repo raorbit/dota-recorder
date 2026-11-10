@@ -471,3 +471,16 @@ func TestALowDiskObservationKeepsItsFieldsInTheStatus(t *testing.T) {
 		t.Fatalf("status = %+v, want %+v", got, want)
 	}
 }
+
+// The settings pages open in a dry run too, where there is no OBS to ask.
+func TestADryRunAnswersTheSettingsPagesWithNothingFromOBS(t *testing.T) {
+	c := startDryRun(t, t.TempDir())
+
+	preview := bridgeGet[map[string]any](t, c, "/obs/preview")
+	if value, present := preview["dataUri"]; !present || value != nil {
+		t.Fatalf("preview = %v, want an explicit null frame", preview)
+	}
+	if inputs := bridgeGet[[]any](t, c, "/audio/inputs?kind=input"); len(inputs) != 0 {
+		t.Fatalf("inputs = %v, want none", inputs)
+	}
+}

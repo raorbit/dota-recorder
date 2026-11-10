@@ -164,7 +164,7 @@ func Start(opts Options) (*Core, error) {
 		Logger:      logger,
 	}
 	// Assigned only when there is an OBS, so the bridge sees a nil interface in a dry run.
-	var obsSettings bridge.OBSSettings
+	var obsSettings bridge.OBS
 	if opts.DryRun {
 		logger.Info("core: dry run, observing matches without OBS")
 		dryRun := obs.NewDryRun(clk, logger)
@@ -435,6 +435,19 @@ func (l *liveOBS) ReconcileAudioOnDemand() {
 // ApplyProfile rewrites the recording profile for the next OBS launch.
 func (l *liveOBS) ApplyProfile() error {
 	return l.writer.ApplyProfile()
+}
+
+// ScenePreview returns a frame of the scene for the settings page. OBS runs on demand, so asking
+// counts as wanting it: opening the preview starts OBS and polling keeps it up.
+func (l *liveOBS) ScenePreview() string {
+	l.demand.Touch()
+	return l.controller.ScenePreview()
+}
+
+// AudioInputs lists an audio source kind's targets for the settings page, wanting OBS as above.
+func (l *liveOBS) AudioInputs(kind string) ([]obs.AudioInputOption, error) {
+	l.demand.Touch()
+	return l.controller.AudioInputs(kind)
 }
 
 func (l *liveOBS) shutdown() {
