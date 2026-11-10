@@ -1,6 +1,10 @@
 package shell
 
-import "log/slog"
+import (
+	"log/slog"
+
+	"github.com/raorbit/dota-recorder-go/internal/procs"
+)
 
 // Host is the Go side of window.dotarec (frontend/src/api/wails-bridge.ts); Wails exposes its
 // exported methods to the renderer. BridgeToken is real. The rest answer the way the UI expects from
@@ -45,8 +49,22 @@ func (h *Host) SetLaunchAtLogin(bool) bool {
 	return false
 }
 
-// RevealPath shows a file in Explorer. Not implemented until M2.
-func (h *Host) RevealPath(string) {}
+// RevealPath shows a recording in Explorer, selected in its folder. The path comes from the renderer,
+// so it is checked first, and a file that has gone is left alone: a row swept by retention keeps its
+// path on screen until the next reload, and opening an empty folder for it helps nobody.
+func (h *Host) RevealPath(path string) {
+	target, ok := procs.RevealablePath(path)
+	if !ok {
+		h.log.Warn("shell: refused to reveal a path", "path", path)
+		return
+	}
+	if !procs.PathIsAccessible(target) {
+		return
+	}
+	if err := procs.RevealInExplorer(target); err != nil {
+		h.log.Warn("shell: could not reveal a file", "file", target, "err", err)
+	}
+}
 
 // GetAutoUpdate reports whether updates download in the background. Not implemented until M4.
 func (h *Host) GetAutoUpdate() bool {

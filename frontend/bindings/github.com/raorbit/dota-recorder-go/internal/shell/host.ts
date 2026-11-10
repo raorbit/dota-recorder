@@ -67,10 +67,12 @@ export function OpenReleaseNotes($0: string): $CancellablePromise<void> {
 }
 
 /**
- * RevealPath shows a file in Explorer. Not implemented until M2.
+ * RevealPath shows a recording in Explorer, selected in its folder. The path comes from the renderer,
+ * so it is checked first, and a file that has gone is left alone: a row swept by retention keeps its
+ * path on screen until the next reload, and opening an empty folder for it helps nobody.
  */
-export function RevealPath($0: string): $CancellablePromise<void> {
-    return $Call.ByID(4168977015, $0);
+export function RevealPath(path: string): $CancellablePromise<void> {
+    return $Call.ByID(4168977015, path);
 }
 
 /**
