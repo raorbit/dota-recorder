@@ -135,7 +135,7 @@ func (f *feed) pick(ctx context.Context, gh ghRelease) (*release, error) {
 	if status != http.StatusOK {
 		return nil, fmt.Errorf("read %s: HTTP %d", ChecksumsAssetName, status)
 	}
-	digest, err := checksumFor(body, installer.Name)
+	digest, err := ChecksumFor(body, installer.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -181,9 +181,9 @@ func (f *feed) get(ctx context.Context, target, accept string, limit int64) ([]b
 
 var errNoChecksum = errors.New("no checksum entry")
 
-// checksumFor finds name's SHA-256 in a sha256sum-style file: lines of "<hex>  <filename>", where a
+// ChecksumFor finds name's SHA-256 in a sha256sum-style file: lines of "<hex>  <filename>", where a
 // "*" before the name marks binary mode.
-func checksumFor(file []byte, name string) (string, error) {
+func ChecksumFor(file []byte, name string) (string, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(file))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())

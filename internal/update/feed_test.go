@@ -204,25 +204,25 @@ func TestChecksumsMatchTheInstallerLine(t *testing.T) {
 		strings.Repeat("cd", 32) + "  Dota-2-Recorder-Go-Setup-1.2.0.exe\r\n" +
 		"\r\n" +
 		strings.ToUpper(digest) + " *Dota-2-Recorder-Go-Setup-1.3.0.exe\r\n")
-	got, err := checksumFor(file, "Dota-2-Recorder-Go-Setup-1.3.0.exe")
+	got, err := ChecksumFor(file, "Dota-2-Recorder-Go-Setup-1.3.0.exe")
 	if err != nil || got != digest {
 		t.Fatalf("checksum = %q, err = %v; want %q", got, err, digest)
 	}
 }
 
 func TestAMissingChecksumEntryIsAnError(t *testing.T) {
-	_, err := checksumFor([]byte(strings.Repeat("ab", 32)+"  other.exe\n"), "Dota-2-Recorder-Go-Setup-1.3.0.exe")
+	_, err := ChecksumFor([]byte(strings.Repeat("ab", 32)+"  other.exe\n"), "Dota-2-Recorder-Go-Setup-1.3.0.exe")
 	if !errors.Is(err, errNoChecksum) {
 		t.Fatalf("err = %v", err)
 	}
-	if _, err := checksumFor(nil, "x.exe"); !errors.Is(err, errNoChecksum) {
+	if _, err := ChecksumFor(nil, "x.exe"); !errors.Is(err, errNoChecksum) {
 		t.Fatalf("empty file: err = %v", err)
 	}
 }
 
 func TestAMalformedChecksumIsAnError(t *testing.T) {
 	for _, digest := range []string{"abc", strings.Repeat("zz", 32), strings.Repeat("ab", 31)} {
-		if _, err := checksumFor([]byte(digest+"  x.exe\n"), "x.exe"); err == nil || errors.Is(err, errNoChecksum) {
+		if _, err := ChecksumFor([]byte(digest+"  x.exe\n"), "x.exe"); err == nil || errors.Is(err, errNoChecksum) {
 			t.Errorf("digest %q: err = %v, want a malformed-digest error", digest, err)
 		}
 	}
