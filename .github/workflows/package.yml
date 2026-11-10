@@ -1,5 +1,7 @@
-# Builds the installer for a version tag and keeps it as a workflow artifact. It publishes nothing:
-# the release pipeline, its checksums and the verifier arrive in M4.
+# Builds the installer for a version tag, writes its checksums.txt, verifies both with
+# tools/release, keeps them as a workflow artifact and attaches them to a draft GitHub release. The
+# release stays a draft: the updater ignores drafts, so nothing reaches installed copies until a
+# person has looked at it and published it.
 name: package
 
 on:
@@ -9,6 +11,8 @@ on:
 jobs:
   package:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -36,8 +40,26 @@ jobs:
       - name: Build the installer
         run: task package
 
+      - name: Write the checksums
+        run: task release:checksums
+
+      - name: Verify the release
+        shell: bash
+        run: task release:verify -- -tag "$GITHUB_REF_NAME"
+
       - uses: actions/upload-artifact@v4
         with:
           name: installer
-          path: bin/Dota-2-Recorder-Go-Setup-*.exe
+          path: |
+            bin/Dota-2-Recorder-Go-Setup-*.exe
+            bin/checksums.txt
           if-no-files-found: error
+
+      - name: Create the draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
+            "bin/Dota-2-Recorder-Go-Setup-$version.exe" bin/checksums.txt
