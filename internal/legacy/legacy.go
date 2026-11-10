@@ -1,0 +1,420 @@
+// Package legacy brings a 0.1.x install's library into this app, for running the two side by side
+// before cut-over. It copies: the two apps never open the same database, and nothing in the 0.1.x
+// folder is written, renamed or deleted, not even by SQLite.
+//
+// The recordings stay where they are and stay 0.1.x's. Their folders are added to this app's settings
+// as read-only, so it can play them and never deletes, moves or budgets them.
+package legacy
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite" // the database/sql driver, for the integrity check on the copy
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/store"
+)
+
+const (
+	settingsFileName = "settings.json"
+
+	// copyAttempts bounds the tries at a copy during which the source didn't change.
+	copyAttempts = 5
+	copyRetryGap = 300 * time.Millisecond
+)
+
+var (
+	// ErrLibraryNotEmpty means this app's library already has recordings and Replace wasn't set.
+	ErrLibraryNotEmpty = errors.New("this app's library already has recordings")
+
+	// ErrNoLegacyLibrary means the 0.1.x folder has no database or no settings to import.
+	ErrNoLegacyLibrary = errors.New("no 0.1.x library found")
+
+	// ErrSharedFolder means this app records or archives into a folder 0.1.x also uses, so that folder
+	// can't be made read-only.
+	ErrSharedFolder = errors.New("this app and 0.1.x use the same folder")
+
+	// ErrSourceBusy means the 0.1.x database kept changing while it was being copied.
+	ErrSourceBusy = errors.New("the 0.1.x database kept changing during the copy")
+)
+
+// Options says what to import and where.
+type Options struct {
+	// LegacyDataDir is 0.1.x's data folder, %APPDATA%\dota-recorder. It is only read.
+	LegacyDataDir string
+	// DataDir is this app's data folder. The app must not be running: its database is replaced.
+	DataDir string
+	// DatabaseName is the database file's name, the same in both folders.
+	DatabaseName string
+	// DefaultVideoDir is this app's video folder when its settings don't name one yet.
+	DefaultVideoDir string
+	// Replace allows the import over a library that already has recordings. The old database is
+	// kept beside the new one under a timestamped name.
+	Replace bool
+	// Now defaults to time.Now.
+	Now    func() time.Time
+	Logger *slog.Logger
+}
+
+// Result is what an import did.
+type Result struct {
+	Matches int
+	Clips   int
+	// ReadOnlyDirs are the 0.1.x folders this app may now play from and must never write to.
+	ReadOnlyDirs []string
+	// BackupPath is where the previous database went, blank if there was none.
+	BackupPath string
+	// DroppedSessions counts recordings 0.1.x was in the middle of. They are 0.1.x's to finish, and
+	// left in the journal this app's crash recovery would have tried to finish them itself.
+	DroppedSessions int
+}
+
+// Import copies the 0.1.x library into this app. It checks everything it can before it changes
+// anything, and the only folder it changes is DataDir.
+func Import(ctx context.Context, opts Options) (Result, error) {
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if settings.NormalizePath(opts.LegacyDataDir) == settings.NormalizePath(opts.DataDir) {
+		return Result{}, errors.New("the 0.1.x folder and this app's folder are the same folder")
+	}
+	source := filepath.Join(opts.LegacyDataDir, opts.DatabaseName)
+	target := filepath.Join(opts.DataDir, opts.DatabaseName)
+
+	old, err := readLegacySettings(opts.LegacyDataDir)
+	if err != nil {
+		return Result{}, err
+	}
+	if _, err := os.Stat(source); err != nil {
+		return Result{}, fmt.Errorf("%w: %s", ErrNoLegacyLibrary, source)
+	}
+	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+		return Result{}, fmt.Errorf("create this app's data folder: %w", err)
+	}
+	config, err := settings.Load(opts.DataDir, opts.DefaultVideoDir, opts.Logger)
+	if err != nil {
+		return Result{}, fmt.Errorf("load this app's settings: %w", err)
+	}
+	readOnly, err := readOnlyDirs(old, config.Get())
+	if err != nil {
+		return Result{}, err
+	}
+	if !opts.Replace {
+		if err := requireEmptyLibrary(ctx, target, opts.Logger); err != nil {
+			return Result{}, err
+		}
+	}
+
+	staged := target + ".importing"
+	removeDatabase(staged)
+	defer removeDatabase(staged)
+	if err := copyStable(source, staged); err != nil {
+		return Result{}, err
+	}
+	result, err := prepare(ctx, staged, opts.Logger)
+	if err != nil {
+		return Result{}, err
+	}
+
+	backup, err := setAside(target, opts.Now())
+	if err != nil {
+		return Result{}, err
+	}
+	if err := os.Rename(staged, target); err != nil {
+		// Put the old database back rather than leave the app with none.
+		if backup != "" {
+			restore(backup, target)
+		}
+		return Result{}, fmt.Errorf("put the imported database in place: %w", err)
+	}
+	if err := config.Update(func(s *settings.Settings) { mergeSettings(s, old, readOnly) }); err != nil {
+		return Result{}, fmt.Errorf("save the imported settings: %w", err)
+	}
+
+	result.ReadOnlyDirs = readOnly
+	result.BackupPath = backup
+	opts.Logger.Info("legacy: imported the 0.1.x library", "matches", result.Matches, "clips", result.Clips,
+		"read_only_folders", len(readOnly), "previous_database", backup)
+	return result, nil
+}
+
+// readLegacySettings parses 0.1.x's settings.json. It is read as a plain file: loading it the way
+// the app loads its own would repair and rewrite it.
+func readLegacySettings(dir string) (*settings.Settings, error) {
+	content, err := os.ReadFile(filepath.Join(dir, settingsFileName))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s has no %s", ErrNoLegacyLibrary, dir, settingsFileName)
+	}
+	var old settings.Settings
+	if err := json.Unmarshal(content, &old); err != nil {
+		return nil, fmt.Errorf("read the 0.1.x settings: %w", err)
+	}
+	return &old, nil
+}
+
+// readOnlyDirs lists every folder 0.1.x keeps or kept recordings in. It refuses when this app records
+// or archives into one of them: a folder can't be both managed by this app and off limits to it.
+func readOnlyDirs(old, current *settings.Settings) ([]string, error) {
+	var dirs []string
+	seen := map[string]struct{}{}
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		key := settings.NormalizePath(dir)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		dirs = append(dirs, dir)
+	}
+	add(old.VideoDir)
+	for _, location := range old.StorageLocations {
+		add(location.Path)
+	}
+	for _, dir := range old.PreviousVideoDirs {
+		add(dir)
+	}
+	for _, dir := range old.PreviousArchiveDirs {
+		add(dir)
+	}
+	// Folders already read-only from an earlier import stay so.
+	for _, dir := range current.ReadOnlyDirs {
+		add(dir)
+	}
+
+	probe := &settings.Settings{ReadOnlyDirs: dirs}
+	own := []string{current.VideoDir}
+	for _, location := range current.StorageLocations {
+		own = append(own, location.Path)
+	}
+	for _, dir := range own {
+		if probe.OverlapsReadOnly(dir) {
+			return nil, fmt.Errorf("%w: %s. Point this app's recordings somewhere else first", ErrSharedFolder, dir)
+		}
+	}
+	return dirs, nil
+}
+
+// mergeSettings copies what the user chose in 0.1.x. It leaves out what belongs to each app alone:
+// the OBS connection and the GSI token, which each app manages for its own OBS and its own cfg, and
+// every folder, because this app keeps recording into its own.
+func mergeSettings(s, old *settings.Settings, readOnly []string) {
+	s.Resolution = old.Resolution
+	s.Encoder = old.Encoder
+	if old.FPS > 0 {
+		s.FPS = old.FPS
+	}
+	if strings.TrimSpace(old.Quality) != "" {
+		s.Quality = old.Quality
+	}
+	if strings.TrimSpace(old.Format) != "" {
+		s.Format = old.Format
+	}
+	if old.RetentionCapGB > 0 {
+		s.RetentionCapGB = old.RetentionCapGB
+	}
+	if old.AccountID != nil {
+		account := *old.AccountID
+		s.AccountID = &account
+	}
+	s.OpenDotaAPIKey = old.OpenDotaAPIKey
+	if old.AudioSources != nil {
+		s.AudioSources = append([]settings.AudioSource(nil), old.AudioSources...)
+	}
+	s.AutoClipOnRampage = old.AutoClipOnRampage
+	if old.ClipPaddingSeconds > 0 {
+		s.ClipPaddingSeconds = old.ClipPaddingSeconds
+	}
+	s.RecordDemoMatches = old.RecordDemoMatches
+	s.ReadOnlyDirs = readOnly
+}
+
+// requireEmptyLibrary refuses an import that would replace recordings this app already knows about.
+func requireEmptyLibrary(ctx context.Context, target string, logger *slog.Logger) error {
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	db, err := store.OpenMigrated(ctx, target, logger)
+	if err != nil {
+		return fmt.Errorf("open this app's database: %w", err)
+	}
+	defer db.Close()
+	matches, err := db.FindAllMatches(ctx)
+	if err != nil {
+		return err
+	}
+	clips, err := db.CountClips(ctx)
+	if err != nil {
+		return err
+	}
+	if len(matches) > 0 || clips > 0 {
+		return fmt.Errorf("%w (%d matches, %d clips)", ErrLibraryNotEmpty, len(matches), clips)
+	}
+	return nil
+}
+
+// copyStable copies the database and its write-ahead log. 0.1.x may be running, so the copy only
+// counts when neither file changed while it was being made; SQLite then replays the log in the copy
+// exactly as it would after a crash. The shared-memory file isn't copied: SQLite rebuilds it.
+func copyStable(source, staged string) error {
+	for attempt := 0; attempt < copyAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(copyRetryGap)
+		}
+		removeDatabase(staged)
+		before := fingerprint(source)
+		if err := copyFile(source, staged); err != nil {
+			return fmt.Errorf("copy the 0.1.x database: %w", err)
+		}
+		if err := copyFile(source+"-wal", staged+"-wal"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("copy the 0.1.x database's log: %w", err)
+		}
+		if fingerprint(source) == before {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w. Wait until 0.1.x is idle, or close it, and try again", ErrSourceBusy)
+}
+
+// fingerprint is the size and modification time of the database and its log.
+func fingerprint(database string) string {
+	var parts []string
+	for _, path := range []string{database, database + "-wal"} {
+		info, err := os.Stat(path)
+		if err != nil {
+			parts = append(parts, "absent")
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%d@%d", info.Size(), info.ModTime().UnixNano()))
+	}
+	return strings.Join(parts, "|")
+}
+
+func copyFile(source, destination string) error {
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(destination)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// prepare turns the staged copy into this app's database: the log folded in, the file checked, the
+// schema brought up to date, and 0.1.x's unfinished recordings taken out of the journal.
+func prepare(ctx context.Context, staged string, logger *slog.Logger) (Result, error) {
+	if err := checkIntegrity(ctx, staged); err != nil {
+		return Result{}, err
+	}
+	db, err := store.OpenMigrated(ctx, staged, logger)
+	if err != nil {
+		return Result{}, fmt.Errorf("open the copied database: %w", err)
+	}
+	defer db.Close()
+
+	var result Result
+	sessions, err := db.FindUnfinished(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	for _, session := range sessions {
+		if _, err := db.DeleteSession(ctx, session.SessionID); err != nil {
+			return Result{}, err
+		}
+		result.DroppedSessions++
+	}
+	matches, err := db.FindAllMatches(ctx)
+	if err != nil {
+		return Result{}, err
+	}
+	result.Matches = len(matches)
+	if result.Clips, err = db.CountClips(ctx); err != nil {
+		return Result{}, err
+	}
+	if err := db.Close(); err != nil {
+		return Result{}, fmt.Errorf("close the copied database: %w", err)
+	}
+	return result, nil
+}
+
+// checkIntegrity folds the copied log into the copied database and has SQLite check the result, so a
+// copy caught mid-write is refused here rather than discovered in the library later.
+func checkIntegrity(ctx context.Context, staged string) error {
+	db, err := sql.Open("sqlite", staged+"?_busy_timeout=5000")
+	if err != nil {
+		return fmt.Errorf("open the copied database: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return fmt.Errorf("fold the copied log into the database: %w", err)
+	}
+	var verdict string
+	if err := db.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&verdict); err != nil {
+		return fmt.Errorf("check the copied database: %w", err)
+	}
+	if verdict != "ok" {
+		return fmt.Errorf("the copied database failed its integrity check (%s). Try again while 0.1.x is idle", verdict)
+	}
+	return db.Close()
+}
+
+// setAside moves this app's current database out of the way under a timestamped name and returns
+// where it went. Its log and shared-memory files go with it: left behind, SQLite would replay the old
+// database's log into the imported one.
+func setAside(target string, now time.Time) (string, error) {
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		removeSidecars(target)
+		return "", nil
+	}
+	backup := target + ".before-import." + now.Format("20060102-150405")
+	if err := os.Rename(target, backup); err != nil {
+		return "", fmt.Errorf("set this app's database aside (is the app still running?): %w", err)
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Rename(target+suffix, backup+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("set this app's database aside: %w", err)
+		}
+	}
+	return backup, nil
+}
+
+// restore undoes setAside.
+func restore(backup, target string) {
+	os.Rename(backup, target)
+	for _, suffix := range []string{"-wal", "-shm"} {
+		os.Rename(backup+suffix, target+suffix)
+	}
+}
+
+func removeDatabase(path string) {
+	os.Remove(path)
+	removeSidecars(path)
+}
+
+func removeSidecars(path string) {
+	os.Remove(path + "-wal")
+	os.Remove(path + "-shm")
+}

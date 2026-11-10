@@ -1,0 +1,471 @@
+package legacy
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/store"
+)
+
+const databaseName = "dota-recorder.sqlite"
+
+var ctx = context.Background()
+
+func quietLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// oldInstall is a stand-in for a 0.1.x data folder with its recordings on two drives.
+type oldInstall struct {
+	dataDir, videoDir, archiveDir, previousDir string
+	matchID                                    int64
+}
+
+func newOldInstall(t *testing.T) *oldInstall {
+	t.Helper()
+	drives := t.TempDir()
+	old := &oldInstall{
+		dataDir:     t.TempDir(),
+		videoDir:    filepath.Join(drives, "Dota2Rec"),
+		archiveDir:  filepath.Join(drives, "archive"),
+		previousDir: filepath.Join(drives, "older"),
+	}
+	db, err := store.OpenMigrated(ctx, filepath.Join(old.dataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.matchID = old.insertMatch(t, db, filepath.Join(old.videoDir, "one.mp4"), "npc_dota_hero_axe")
+	old.insertMatch(t, db, filepath.Join(old.archiveDir, "two.mp4"), "npc_dota_hero_lina")
+	if _, err := db.InsertMarker(ctx, old.matchID, "kill", 12.5, nil, "", "gsi"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.InsertClip(ctx, store.NewClip{
+		ParentMatchID: old.matchID, Kind: "manual", EndOffsetS: 10, Status: "ready",
+		VideoPath: filepath.Join(old.videoDir, "clips", "clip.mp4"), CreatedAt: 2_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A match 0.1.x is recording right now.
+	if err := db.OpenSession(ctx, store.Session{
+		SessionID: "live", SurrogateID: "s", State: "recording", Hero: "npc_dota_hero_puck",
+		RecordConfirmedWallMs: 1_000, RecordStartedWallMs: 1_000, OpenedAt: 1_000, UpdatedAt: 2_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	old.writeSettings(t, map[string]any{
+		"resolution":          "2560x1440",
+		"encoder":             "nvenc",
+		"fps":                 60,
+		"quality":             "HQ",
+		"format":              "mkv",
+		"retentionCapGb":      80,
+		"storageLocations":    []map[string]any{{"id": "a", "path": old.archiveDir, "capGb": 500}},
+		"obsHost":             "127.0.0.1",
+		"obsPort":             4466,
+		"obsPassword":         "the-old-apps-secret",
+		"videoDir":            old.videoDir,
+		"previousVideoDirs":   []string{old.previousDir},
+		"previousArchiveDirs": []string{},
+		"accountId":           96828122,
+		"opendotaApiKey":      "key-123",
+		"gsiAuthToken":        "the-old-apps-token",
+		"audioSources":        []map[string]any{{"id": "x", "kind": "application", "target": "::dota2.exe", "label": "Dota 2", "volume": 80, "muted": false}},
+		"autoClipOnRampage":   true,
+		"clipPaddingSeconds":  12,
+		"recordDemoMatches":   true,
+	})
+	return old
+}
+
+func (o *oldInstall) insertMatch(t *testing.T, db *store.Store, videoPath, hero string) int64 {
+	t.Helper()
+	id, err := db.InsertMatch(ctx, store.NewMatch{Hero: hero, VideoPath: videoPath, EnrichmentState: "enriched", CreatedAt: 1_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func (o *oldInstall) writeSettings(t *testing.T, values map[string]any) {
+	t.Helper()
+	content, err := json.MarshalIndent(values, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(o.dataDir, settingsFileName), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (o *oldInstall) options(t *testing.T) Options {
+	t.Helper()
+	return Options{
+		LegacyDataDir:   o.dataDir,
+		DataDir:         t.TempDir(),
+		DatabaseName:    databaseName,
+		DefaultVideoDir: filepath.Join(t.TempDir(), "Dota2RecGo"),
+		Now:             func() time.Time { return time.Date(2026, 11, 9, 20, 0, 0, 0, time.UTC) },
+		Logger:          quietLog(),
+	}
+}
+
+// folderState lists every file under dir with its content hash, so any write there shows up.
+func folderState(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	state := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(content)
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		state[path] = hex.EncodeToString(sum[:]) + "@" + info.ModTime().String()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func openImported(t *testing.T, opts Options) *store.Store {
+	t.Helper()
+	db, err := store.OpenMigrated(ctx, filepath.Join(opts.DataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
+}
+
+func loadImportedSettings(t *testing.T, opts Options) *settings.Settings {
+	t.Helper()
+	config, err := settings.Load(opts.DataDir, opts.DefaultVideoDir, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return config.Get()
+}
+
+func TestImportCopiesTheLibraryAndLeavesThe01xFolderExactlyAsItWas(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	before := folderState(t, old.dataDir)
+
+	result, err := Import(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after := folderState(t, old.dataDir); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the 0.1.x folder changed:\nbefore %v\nafter  %v", before, after)
+	}
+	if result.Matches != 2 || result.Clips != 1 || result.BackupPath != "" {
+		t.Fatalf("result = %+v", result)
+	}
+	db := openImported(t, opts)
+	matches, err := db.FindAllMatches(ctx)
+	if err != nil || len(matches) != 2 {
+		t.Fatalf("matches = %d, err = %v", len(matches), err)
+	}
+	markers, err := db.FindMarkers(ctx, old.matchID)
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("markers = %v, err = %v", markers, err)
+	}
+	clips, err := db.FindClipsByMatch(ctx, old.matchID)
+	if err != nil || len(clips) != 1 {
+		t.Fatalf("clips = %v, err = %v", clips, err)
+	}
+	if leftovers, _ := filepath.Glob(filepath.Join(opts.DataDir, "*.importing*")); len(leftovers) != 0 {
+		t.Fatalf("staging files were left behind: %v", leftovers)
+	}
+}
+
+// A recording 0.1.x is in the middle of is 0.1.x's to finish. Left in the journal, this app's crash
+// recovery would turn it into a match of its own at the next start.
+func TestARecording01xIsInTheMiddleOfIsNotImported(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+
+	result, err := Import(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.DroppedSessions != 1 {
+		t.Fatalf("dropped sessions = %d, want 1", result.DroppedSessions)
+	}
+	unfinished, err := openImported(t, opts).FindUnfinished(ctx)
+	if err != nil || len(unfinished) != 0 {
+		t.Fatalf("unfinished = %v, err = %v", unfinished, err)
+	}
+}
+
+func TestImportCopiesTheUsersChoicesAndNothingThatBelongsToEachApp(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	got := loadImportedSettings(t, opts)
+	if got.Resolution != "2560x1440" || got.Encoder != "nvenc" || got.FPS != 60 || got.Quality != "HQ" || got.Format != "mkv" {
+		t.Errorf("video settings = %+v", got)
+	}
+	if got.RetentionCapGB != 80 || !got.AutoClipOnRampage || got.ClipPaddingSeconds != 12 || !got.RecordDemoMatches {
+		t.Errorf("retention and clip settings = %+v", got)
+	}
+	if got.AccountID == nil || *got.AccountID != 96828122 || got.OpenDotaAPIKey != "key-123" {
+		t.Errorf("account = %v, key = %q", got.AccountID, got.OpenDotaAPIKey)
+	}
+	if len(got.AudioSources) == 0 || got.AudioSources[0].ID != "x" || got.AudioSources[0].Volume != 80 {
+		t.Errorf("audio sources = %+v", got.AudioSources)
+	}
+
+	if got.OBSPort != settings.ManagedOBSPort || got.OBSPassword == "the-old-apps-secret" {
+		t.Errorf("the OBS connection was copied: port %d", got.OBSPort)
+	}
+	if got.GSIAuthToken == "the-old-apps-token" {
+		t.Error("the GSI token was copied: this app's cfg has its own")
+	}
+	if got.VideoDir != opts.DefaultVideoDir || len(got.StorageLocations) != 0 || len(got.PreviousVideoDirs) != 0 {
+		t.Errorf("this app's own folders changed: video %q, archives %v, previous %v", got.VideoDir, got.StorageLocations, got.PreviousVideoDirs)
+	}
+}
+
+func TestThe01xFoldersBecomeReadOnly(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+
+	result, err := Import(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{old.videoDir, old.archiveDir, old.previousDir}
+	if !reflect.DeepEqual(result.ReadOnlyDirs, want) {
+		t.Fatalf("read-only folders = %v, want %v", result.ReadOnlyDirs, want)
+	}
+	got := loadImportedSettings(t, opts)
+	for _, recording := range []string{filepath.Join(old.videoDir, "one.mp4"), filepath.Join(old.archiveDir, "two.mp4"), filepath.Join(old.previousDir, "x.mp4")} {
+		if !settings.IsUnder(recording, got.Roots()) {
+			t.Errorf("%s can't be played", recording)
+		}
+		if !got.IsReadOnly(recording) {
+			t.Errorf("%s could be deleted or moved by this app", recording)
+		}
+	}
+	if got.IsReadOnly(filepath.Join(got.VideoDir, "new.mp4")) {
+		t.Error("this app's own recordings became read-only")
+	}
+}
+
+func TestImportRefusesALibraryThatAlreadyHasRecordings(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	own, err := store.OpenMigrated(ctx, filepath.Join(opts.DataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := own.InsertMatch(ctx, store.NewMatch{Hero: "npc_dota_hero_zuus", CreatedAt: 5_000}); err != nil {
+		t.Fatal(err)
+	}
+	own.Close()
+
+	_, err = Import(ctx, opts)
+
+	if !errors.Is(err, ErrLibraryNotEmpty) {
+		t.Fatalf("err = %v, want ErrLibraryNotEmpty", err)
+	}
+	matches, findErr := openImported(t, opts).FindAllMatches(ctx)
+	if findErr != nil || len(matches) != 1 || matches[0].Hero != "npc_dota_hero_zuus" {
+		t.Fatalf("this app's library changed: %+v, %v", matches, findErr)
+	}
+	if got := loadImportedSettings(t, opts).ReadOnlyDirs; len(got) != 0 {
+		t.Fatalf("a refused import changed the settings: %v", got)
+	}
+}
+
+func TestReplaceKeepsThePreviousDatabaseBesideTheNewOne(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	own, err := store.OpenMigrated(ctx, filepath.Join(opts.DataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := own.InsertMatch(ctx, store.NewMatch{Hero: "npc_dota_hero_zuus", CreatedAt: 5_000}); err != nil {
+		t.Fatal(err)
+	}
+	own.Close()
+	opts.Replace = true
+
+	result, err := Import(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBackup := filepath.Join(opts.DataDir, databaseName+".before-import.20261109-200000")
+	if result.BackupPath != wantBackup {
+		t.Fatalf("backup = %q, want %q", result.BackupPath, wantBackup)
+	}
+	previous, err := store.OpenMigrated(ctx, result.BackupPath, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer previous.Close()
+	kept, err := previous.FindAllMatches(ctx)
+	if err != nil || len(kept) != 1 || kept[0].Hero != "npc_dota_hero_zuus" {
+		t.Fatalf("the previous database lost its rows: %+v, %v", kept, err)
+	}
+	matches, err := openImported(t, opts).FindAllMatches(ctx)
+	if err != nil || len(matches) != 2 {
+		t.Fatalf("matches = %d, err = %v", len(matches), err)
+	}
+}
+
+// A folder can't be both this app's to manage and off limits to it.
+func TestImportRefusesWhenThisAppRecordsIntoAFolder01xUses(t *testing.T) {
+	old := newOldInstall(t)
+	cases := map[string]string{
+		"the same folder":      old.videoDir,
+		"a folder inside it":   filepath.Join(old.videoDir, "go"),
+		"a folder around both": filepath.Dir(old.videoDir),
+	}
+	for name, videoDir := range cases {
+		t.Run(name, func(t *testing.T) {
+			opts := old.options(t)
+			opts.DefaultVideoDir = videoDir
+
+			_, err := Import(ctx, opts)
+
+			if !errors.Is(err, ErrSharedFolder) {
+				t.Fatalf("err = %v, want ErrSharedFolder", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(opts.DataDir, databaseName)); statErr == nil {
+				t.Fatal("a refused import left a database behind")
+			}
+		})
+	}
+}
+
+func TestImportNeedsBothThe01xDatabaseAndItsSettings(t *testing.T) {
+	t.Run("no settings", func(t *testing.T) {
+		old := newOldInstall(t)
+		os.Remove(filepath.Join(old.dataDir, settingsFileName))
+		if _, err := Import(ctx, old.options(t)); !errors.Is(err, ErrNoLegacyLibrary) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("no database", func(t *testing.T) {
+		old := newOldInstall(t)
+		os.Remove(filepath.Join(old.dataDir, databaseName))
+		if _, err := Import(ctx, old.options(t)); !errors.Is(err, ErrNoLegacyLibrary) {
+			t.Fatalf("err = %v", err)
+		}
+	})
+	t.Run("the same folder twice", func(t *testing.T) {
+		old := newOldInstall(t)
+		opts := old.options(t)
+		opts.DataDir = old.dataDir
+		if _, err := Import(ctx, opts); err == nil || !strings.Contains(err.Error(), "same folder") {
+			t.Fatalf("err = %v", err)
+		}
+	})
+}
+
+// 0.1.x is usually running during an import. Rows it has committed but not yet folded into the main
+// file are in the log, and the copy has to carry them.
+func TestRowsStillInThe01xLogAreImported(t *testing.T) {
+	old := newOldInstall(t)
+	running, err := store.OpenMigrated(ctx, filepath.Join(old.dataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer running.Close()
+	old.insertMatch(t, running, filepath.Join(old.videoDir, "three.mp4"), "npc_dota_hero_rubick")
+	if info, err := os.Stat(filepath.Join(old.dataDir, databaseName+"-wal")); err != nil || info.Size() == 0 {
+		t.Skipf("the fixture has no write-ahead log to copy (%v), so this test proves nothing here", err)
+	}
+	opts := old.options(t)
+
+	result, err := Import(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Matches != 3 {
+		t.Fatalf("matches = %d, want the two on disk and the one in the log", result.Matches)
+	}
+	matches, err := openImported(t, opts).FindAllMatches(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var heroes []string
+	for _, match := range matches {
+		heroes = append(heroes, match.Hero)
+	}
+	sort.Strings(heroes)
+	if !reflect.DeepEqual(heroes, []string{"npc_dota_hero_axe", "npc_dota_hero_lina", "npc_dota_hero_rubick"}) {
+		t.Fatalf("heroes = %v", heroes)
+	}
+}
+
+// A second import must not stack the folders up twice.
+func TestImportingAgainKeepsEachReadOnlyFolderOnce(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.Replace = true
+
+	result, err := Import(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{old.videoDir, old.archiveDir, old.previousDir}; !reflect.DeepEqual(result.ReadOnlyDirs, want) {
+		t.Fatalf("read-only folders = %v, want %v", result.ReadOnlyDirs, want)
+	}
+}
+
+func TestTheFingerprintChangesWhenTheDatabaseOrItsLogDoes(t *testing.T) {
+	database := filepath.Join(t.TempDir(), databaseName)
+	os.WriteFile(database, []byte("one"), 0o644)
+	first := fingerprint(database)
+
+	os.WriteFile(database+"-wal", []byte("log"), 0o644)
+	second := fingerprint(database)
+	os.WriteFile(database, []byte("longer"), 0o644)
+	third := fingerprint(database)
+
+	if first == second || second == third {
+		t.Fatalf("fingerprints did not change: %q, %q, %q", first, second, third)
+	}
+}
