@@ -153,6 +153,11 @@ match that runs out of those is no longer failed: it is tried every six hours un
 was recorded, because an OpenDota outage of a few hours used to strand real matches in Unsorted for
 good. A match that still fails can be retried by hand from its right-click menu.
 
+The sweeper's budget counts only what it may delete: a recording under one of the app's storage
+folders, on a drive that answers, outside every read-only folder. 0.1.x also counted a row whose
+file lay somewhere else. It could never free those bytes, so it deleted recordings that fit the cap
+to make up for them, every hour.
+
 The archiver and the sweeper do not run in a dry run. A dry run watches matches another app is
 recording and may be shown that app's library, and it must never delete or move a recording on its
 own.

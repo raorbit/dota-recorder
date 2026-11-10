@@ -422,28 +422,55 @@ func TestAnOfflineClipsBytesDoNotEvictReachableRecordings(t *testing.T) {
 	}
 }
 
+// outsideEveryRoot adds a row whose file lies in a folder no setting names, as a tampered row or a
+// library imported with a folder missing from its settings would.
+func (f *fixture) outsideEveryRoot(size, playedAt int64) (id int64, file string) {
+	f.t.Helper()
+	dir := filepath.Join(f.root, "outside-all-roots")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	file = filepath.Join(dir, "tampered.mp4")
+	sparseFile(f.t, file, size)
+	return f.insertMatch(file, "", ptr(size), false, playedAt), file
+}
+
+// The pass walks past the oldest row, which it may not delete, and sweeps the oldest it may.
 func TestAFileOutsideEveryStorageRootIsNeitherDeletedNorPruned(t *testing.T) {
 	f := newSweepFixture(t)
 	f.setCapGB(1)
-	outsideDir := filepath.Join(f.root, "outside-all-roots")
-	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	outsideFile := filepath.Join(outsideDir, "tampered.mp4")
-	sparseFile(t, outsideFile, 3*gib/2)
-	outside := f.insertMatch(outsideFile, "", ptr(3*gib/2), false, 1_000)
-	inRoot := f.seed("in-root.mp4", "in-root.jpg", gib, 2_000, false)
+	outside, outsideFile := f.outsideEveryRoot(3*gib/2, 1_000)
+	older := f.seed("older.mp4", "older.jpg", gib, 2_000, false)
+	newer := f.seed("newer.mp4", "newer.jpg", gib, 3_000, false)
 
 	result := f.sweep(f.sweeper())
 
 	if !exists(outsideFile) || f.match(outside).VideoPath != outsideFile {
 		t.Fatal("a file outside all storage roots must never be deleted or pruned")
 	}
-	if !reflect.DeepEqual(result.DeletedIDs, []int64{inRoot}) || result.FreedBytes != gib {
-		t.Fatalf("the sweep should go on to the in-root recording: %+v", result)
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{older}) || result.FreedBytes != gib {
+		t.Fatalf("the sweep should go on to the oldest in-root recording: %+v", result)
 	}
-	if exists(f.at("in-root.mp4")) || f.match(inRoot).VideoPath != "" {
-		t.Fatal("the in-root recording should be swept")
+	if f.match(newer).VideoPath == "" {
+		t.Fatal("the newer in-root recording was swept too")
+	}
+}
+
+// 0.1.x counted such a file toward the budget. It can't be deleted, so its bytes never came off, and
+// the pass went on to delete recordings that fit the cap on their own, every hour, for nothing.
+func TestAFileOutsideEveryStorageRootDoesNotCountAgainstTheBudget(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	_, outsideFile := f.outsideEveryRoot(3*gib/2, 1_000)
+	inRoot := f.seed("in-root.mp4", "in-root.jpg", gib, 2_000, false)
+
+	result := f.sweep(f.sweeper())
+
+	if len(result.DeletedIDs) != 0 || result.FreedBytes != 0 || result.TotalAfterBytes != gib {
+		t.Fatalf("result = %+v, want nothing swept and only the in-root gigabyte counted", result)
+	}
+	if !exists(outsideFile) || !exists(f.at("in-root.mp4")) || f.match(inRoot).VideoPath == "" {
+		t.Fatal("a recording that fits the cap was swept to make room for bytes that can't be freed")
 	}
 }
 

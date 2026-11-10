@@ -587,9 +587,15 @@ func (s *Sweeper) statFileBytes(path string, dbSize *int64) fileStat {
 }
 
 // unmanaged reports that a file is outside what a pass may count or touch: its drive isn't answering,
-// or it sits in a read-only folder, where it is another app's to keep or delete.
+// it sits in a read-only folder, where it is another app's to keep or delete, or it lies outside
+// every storage root. The last can't be deleted here, so counting it would only make the pass evict
+// everything else it can reach while chasing bytes it is not allowed to free.
 func (s *Sweeper) unmanaged(path string) bool {
-	return !driveReachable(path) || s.settings.Get().IsReadOnly(path)
+	if !driveReachable(path) {
+		return true
+	}
+	current := s.settings.Get()
+	return current.IsReadOnly(path) || !settings.IsUnder(path, current.Roots())
 }
 
 // deleteFileQuietly reports whether path is gone afterwards. A blank path counts as gone. A file
