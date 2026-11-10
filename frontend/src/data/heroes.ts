@@ -31,7 +31,7 @@ const PORTRAIT_BY_SLUG: Readonly<Record<string, string>> = Object.fromEntries(
 
 // Valve's dota_react CDN (landscape portraits) — the source the local bundle mirrors, kept as a
 // render-time fallback for a hero missing from the bundle (e.g. released after the last build).
-// This host is the sole cross-origin entry in the renderer CSP img-src.
+// This host is the only one outside the app in the renderer CSP img-src.
 const HERO_CDN_BASE = 'https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/';
 
 // slug -> localized name. Only slugs whose pretty name differs from a naive title-case
