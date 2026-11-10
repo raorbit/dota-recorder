@@ -706,3 +706,22 @@ func TestStateMarshalsLikeTheBridgeContract(t *testing.T) {
 		}
 	}
 }
+
+// Hashing the installer takes seconds. Asked before that, the gate could say idle and a match could
+// go live while the file was read, and the app would quit under it.
+func TestTheGateIsAskedAfterTheInstallerIsVerifiedNotBefore(t *testing.T) {
+	h := newHarness(t, harnessOpts{})
+	h.downloaded("4.0.0")
+	h.c.verify = func(string, string) error {
+		// A match starts while the installer is being read.
+		h.set(func(h *harness) { h.busy = BusyRecording })
+		return nil
+	}
+
+	h.c.InstallNow()
+
+	if _, _, installs, _, _ := h.counts(); installs != 0 {
+		t.Fatal("installed although a match started while the installer was being verified")
+	}
+	h.wantState(State{Status: StatusDownloaded, Version: "4.0.0", Recording: true})
+}

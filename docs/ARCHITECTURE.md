@@ -195,7 +195,8 @@ exe.
 - A background download needs auto-update on. A manual check always runs. Nothing downloads or
   installs while a match is arming, recording or stopping, or while the recorder can't be asked.
 - The download is verified against the SHA-256 in `checksums.txt`, and again right before it is
-  run. A mismatch deletes the file.
+  run. A mismatch deletes the file. The recorder is asked whether a match is on only after that
+  second check, since hashing the installer takes seconds and a match can start in them.
 - A staged update installs when the user asks, or unattended once the app has been idle in the tray
   for ten minutes: nothing recording, OBS not wanted, no window. After an unattended install the
   new version comes back in the tray.

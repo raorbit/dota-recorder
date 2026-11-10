@@ -475,9 +475,27 @@ func (c *Controller) install(mode installMode) {
 		c.mu.Unlock()
 		return
 	}
-	// Latched before asking the gate, so two near-simultaneous clicks can't both pass it.
+	// Latched before the checks, so two near-simultaneous clicks can't both pass them.
 	c.installing = true
+	st := *c.staged
 	c.mu.Unlock()
+
+	// The file first and the gate second. Hashing the installer takes seconds, and the gate's answer
+	// has to be fresh when the app quits: asked first, a match could go live while the file was read.
+	if err := c.verify(st.path, st.sha256); err != nil {
+		c.mu.Lock()
+		c.installing = false
+		c.log.Warn("update: the downloaded installer no longer verifies; not installing", "path", st.path, "err", err)
+		_ = os.Remove(st.path)
+		if c.staged != nil && c.staged.path == st.path {
+			c.staged = nil
+		}
+		if c.snapshot.Status == StatusDownloaded {
+			c.set(State{Status: StatusError, Error: "The downloaded update is damaged or missing. Check for updates to download it again."})
+		}
+		c.mu.Unlock()
+		return
+	}
 
 	busy, ok := c.gate()
 
@@ -486,6 +504,12 @@ func (c *Controller) install(mode installMode) {
 		// An unknown gate is busy. Release the latch so the button stays clickable.
 		c.installing = false
 		c.log.Warn("update: the recording gate failed; not installing")
+		c.mu.Unlock()
+		return
+	}
+	if c.staged == nil || c.staged.path != st.path || c.snapshot.Status != StatusDownloaded {
+		// A newer download replaced the installer while this one was being checked.
+		c.installing = false
 		c.mu.Unlock()
 		return
 	}
@@ -512,7 +536,6 @@ func (c *Controller) install(mode installMode) {
 		return
 	}
 	c.clearIdleCheckLocked()
-	st := *c.staged
 	if mode == installAuto {
 		c.log.Info("update: idle in the tray; installing the downloaded update unattended", "version", st.version)
 	} else {
@@ -520,21 +543,6 @@ func (c *Controller) install(mode installMode) {
 	}
 	c.mu.Unlock()
 
-	// Checked again right before running it: the file sat on disk since the download.
-	if err := c.verify(st.path, st.sha256); err != nil {
-		c.mu.Lock()
-		c.installing = false
-		c.log.Warn("update: the downloaded installer no longer verifies; not installing", "path", st.path, "err", err)
-		_ = os.Remove(st.path)
-		if c.staged != nil && c.staged.path == st.path {
-			c.staged = nil
-		}
-		if c.snapshot.Status == StatusDownloaded {
-			c.set(State{Status: StatusError, Error: "The downloaded update is damaged or missing. Check for updates to download it again."})
-		}
-		c.mu.Unlock()
-		return
-	}
 	if mode == installAuto && c.relaunch != nil {
 		c.relaunch.MarkHidden()
 	}
