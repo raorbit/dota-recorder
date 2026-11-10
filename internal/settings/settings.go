@@ -68,8 +68,12 @@ type Settings struct {
 	VideoDir            string            `json:"videoDir"`
 	PreviousVideoDirs   []string          `json:"previousVideoDirs"`
 	PreviousArchiveDirs []string          `json:"previousArchiveDirs"`
-	AccountID           *int64            `json:"accountId"`
-	OpenDotaAPIKey      string            `json:"opendotaApiKey"`
+	// ReadOnlyDirs are folders whose recordings the app plays but never deletes, moves or counts
+	// toward a budget: a library imported from 0.1.x, which is still 0.1.x's to manage. 0.1.x has no
+	// such key and ignores it.
+	ReadOnlyDirs   []string `json:"readOnlyDirs"`
+	AccountID      *int64   `json:"accountId"`
+	OpenDotaAPIKey string   `json:"opendotaApiKey"`
 	// GSIAuthToken blank accepts every frame, so a half-configured install never goes dark.
 	GSIAuthToken string `json:"gsiAuthToken"`
 	// AudioSources nil means a fresh install or a file predating the field, and only then is the
@@ -99,6 +103,7 @@ func (s *Settings) clone() *Settings {
 	c.StorageLocations = slices.Clone(s.StorageLocations)
 	c.PreviousVideoDirs = slices.Clone(s.PreviousVideoDirs)
 	c.PreviousArchiveDirs = slices.Clone(s.PreviousArchiveDirs)
+	c.ReadOnlyDirs = slices.Clone(s.ReadOnlyDirs)
 	c.AudioSources = slices.Clone(s.AudioSources)
 	if s.AccountID != nil {
 		account := *s.AccountID
@@ -202,6 +207,9 @@ func backfill(s *Settings, defaultVideoDir string) {
 	}
 	if s.PreviousArchiveDirs == nil {
 		s.PreviousArchiveDirs = []string{}
+	}
+	if s.ReadOnlyDirs == nil {
+		s.ReadOnlyDirs = []string{}
 	}
 }
 

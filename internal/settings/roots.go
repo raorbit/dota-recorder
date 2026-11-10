@@ -6,19 +6,47 @@ import (
 	"strings"
 )
 
-// Roots returns every folder a recording may live in: the video folder, the archive drives and the
-// folders either used to be. The historical ones are for reading and deleting only: rows recorded
-// before a move keep absolute paths under the old folder, and without them those files would stop
-// playing and could never be deleted.
+// Roots returns every folder a recording may live in: the video folder, the archive drives, the
+// folders either used to be, and the read-only folders. The historical ones are for reading and
+// deleting only: rows recorded before a move keep absolute paths under the old folder, and without
+// them those files would stop playing and could never be deleted. The read-only ones are for reading
+// alone, which IsReadOnly enforces wherever a file could be deleted or moved.
 func (s *Settings) Roots() []string {
-	roots := make([]string, 0, 1+len(s.StorageLocations)+len(s.PreviousVideoDirs)+len(s.PreviousArchiveDirs))
+	roots := make([]string, 0, 1+len(s.StorageLocations)+len(s.PreviousVideoDirs)+len(s.PreviousArchiveDirs)+len(s.ReadOnlyDirs))
 	roots = append(roots, s.VideoDir)
 	for _, location := range s.StorageLocations {
 		roots = append(roots, location.Path)
 	}
 	roots = append(roots, s.PreviousVideoDirs...)
 	roots = append(roots, s.PreviousArchiveDirs...)
+	roots = append(roots, s.ReadOnlyDirs...)
 	return roots
+}
+
+// IsReadOnly reports whether path lies in a folder the app may only read from. It wins over every
+// other root: a file there is never deleted, moved or counted toward a budget, even if the folder is
+// also, by some later edit, inside the video folder or an archive drive.
+func (s *Settings) IsReadOnly(path string) bool {
+	return IsUnder(path, s.ReadOnlyDirs)
+}
+
+// OverlapsReadOnly reports whether dir is, contains or lies inside a read-only folder. Recording or
+// archiving into such a folder would mix files the app manages with files it must not touch.
+func (s *Settings) OverlapsReadOnly(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	candidate := canonicalDir(dir)
+	for _, readOnly := range s.ReadOnlyDirs {
+		if strings.TrimSpace(readOnly) == "" {
+			continue
+		}
+		other := canonicalDir(readOnly)
+		if candidate == other || strings.HasPrefix(candidate, DirPrefix(other)) || strings.HasPrefix(other, DirPrefix(candidate)) {
+			return true
+		}
+	}
+	return false
 }
 
 // DirPrefix turns a normalized folder into the prefix of the paths inside it. The trailing separator

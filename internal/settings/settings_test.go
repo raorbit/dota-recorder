@@ -372,3 +372,25 @@ func TestLoadWritesNothingUntilTheFirstUpdate(t *testing.T) {
 		t.Fatalf("settings.json: %v", err)
 	}
 }
+
+func TestReadOnlyFoldersSurviveASaveAndStartEmpty(t *testing.T) {
+	dir := t.TempDir()
+	store, err := Load(dir, `C:\videos`, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Get().ReadOnlyDirs; got == nil || len(got) != 0 {
+		t.Fatalf("read-only folders = %#v on a fresh install, want an empty list", got)
+	}
+
+	if err := store.Update(func(s *Settings) { s.ReadOnlyDirs = []string{`D:\old-library`} }); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(dir, `C:\videos`, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Get().ReadOnlyDirs; len(got) != 1 || got[0] != `D:\old-library` {
+		t.Fatalf("read-only folders after a reload = %v", got)
+	}
+}

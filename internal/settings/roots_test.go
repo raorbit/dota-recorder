@@ -151,3 +151,45 @@ func TestTrySavesWhenAccepted(t *testing.T) {
 		t.Fatalf("FPS on disk = %d", got)
 	}
 }
+
+func TestRootsIncludeTheReadOnlyFolders(t *testing.T) {
+	s := &Settings{VideoDir: `C:\rec`, ReadOnlyDirs: []string{`D:\old-library`}}
+
+	if !IsUnder(`D:\old-library\match.mp4`, s.Roots()) {
+		t.Fatal("a recording in a read-only folder could not be played")
+	}
+}
+
+func TestIsReadOnlyCoversTheFolderAndNothingBesideIt(t *testing.T) {
+	s := &Settings{VideoDir: `C:\rec`, ReadOnlyDirs: []string{`D:\Old-Library`, "  "}}
+	cases := map[string]bool{
+		`D:\old-library\match.mp4`:        true,
+		`D:\OLD-LIBRARY\thumbs\match.jpg`: true,
+		`D:\old-library-2\match.mp4`:      false,
+		`C:\rec\match.mp4`:                false,
+		``:                                 false,
+	}
+	for path, want := range cases {
+		if got := s.IsReadOnly(path); got != want {
+			t.Errorf("IsReadOnly(%q) = %v, want %v", path, got, want)
+		}
+	}
+}
+
+func TestOverlapsReadOnlyCatchesTheFolderItsParentsAndItsChildren(t *testing.T) {
+	s := &Settings{ReadOnlyDirs: []string{`D:\media\old-library`}}
+	cases := map[string]bool{
+		`D:\media\old-library`:       true,
+		`d:\MEDIA\Old-Library\`:     true,
+		`D:\media\old-library\sub`:  true,
+		`D:\media`:                   true,
+		`D:\media\old-library-2`:     false,
+		`E:\media\old-library`:       false,
+		``:                           false,
+	}
+	for dir, want := range cases {
+		if got := s.OverlapsReadOnly(dir); got != want {
+			t.Errorf("OverlapsReadOnly(%q) = %v, want %v", dir, got, want)
+		}
+	}
+}
