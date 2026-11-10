@@ -129,19 +129,22 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, err
 	}
 
+	// The settings first. Saved without the database they only make folders read-only that hold
+	// nothing of this app's. The database without them would be a library of files this app thinks
+	// it may count against its budget.
+	if err := config.Update(func(s *settings.Settings) { mergeSettings(s, old, readOnly) }); err != nil {
+		return Result{}, fmt.Errorf("save the imported settings: %w", err)
+	}
 	backup, err := setAside(target, opts.Now())
 	if err != nil {
 		return Result{}, err
 	}
-	if err := os.Rename(staged, target); err != nil {
+	if err := rename(staged, target); err != nil {
 		// Put the old database back rather than leave the app with none.
 		if backup != "" {
 			restore(backup, target)
 		}
 		return Result{}, fmt.Errorf("put the imported database in place: %w", err)
-	}
-	if err := config.Update(func(s *settings.Settings) { mergeSettings(s, old, readOnly) }); err != nil {
-		return Result{}, fmt.Errorf("save the imported settings: %w", err)
 	}
 
 	result.ReadOnlyDirs = readOnly
@@ -390,18 +393,24 @@ func setAside(target string, now time.Time) (string, error) {
 		return "", nil
 	}
 	backup := target + ".before-import." + now.Format("20060102-150405")
-	if err := os.Rename(target, backup); err != nil {
+	if err := rename(target, backup); err != nil {
 		return "", fmt.Errorf("set this app's database aside (is the app still running?): %w", err)
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := os.Rename(target+suffix, backup+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := rename(target+suffix, backup+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			// All or nothing: a database set aside without its log would leave that log to be
+			// replayed into whatever database comes next.
+			restore(backup, target)
 			return "", fmt.Errorf("set this app's database aside: %w", err)
 		}
 	}
 	return backup, nil
 }
 
-// restore undoes setAside.
+// rename is os.Rename, as a seam for the test of a move that fails part way.
+var rename = os.Rename
+
+// restore undoes setAside, whole or half done.
 func restore(backup, target string) {
 	os.Rename(backup, target)
 	for _, suffix := range []string{"-wal", "-shm"} {

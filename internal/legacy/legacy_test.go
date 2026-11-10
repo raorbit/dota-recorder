@@ -469,3 +469,107 @@ func TestTheFingerprintChangesWhenTheDatabaseOrItsLogDoes(t *testing.T) {
 		t.Fatalf("fingerprints did not change: %q, %q, %q", first, second, third)
 	}
 }
+
+// failRename makes every rename of a path with the given suffix fail, for one test.
+func failRename(t *testing.T, suffix string) {
+	t.Helper()
+	original := rename
+	rename = func(oldPath, newPath string) error {
+		if strings.HasSuffix(oldPath, suffix) {
+			return errors.New("the file is in use")
+		}
+		return original(oldPath, newPath)
+	}
+	t.Cleanup(func() { rename = original })
+}
+
+// ownLibrary gives the Go app a database of its own with one match, and returns its path.
+func ownLibrary(t *testing.T, opts Options) string {
+	t.Helper()
+	path := filepath.Join(opts.DataDir, databaseName)
+	own, err := store.OpenMigrated(ctx, path, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := own.InsertMatch(ctx, store.NewMatch{Hero: "npc_dota_hero_zuus", CreatedAt: 5_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A database set aside without its log would leave that log beside the next database, for SQLite to
+// replay into it. So the move is all or nothing.
+func TestADatabaseThatCannotBeSetAsideWholeIsPutBack(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	opts.Replace = true
+	target := ownLibrary(t, opts)
+	if err := os.WriteFile(target+"-wal", []byte("the old database's log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	failRename(t, databaseName+"-wal")
+
+	_, err := Import(ctx, opts)
+
+	if err == nil {
+		t.Fatal("the import succeeded although the log could not be moved")
+	}
+	if log, readErr := os.ReadFile(target + "-wal"); readErr != nil || string(log) != "the old database's log" {
+		t.Fatalf("the old log is not where it was: %q, %v", log, readErr)
+	}
+	if backups, _ := filepath.Glob(target + ".before-import.*"); len(backups) != 0 {
+		t.Fatalf("half a backup was left behind: %v", backups)
+	}
+	os.Remove(target + "-wal")
+	matches, findErr := openImported(t, opts).FindAllMatches(ctx)
+	if findErr != nil || len(matches) != 1 || matches[0].Hero != "npc_dota_hero_zuus" {
+		t.Fatalf("this app's database is not back in place: %+v, %v", matches, findErr)
+	}
+}
+
+func TestAnImportThatCannotPutItsDatabaseInPlaceRestoresTheOldOne(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	opts.Replace = true
+	ownLibrary(t, opts)
+	failRename(t, ".importing")
+
+	_, err := Import(ctx, opts)
+
+	if err == nil {
+		t.Fatal("the import succeeded although the new database could not be put in place")
+	}
+	matches, findErr := openImported(t, opts).FindAllMatches(ctx)
+	if findErr != nil || len(matches) != 1 || matches[0].Hero != "npc_dota_hero_zuus" {
+		t.Fatalf("this app's database is not back in place: %+v, %v", matches, findErr)
+	}
+}
+
+// The folders are made read-only before the database arrives. The other way round, a failed save
+// would leave a library of 0.1.x recordings this app believed were its own to budget.
+func TestTheFoldersAreReadOnlyBeforeTheDatabaseArrives(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	var readOnlyAtSwap []string
+	original := rename
+	rename = func(oldPath, newPath string) error {
+		if strings.HasSuffix(oldPath, databaseName) {
+			readOnlyAtSwap = loadImportedSettings(t, opts).ReadOnlyDirs
+		}
+		return original(oldPath, newPath)
+	}
+	t.Cleanup(func() { rename = original })
+	ownLibrary(t, opts)
+	opts.Replace = true
+
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(readOnlyAtSwap) != 3 {
+		t.Fatalf("read-only folders when the database was swapped = %v, want all three already saved", readOnlyAtSwap)
+	}
+}
