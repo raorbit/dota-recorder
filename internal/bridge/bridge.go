@@ -132,6 +132,7 @@ func New(opts Options) (*Server, error) {
 	s.registerMatchRoutes()
 	s.registerClipRoutes()
 	s.registerSettingsRoutes()
+	s.registerStorageRoutes()
 	s.registerStatusRoutes()
 	return s, nil
 }
