@@ -75,7 +75,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 ; add). It is non-fatal: if the user declines the prompt the install still completes, and
 ; obs-websocket's own password still protects the port.
 ;
-; The app's updater will pass /UPDATE. The rule is keyed to the port rather than the install path,
+; The app's updater passes /S /UPDATE. The rule is keyed to the port rather than the install path,
 ; so it stays valid across updates, and the "runas" verb would raise a UAC prompt even under /S.
 !macro AddFirewallRule
   DetailPrint "Scoping the OBS control port (${OBS_WS_PORT}) to loopback (may prompt for administrator)..."
@@ -105,9 +105,22 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
   ${EndIf}
 !macroend
 
-; The exe can't be replaced or removed while it runs.
+; The exe can't be replaced or removed while it runs. An update is started by the app itself, which
+; then quits, so it is given up to 15 seconds to finish closing its database before anything is
+; forced. The kill takes the app alone, not its process tree: during an update this installer is the
+; app's child, and OBS and ffmpeg sit in the app's Job Object, which ends them when the app goes.
 !macro StopRunningApp
-  nsExec::Exec 'taskkill /F /T /IM ${PRODUCT_EXE}'
+  StrCpy $1 0
+  ${Do}
+    nsExec::Exec 'cmd /c tasklist /FI "IMAGENAME eq ${PRODUCT_EXE}" /NH | find /I "${PRODUCT_EXE}" >nul'
+    Pop $0
+    ${If} $0 != 0
+      ${ExitDo}
+    ${EndIf}
+    Sleep 500
+    IntOp $1 $1 + 1
+  ${LoopUntil} $1 >= 30
+  nsExec::Exec 'taskkill /F /IM ${PRODUCT_EXE}'
   Pop $0
   Sleep 500
 !macroend
@@ -152,6 +165,10 @@ Section "Install"
   ${GetOptions} $R0 "/UPDATE" $R1
   ${If} ${Errors}
     !insertmacro AddFirewallRule
+  ${Else}
+    ; The app started this as an update of itself and has quit. Bring the new version back. Whether it
+    ; opens its window or stays in the tray is the app's call (internal/update/relaunch.go).
+    Exec '"$INSTDIR\${PRODUCT_EXE}"'
   ${EndIf}
 SectionEnd
 
