@@ -2,6 +2,7 @@ package obs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -316,6 +317,43 @@ func (s *session) CreateInput(scene, name, kind string, settings map[string]any,
 	return err
 }
 
+func (s *session) CreateHiddenInput(scene, name, kind string, timeout time.Duration) error {
+	_, err := call(s, timeout, func() (*inputs.CreateInputResponse, error) {
+		return s.client.Inputs.CreateInput(inputs.NewCreateInputParams().
+			WithSceneName(scene).
+			WithInputName(name).
+			WithInputKind(kind).
+			WithInputSettings(map[string]any{}).
+			WithSceneItemEnabled(false))
+	})
+	return err
+}
+
+func (s *session) GetInputPropertyItems(input, property string, timeout time.Duration) ([]propertyItem, error) {
+	resp, err := call(s, timeout, func() (*inputs.GetInputPropertiesListPropertyItemsResponse, error) {
+		return s.client.Inputs.GetInputPropertiesListPropertyItems(inputs.NewGetInputPropertiesListPropertyItemsParams().
+			WithInputName(input).
+			WithPropertyName(property))
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]propertyItem, 0, len(resp.PropertyItems))
+	for _, item := range resp.PropertyItems {
+		if item == nil {
+			continue
+		}
+		// Device ids and window strings arrive as strings. Anything else is spelled out, so an odd
+		// property can't panic the settings page's request.
+		value, ok := item.ItemValue.(string)
+		if !ok && item.ItemValue != nil {
+			value = fmt.Sprint(item.ItemValue)
+		}
+		out = append(out, propertyItem{Name: item.ItemName, Value: value})
+	}
+	return out, nil
+}
+
 func (s *session) RemoveInput(name string, timeout time.Duration) error {
 	_, err := call(s, timeout, func() (*inputs.RemoveInputResponse, error) {
 		return s.client.Inputs.RemoveInput(inputs.NewRemoveInputParams().WithInputName(name))
@@ -423,6 +461,24 @@ func (s *session) GetRecordStatus(timeout time.Duration) (recordStatus, error) {
 		DurationMs: int64(resp.OutputDuration),
 		Bytes:      int64(resp.OutputBytes),
 	}, nil
+}
+
+func (s *session) GetSourceScreenshot(source, format string, width, height int, timeout time.Duration) (string, error) {
+	resp, err := call(s, timeout, func() (*sources.GetSourceScreenshotResponse, error) {
+		return s.client.Sources.GetSourceScreenshot(sources.NewGetSourceScreenshotParams().
+			WithSourceName(source).
+			WithImageFormat(format).
+			WithImageWidth(float64(width)).
+			WithImageHeight(float64(height)).
+			WithImageCompressionQuality(-1))
+	})
+	if err != nil {
+		return "", err
+	}
+	if resp.ImageData == "" {
+		return "", errors.New("OBS returned an empty screenshot")
+	}
+	return resp.ImageData, nil
 }
 
 func (s *session) SaveSourceScreenshot(source, format, path string, width, height int, timeout time.Duration) error {

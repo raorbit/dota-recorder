@@ -46,6 +46,11 @@ type fakeClient struct {
 	shotPath     string
 	shotHook     func(path string)
 	removeErr    error
+	hiddenErr    error
+	items        []propertyItem
+	itemsErr     error
+	previewURI   string
+	previewErr   error
 	closed       atomic.Int64
 }
 
@@ -133,6 +138,26 @@ func (f *fakeClient) GetInputList(d time.Duration) ([]inputInfo, error) {
 func (f *fakeClient) CreateInput(scene, name, kind string, settings map[string]any, d time.Duration) error {
 	f.record("CreateInput", d, ":", scene, ":", name, ":", kind)
 	return nil
+}
+
+func (f *fakeClient) CreateHiddenInput(scene, name, kind string, d time.Duration) error {
+	f.record("CreateHiddenInput", d, ":", scene, ":", kind)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hiddenErr == nil {
+		f.inputs = append(f.inputs, inputInfo{Name: name, Kind: kind})
+	}
+	return f.hiddenErr
+}
+
+func (f *fakeClient) GetInputPropertyItems(input, property string, d time.Duration) ([]propertyItem, error) {
+	f.record("GetInputPropertyItems", d, ":", property)
+	return f.items, f.itemsErr
+}
+
+func (f *fakeClient) GetSourceScreenshot(source, format string, width, height int, d time.Duration) (string, error) {
+	f.record("GetSourceScreenshot", d, ":", source, ":", format, ":", width, "x", height)
+	return f.previewURI, f.previewErr
 }
 
 func (f *fakeClient) RemoveInput(name string, d time.Duration) error {

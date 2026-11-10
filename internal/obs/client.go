@@ -35,6 +35,12 @@ type inputInfo struct {
 	Kind string
 }
 
+// propertyItem is one entry of a list property, such as one audio device.
+type propertyItem struct {
+	Name  string
+	Value string
+}
+
 // recordStatus is one GetRecordStatus answer.
 type recordStatus struct {
 	Active     bool
@@ -59,7 +65,10 @@ type client interface {
 	SetCurrentProgramScene(name string, timeout time.Duration) error
 	GetInputList(timeout time.Duration) ([]inputInfo, error)
 	CreateInput(scene, name, kind string, settings map[string]any, timeout time.Duration) error
+	// CreateHiddenInput creates an input whose scene item is disabled, so it never reaches the picture.
+	CreateHiddenInput(scene, name, kind string, timeout time.Duration) error
 	RemoveInput(name string, timeout time.Duration) error
+	GetInputPropertyItems(input, property string, timeout time.Duration) ([]propertyItem, error)
 	SetInputSettings(name string, settings map[string]any, timeout time.Duration) error
 	SetInputVolume(name string, multiplier float64, timeout time.Duration) error
 	SetInputMute(name string, muted bool, timeout time.Duration) error
@@ -70,6 +79,8 @@ type client interface {
 	StopRecord(timeout time.Duration) (string, error)
 	GetRecordStatus(timeout time.Duration) (recordStatus, error)
 	SaveSourceScreenshot(source, format, path string, width, height int, timeout time.Duration) error
+	// GetSourceScreenshot returns the picture as a data URI.
+	GetSourceScreenshot(source, format string, width, height int, timeout time.Duration) (string, error)
 	Close()
 }
 
