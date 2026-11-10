@@ -14,6 +14,8 @@ OBS and ffmpeg carry over unchanged.
 
 - **Plan:** [Dota 2 Recorder — Go remake plan](https://claude.ai/artifact/UREp6zp59Fd1mke874Yy2w)
   (milestones M0–M5, stack choices, coexistence and cut-over).
+- **What's left:** [docs/M5-soak-and-cutover.md](docs/M5-soak-and-cutover.md): the checks that need
+  a person, how to run beside 0.1.x for a week, and the cut-over, step by step.
 - **Design:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — the process model and what carries
   over from 0.1.x.
 - **Upstream:** [raorbit/dota-recorder](https://github.com/raorbit/dota-recorder) keeps shipping
@@ -48,10 +50,11 @@ internal/enrich/      OpenDota client and retry queue
 internal/retention/   sweeper, archiver, low-disk state
 internal/setup/       Steam discovery, GSI cfg installer, launch options
 internal/update/      the self-updater: release feed, download, checksum, install policy
+internal/legacy/      copies a 0.1.x library in for the soak, without writing to the 0.1.x folder
 internal/procs/       memory release; process enumeration, Job Object, taskkill fallback
 frontend/             the React app (Vite, vitest, eslint, prettier)
 build/                Wails config, NSIS script with the firewall rule, icons
-tools/                fetch-obs, fetch-ffmpeg, fetch-hero-icons and the release checker as `go run` programs
+tools/                fetch-obs, fetch-ffmpeg, fetch-hero-icons, the release checker and import-legacy as `go run` programs
 scripts/              measure-footprint.ps1, spike-gate.ps1, gsi-replay.mjs
 docs/                 ARCHITECTURE.md, milestone notes, media
 ```
