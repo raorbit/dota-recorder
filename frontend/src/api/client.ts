@@ -637,6 +637,13 @@ export function setStarred(id: number, starred: boolean): Promise<MatchDetail> {
   return patchJson<{ starred: boolean }, MatchDetail>(`/matches/${id}`, { starred });
 }
 
+// Re-queues a match the core gave up enriching (POST /matches/{id}/enrich) and returns the row,
+// `pending` again. The core retries at once; the outcome arrives as a match.enriched or
+// match.enrichFailed frame, which reloads the list like any other.
+export function retryEnrichment(id: number): Promise<MatchDetail> {
+  return postJson<MatchDetail>(`/matches/${id}/enrich`);
+}
+
 // Toggles the star on a clip (PATCH /clips/{id}) and returns the updated clip. A starred clip is
 // exempt from the retention sweep, independent of its parent match.
 export function setClipStarred(clipId: number, starred: boolean): Promise<Clip> {

@@ -24,6 +24,7 @@ import {
 } from '../lib/match-columns';
 import { clipLabel } from '../lib/clip-format';
 import { deleteMenuLabel, deleteBlockedLabel, clipDeleteMenuLabel } from '../lib/delete-labels';
+import { canRetryEnrichment } from '../lib/enrich-retry';
 import './match-table.css';
 
 function matchesResultFilter(match: MatchSummary, filter: ResultFilter): boolean {
@@ -624,6 +625,7 @@ export function MatchTable(): React.JSX.Element {
   const selectedMatchId = useLibraryStore((s) => s.selectedMatchId);
   const selectMatch = useLibraryStore((s) => s.selectMatch);
   const toggleStar = useLibraryStore((s) => s.toggleStar);
+  const retryEnrichment = useLibraryStore((s) => s.retryEnrichment);
   const deleteMatch = useLibraryStore((s) => s.deleteMatch);
   const deleteMatches = useLibraryStore((s) => s.deleteMatches);
 
@@ -1051,6 +1053,19 @@ export function MatchTable(): React.JSX.Element {
                   >
                     Copy match ID
                   </button>
+                  {canRetryEnrichment(rowMenu.match) && (
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      role="menuitem"
+                      onClick={() => {
+                        void retryEnrichment(rowMenu.match.id);
+                        closeRowMenu();
+                      }}
+                    >
+                      Retry enrichment
+                    </button>
+                  )}
                   <div className="ctx-sep" role="separator" />
                   {deleteItem}
                 </>

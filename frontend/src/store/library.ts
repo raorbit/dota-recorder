@@ -19,6 +19,7 @@ import {
   setClipStarred,
   deleteMatch as apiDeleteMatch,
   deleteClip as apiDeleteClip,
+  retryEnrichment as apiRetryEnrichment,
   toStatus,
   StatusSocket,
   type MatchSummary,
@@ -99,6 +100,8 @@ export interface LibraryState {
   readonly selectClip: (clip: Clip) => void;
   readonly setStatus: (status: Status | null) => void;
   readonly toggleStar: (id: number, starred: boolean) => Promise<void>;
+  // Ask the core to try enriching a match again after it gave up (the row's "Retry enrichment").
+  readonly retryEnrichment: (id: number) => Promise<void>;
   // Star/unstar a clip (exempts it from the retention sweep), mirroring toggleStar for matches.
   readonly toggleClipStar: (id: number, starred: boolean) => Promise<void>;
   // Delete a recording — never its clips (they have their own delete). A recording with clips
@@ -194,6 +197,20 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
         }));
       }
     },
+    // The row goes back to `pending` at once so the menu item disappears. A refused retry (the
+    // core says the match can't be looked up) leaves the row as it was; the next reload reconciles.
+    retryEnrichment: async (id) => {
+      try {
+        await apiRetryEnrichment(id);
+        invalidatePendingLoad();
+        set((s) => ({
+          matches: s.matches.map((m) => (m.id === id ? { ...m, enrichmentState: 'pending' } : m)),
+        }));
+      } catch {
+        /* the row stays `failed`, and so does its menu item */
+      }
+    },
+
     // Optimistic clip star toggle, mirroring toggleStar: flip locally for instant feedback, persist via
     // PATCH /clips/{id}, revert on failure. invalidatePendingLoad keeps an in-flight load() from
     // clobbering the flip with pre-toggle data.
