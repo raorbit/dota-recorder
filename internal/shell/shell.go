@@ -18,6 +18,7 @@ import (
 
 	"github.com/raorbit/dota-recorder-go/internal/appinfo"
 	"github.com/raorbit/dota-recorder-go/internal/procs"
+	"github.com/raorbit/dota-recorder-go/internal/update"
 )
 
 // HiddenFlag starts the app in the tray with no window. The launch-at-login entry passes it.
@@ -60,6 +61,8 @@ type Config struct {
 	// Status reads the recorder's live status for the background toasts. It reports false while the
 	// recorder has nothing to say, which before it has started is always.
 	Status func() (StatusReading, bool)
+	// Prefs holds the preferences the shell owns: launch at sign-in and auto-update.
+	Prefs *update.Prefs
 }
 
 // Shell owns the Wails application.
@@ -70,6 +73,7 @@ type Shell struct {
 	hidden   bool
 	log      *slog.Logger
 	status   func() (StatusReading, bool)
+	prefs    *update.Prefs
 
 	quitting atomic.Bool
 	// done closes when the app shuts down.
@@ -78,6 +82,7 @@ type Shell struct {
 	mu            sync.Mutex
 	window        *application.WebviewWindow // nil whenever no window exists
 	trayHintShown bool
+	updater       Updater // nil in a build that can't update itself
 
 	// placementMu guards where the window was when it last closed. It is never held across a call
 	// into Wails: the close hook runs on the UI thread, and OpenWindow waits on that thread with mu.
@@ -95,6 +100,7 @@ func New(cfg Config) *Shell {
 		hidden:   cfg.Hidden,
 		log:      cfg.Logger,
 		status:   cfg.Status,
+		prefs:    cfg.Prefs,
 		done:     make(chan struct{}),
 	}
 	s.notifier.OnNotificationResponse(s.onToastResponse)
@@ -103,7 +109,7 @@ func New(cfg Config) *Shell {
 		Logger: cfg.WailsLogger,
 		Assets: application.AssetOptions{Handler: application.AssetFileServerFS(cfg.Assets)},
 		Services: []application.Service{
-			application.NewService(&Host{token: cfg.BridgeToken, log: cfg.Logger}),
+			application.NewService(&Host{shell: s, token: cfg.BridgeToken, log: cfg.Logger}),
 			application.NewService(s.notifier),
 		},
 		SingleInstance: &application.SingleInstanceOptions{
@@ -126,6 +132,11 @@ func New(cfg Config) *Shell {
 	})
 	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
 	return s
+}
+
+// StartHidden keeps the window closed at launch, as the --hidden flag does. Call it before Run.
+func (s *Shell) StartHidden() {
+	s.hidden = true
 }
 
 // Run blocks until the app quits.
@@ -153,6 +164,7 @@ func (s *Shell) onStarted(*application.ApplicationEvent) {
 	if !s.hidden {
 		s.OpenWindow()
 	}
+	s.applyLaunchAtLogin()
 	if s.status != nil {
 		go s.watchStatus()
 	}

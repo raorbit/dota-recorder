@@ -7,7 +7,11 @@
 export interface UpdateState {
     "status": string;
     "version"?: string;
-    "percent"?: number;
+
+    /**
+     * Percent is set only while downloading, where 0 is a real value the progress bar shows.
+     */
+    "percent"?: number | null;
     "notesUrl"?: string;
     "error"?: string;
     "recording"?: boolean;

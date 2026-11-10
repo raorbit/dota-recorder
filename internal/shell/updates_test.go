@@ -1,0 +1,85 @@
+package shell
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/raorbit/dota-recorder-go/internal/update"
+)
+
+func TestTheUpdateStateHasTheShapeTheWindowReads(t *testing.T) {
+	cases := []struct {
+		name  string
+		state update.State
+		want  string
+	}{
+		{"idle carries nothing else", update.State{Status: update.StatusIdle}, `{"status":"idle"}`},
+		{"a download at zero percent still says so", update.State{Status: update.StatusDownloading, Version: "0.3.0", Percent: 0},
+			`{"status":"downloading","version":"0.3.0","percent":0}`},
+		{"a download part way", update.State{Status: update.StatusDownloading, Version: "0.3.0", Percent: 42},
+			`{"status":"downloading","version":"0.3.0","percent":42}`},
+		{"a staged update has no percent", update.State{Status: update.StatusDownloaded, Version: "0.3.0", Percent: 100, NotesURL: "https://example.test/notes"},
+			`{"status":"downloaded","version":"0.3.0","notesUrl":"https://example.test/notes"}`},
+		{"held back by a match", update.State{Status: update.StatusDownloaded, Version: "0.3.0", Recording: true},
+			`{"status":"downloaded","version":"0.3.0","recording":true}`},
+		{"held back by a recorder that isn't answering", update.State{Status: update.StatusAvailable, Version: "0.3.0", Unreachable: true},
+			`{"status":"available","version":"0.3.0","unreachable":true}`},
+		{"an error", update.State{Status: update.StatusError, Error: "checksum mismatch"}, `{"status":"error","error":"checksum mismatch"}`},
+	}
+	for _, tc := range cases {
+		got, err := json.Marshal(toUpdateState(tc.state))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != tc.want {
+			t.Errorf("%s:\n got %s\nwant %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestTheUpdateGateIsBusyUnlessTheRecorderAnswersAndIsDoingNothing(t *testing.T) {
+	cases := []struct {
+		name    string
+		reading StatusReading
+		ok      bool
+		want    update.Busy
+	}{
+		{"idle", StatusReading{FSMState: "IDLE"}, true, update.NotBusy},
+		{"armed", StatusReading{FSMState: "ARMED"}, true, update.BusyRecording},
+		{"recording", StatusReading{FSMState: "RECORDING", Recording: true}, true, update.BusyRecording},
+		{"stopping", StatusReading{FSMState: "STOPPING"}, true, update.BusyRecording},
+		{"an output the machine lost track of", StatusReading{FSMState: "IDLE", Recording: true}, true, update.BusyRecording},
+		{"no reading", StatusReading{}, false, update.BusyUnreachable},
+		{"no reading, whatever it holds", StatusReading{FSMState: "IDLE"}, false, update.BusyUnreachable},
+	}
+	for _, tc := range cases {
+		if got := UpdateBusy(tc.reading, tc.ok); got != tc.want {
+			t.Errorf("%s: busy = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The unattended install replaces the app with nobody watching, so every doubt has to say no.
+func TestAnUnattendedInstallNeedsTheAppIdleInTheTrayWithOBSUnwanted(t *testing.T) {
+	inTray := &Shell{}
+	idle := StatusReading{FSMState: "IDLE"}
+
+	if !inTray.IdleForInstall(idle, true) {
+		t.Fatal("idle in the tray with OBS unwanted was not idle enough")
+	}
+	if inTray.IdleForInstall(StatusReading{FSMState: "IDLE", OBSWanted: true}, true) {
+		t.Fatal("installed with OBS wanted: Dota is open or a match just ended")
+	}
+	if inTray.IdleForInstall(StatusReading{FSMState: "RECORDING", Recording: true}, true) {
+		t.Fatal("installed during a recording")
+	}
+	if inTray.IdleForInstall(idle, false) {
+		t.Fatal("installed without a reading")
+	}
+
+	quitting := &Shell{}
+	quitting.quitting.Store(true)
+	if quitting.IdleForInstall(idle, true) || quitting.IdleInTray() {
+		t.Fatal("installed while the app was already quitting")
+	}
+}

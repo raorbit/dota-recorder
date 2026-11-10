@@ -22,6 +22,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/logging"
 	"github.com/raorbit/dota-recorder-go/internal/setup"
 	"github.com/raorbit/dota-recorder-go/internal/shell"
+	"github.com/raorbit/dota-recorder-go/internal/update"
 )
 
 // dryRunFlag ingests GSI and journals matches without ever starting OBS, so the app can watch matches
@@ -64,9 +65,19 @@ func serve(logger, wailsLogger *slog.Logger) error {
 		return err
 	}
 	options.BridgeToken = token
+	// The preferences the shell owns live beside the settings, in a file of their own.
+	prefs := update.NewPrefs(options.DataDir)
 
 	servers := &loopbackServers{log: logger}
 	var recorder *core.Core
+	status := func() (shell.StatusReading, bool) {
+		if recorder == nil {
+			return shell.StatusReading{}, false
+		}
+		return statusReading(recorder.Status()), true
+	}
+	updates, stopUpdates := context.WithCancel(context.Background())
+	defer stopUpdates()
 	app := shell.New(shell.Config{
 		Hidden:         slices.Contains(os.Args[1:], shell.HiddenFlag),
 		BridgeToken:    token,
@@ -76,19 +87,21 @@ func serve(logger, wailsLogger *slog.Logger) error {
 		Logger:         logger,
 		WailsLogger:    wailsLogger,
 		OnShutdown: func() {
+			stopUpdates()
 			// The listeners first, so no frame reaches a recorder that's closing.
 			servers.shutdown()
 			if recorder != nil {
 				recorder.Shutdown()
 			}
 		},
-		Status: func() (shell.StatusReading, bool) {
-			if recorder == nil {
-				return shell.StatusReading{}, false
-			}
-			return statusReading(recorder.Status()), true
-		},
+		Status: status,
+		Prefs:  prefs,
 	})
+	// After an unattended update the new version comes back the way the old one was: in the tray.
+	// Read only now, so a second launch that exits inside shell.New can't use the marker up.
+	if update.ConsumeRelaunchHiddenMarker(options.DataDir, time.Now()) {
+		app.StartHidden()
+	}
 
 	// Only now: shell.New exits a second launch, which must never get as far as the database, crash
 	// recovery or these ports.
@@ -102,12 +115,14 @@ func serve(logger, wailsLogger *slog.Logger) error {
 	if err := servers.start("gsi", appinfo.GSIPort, recorder.GSIHandler()); err != nil {
 		return err
 	}
+	startUpdater(updates, logger, app, prefs, options.DataDir, status)
 	return app.Run()
 }
 
-// statusReading picks out what the shell's background toasts read.
+// statusReading picks out what the shell reads of the recorder: the background toasts and the gates
+// in front of an update.
 func statusReading(status bridge.StatusSnapshot) shell.StatusReading {
-	reading := shell.StatusReading{Recording: status.OBS.Recording, FSMState: status.FSM.State}
+	reading := shell.StatusReading{Recording: status.OBS.Recording, FSMState: status.FSM.State, OBSWanted: status.OBS.Wanted}
 	if low := status.Storage.LowDisk; low != nil {
 		reading.LowDisk = &shell.LowDiskReading{FreeBytes: low.FreeBytes, ObservedAtMs: low.ObservedAtMs}
 	}

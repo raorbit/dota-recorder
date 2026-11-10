@@ -32,6 +32,8 @@ type StatusReading struct {
 	Recording bool
 	// FSMState is the state machine's state: IDLE, ARMED, RECORDING or STOPPING.
 	FSMState string
+	// OBSWanted is whether OBS should be running: Dota is open or a frame arrived lately.
+	OBSWanted bool
 	// LowDisk is the latest low-disk observation, nil while the video drive is healthy.
 	LowDisk *LowDiskReading
 }

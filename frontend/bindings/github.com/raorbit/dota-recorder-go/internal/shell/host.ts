@@ -3,8 +3,8 @@
 
 /**
  * Host is the Go side of window.dotarec (frontend/src/api/wails-bridge.ts); Wails exposes its
- * exported methods to the renderer. BridgeToken is real. The rest answer the way the UI expects from
- * a machine where nothing is set up yet, until the milestone named on each one implements it.
+ * exported methods to the renderer. They are the things a page can't do for itself: read this
+ * launch's secret, open a native dialog, touch the registry, start an installer.
  * @module
  */
 
@@ -25,45 +25,48 @@ export function BridgeToken(): $CancellablePromise<string> {
 }
 
 /**
- * CheckForUpdates starts a manual update check. Not implemented until M4.
+ * CheckForUpdates checks now, whatever the auto-update preference says, and returns the state the
+ * check left. A download it starts carries on in the background and reports through the event.
  */
 export function CheckForUpdates(): $CancellablePromise<$models.UpdateState> {
     return $Call.ByID(1525508424);
 }
 
 /**
- * GetAutoUpdate reports whether updates download in the background. Not implemented until M4.
+ * GetAutoUpdate reports whether updates download in the background.
  */
 export function GetAutoUpdate(): $CancellablePromise<boolean> {
     return $Call.ByID(3762839381);
 }
 
 /**
- * GetLaunchAtLogin reports whether the app starts at sign-in. Not implemented until M4.
+ * GetLaunchAtLogin reports whether the app starts, hidden in the tray, when the user signs in.
  */
 export function GetLaunchAtLogin(): $CancellablePromise<boolean> {
     return $Call.ByID(278363530);
 }
 
 /**
- * GetUpdateState returns the update lifecycle's current state. Not implemented until M4.
+ * GetUpdateState returns the update lifecycle's current state.
  */
 export function GetUpdateState(): $CancellablePromise<$models.UpdateState> {
     return $Call.ByID(800585083);
 }
 
 /**
- * InstallUpdateNow installs a downloaded update. Not implemented until M4.
+ * InstallUpdateNow installs a downloaded update and restarts. With a match recording it does nothing
+ * but say so in the update state.
  */
 export function InstallUpdateNow(): $CancellablePromise<void> {
     return $Call.ByID(1783768403);
 }
 
 /**
- * OpenReleaseNotes opens a version's release notes in the browser. Not implemented until M4.
+ * OpenReleaseNotes opens a version's release page in the browser. The URL is built here from the
+ * version, so the page can never send the shell to an address of its choosing.
  */
-export function OpenReleaseNotes($0: string): $CancellablePromise<void> {
-    return $Call.ByID(4255254783, $0);
+export function OpenReleaseNotes(version: string): $CancellablePromise<void> {
+    return $Call.ByID(4255254783, version);
 }
 
 /**
@@ -77,23 +80,22 @@ export function RevealPath(path: string): $CancellablePromise<void> {
 
 /**
  * SelectFolder opens the native folder picker and returns the chosen path, or nil if cancelled.
- * Not implemented until M4; it reads as a cancel.
  */
 export function SelectFolder(): $CancellablePromise<string | null> {
     return $Call.ByID(299790693);
 }
 
 /**
- * SetAutoUpdate returns the value actually in effect. Not implemented until M4.
+ * SetAutoUpdate returns the value actually in effect. Through the updater when there is one, so
+ * turning it on checks at once and turning it off drops a download that was waiting.
  */
-export function SetAutoUpdate($0: boolean): $CancellablePromise<boolean> {
-    return $Call.ByID(1429548153, $0);
+export function SetAutoUpdate(on: boolean): $CancellablePromise<boolean> {
+    return $Call.ByID(1429548153, on);
 }
 
 /**
- * SetLaunchAtLogin returns the value actually in effect, so the UI stays truthful. Not implemented
- * until M4.
+ * SetLaunchAtLogin returns the value actually in effect, so the UI stays truthful.
  */
-export function SetLaunchAtLogin($0: boolean): $CancellablePromise<boolean> {
-    return $Call.ByID(743094686, $0);
+export function SetLaunchAtLogin(on: boolean): $CancellablePromise<boolean> {
+    return $Call.ByID(743094686, on);
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/windows"
 )
@@ -39,6 +40,10 @@ const (
 	// FFmpegEnv overrides which ffmpeg cuts clips. 0.1.x read the same variable.
 	FFmpegEnv = "DOTAREC_FFMPEG_PATH"
 
+	// ReleaseOwner and ReleaseRepo name the GitHub repository the app updates itself from.
+	ReleaseOwner = "raorbit"
+	ReleaseRepo  = "dota-recorder-go"
+
 	dataDirName     = "dota-recorder-go"
 	databaseName    = "dota-recorder.sqlite"
 	videoFolderName = "Dota2RecGo"
@@ -46,6 +51,17 @@ const (
 
 // Version is stamped at link time (see the Taskfile). A plain go build reports "dev".
 var Version = "dev"
+
+// IsInstalledBuild reports whether this executable is one a user would install, as opposed to a
+// development or debug build sitting in a source tree. Only an installed build updates itself or
+// registers itself to start at sign-in: either would otherwise point Windows at a build folder.
+func IsInstalledBuild() bool {
+	return isInstalledVersion(Version)
+}
+
+func isInstalledVersion(version string) bool {
+	return version != "dev" && !strings.HasSuffix(version, "-dev") && !strings.HasSuffix(version, "-debug")
+}
 
 // DataDir returns %APPDATA%\dota-recorder-go.
 func DataDir() (string, error) {
@@ -59,6 +75,11 @@ func DataDir() (string, error) {
 // LogDir returns the directory holding the app's log file.
 func LogDir() (string, error) {
 	return underDataDir("log")
+}
+
+// UpdatesDir returns where a downloaded installer waits to be run. The uninstaller removes it.
+func UpdatesDir() (string, error) {
+	return underDataDir("updates")
 }
 
 // WebviewDataDir returns the WebView2 user data folder.
