@@ -22,12 +22,14 @@ OBS and ffmpeg carry over unchanged.
 
 ## Status
 
-**M3 — clips, enrichment, retention.** The M0 gate passed ([results](docs/M0-spike.md)), M1 added the
-record path and M2 the library and playback. The app now cuts clips with ffmpeg (by hand and on a
-rampage), fills in each match from OpenDota, and keeps recordings inside the disk budgets by
-archiving and sweeping. Still to come: setup, the scene preview, the audio pickers, the updater and
-packaging (M4). `dotarec.exe --dry-run` watches matches without starting OBS, which is how the app
-runs beside an installed 0.1.x; a dry run never sweeps or archives.
+**M4 — setup, settings, updater, packaging.** The M0 gate passed ([results](docs/M0-spike.md)), M1
+added the record path, M2 the library and playback, and M3 clips, enrichment and retention. The app
+now finds Dota and installs its GSI cfg, shows the scene preview and the audio device pickers,
+starts at sign-in when asked, updates itself from GitHub releases, and ships in an installer that
+carries OBS and ffmpeg. Every feature of 0.1.20 has a Go counterpart; what remains is M5, a week of
+real matches beside 0.1.x and the cut-over. None of M1 to M4 has recorded a real match yet, and the
+installer has not been run. `dotarec.exe --dry-run` watches matches without starting OBS, which is
+how the app runs beside an installed 0.1.x; a dry run never sweeps or archives.
 
 ## Layout
 
@@ -45,15 +47,16 @@ internal/clip/        ffmpeg clipper, rampage detector, clip queue
 internal/enrich/      OpenDota client and retry queue
 internal/retention/   sweeper, archiver, low-disk state
 internal/setup/       Steam discovery, GSI cfg installer, launch options
+internal/update/      the self-updater: release feed, download, checksum, install policy
 internal/procs/       memory release; process enumeration, Job Object, taskkill fallback
 frontend/             the React app (Vite, vitest, eslint, prettier)
 build/                Wails config, NSIS script with the firewall rule, icons
-tools/                fetch-obs, fetch-ffmpeg, fetch-hero-icons as `go run` programs
-scripts/              measure-footprint.ps1, spike-gate.ps1 (+ gsi-replay / verify-release, ported in M1 / M4)
+tools/                fetch-obs, fetch-ffmpeg, fetch-hero-icons and the release checker as `go run` programs
+scripts/              measure-footprint.ps1, spike-gate.ps1, gsi-replay.mjs
 docs/                 ARCHITECTURE.md, milestone notes, media
 ```
 
-`setup` doesn't exist yet; it arrives with M4. Only `cmd/dotarec` and `internal/shell` may import Wails (a test enforces it);
+Only `cmd/dotarec` and `internal/shell` may import Wails (a test enforces it);
 every other package builds and tests without it, so the two-process fallback (a window-only child)
 stays cheap if the one-process model ever has to go.
 
@@ -70,11 +73,32 @@ task dev       # Vite dev server + the app, with hot reload
 task test      # go vet, go test (-race with gcc) + the frontend typecheck, vitest and eslint
 task build     # bin/dotarec.exe with the frontend embedded
 task package   # the NSIS installer under bin/
+task release   # task package, then bin/checksums.txt and the release checks
 ```
 
 `task dev` and `task build:debug` open a WebView2 debugging port on 9333. After `task build`,
 `powershell -File scripts/spike-gate.ps1` re-runs the footprint and window-lifecycle checks, which is
 worth doing after a Wails upgrade.
+
+## Releasing
+
+The app updates itself from the latest published GitHub release, which must be tagged `vX.Y.Z` and
+carry `Dota-2-Recorder-Go-Setup-X.Y.Z.exe` and a `checksums.txt` holding its SHA-256. A release
+missing either shows every installed copy an update error, so `tools/release` checks them before
+anything is published.
+
+1. Bump the version in `frontend/package.json`. The same version also sits in
+   `frontend/package-lock.json` (twice) and `build/windows/info.json` (four times, the exe's file
+   properties); the release check fails if any of them disagree.
+2. Merge, then tag the merged commit on main and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The `package` workflow builds the installer, writes `checksums.txt`, verifies both against the
+   tag, and creates a **draft** release with the two files attached.
+4. Check the draft (notes, assets, ideally install it), then publish it. The updater ignores drafts,
+   so nothing reaches installed copies before that.
+
+Locally, `task fetch` then `task release` does the same build and checks, and prints the `gh release
+create` command that publishes the result. `task release -- -latest X.Y.Z` also checks the version is
+newer than the latest published release.
 
 ## Coexistence with the installed 0.1.x
 

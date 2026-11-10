@@ -103,33 +103,34 @@ no desktop dependency.
 | FSM locking            | `synchronized`                         | `sync.Mutex` + `-race` tests                                                                            |
 | Process control        | koffi FFI, taskkill, parent watchdog   | `golang.org/x/sys/windows`: Job Object, Toolhelp32                                                      |
 | Registry and GPU probe | `reg query`, PowerShell CIM shell-outs | `x/sys/windows/registry`; `github.com/yusufpapurcu/wmi`                                                 |
-| Window                 | Electron BrowserWindow                 | Wails v3 window over WebView2, created on demand, destroyed on close                                     |
-| Tray and toasts        | Electron Tray + Notification           | Wails v3 systray + notifications service                                                                 |
-| Updater                | electron-updater                       | own: GitHub release JSON, SHA-256 from checksums.txt, silent NSIS install when idle                      |
+| Window                 | Electron BrowserWindow                 | Wails v3 window over WebView2, created on demand, destroyed on close                                    |
+| Tray and toasts        | Electron Tray + Notification           | Wails v3 systray + notifications service                                                                |
+| Updater                | electron-updater                       | own: GitHub release JSON, SHA-256 from checksums.txt, silent NSIS install when idle                     |
 | Logging                | Logback + RotatingLog                  | `log/slog` + lumberjack, one capped file under `%APPDATA%\dota-recorder-go\log`                         |
-| Packaging              | electron-builder NSIS                  | `makensis` on `build/windows/installer.nsi`, which carries the firewall rule                            |
+| Packaging              | electron-builder NSIS                  | `makensis` on `build/windows/installer.nsi`: OBS, ffmpeg, the firewall rule, a WebView2 bootstrapper    |
 
 ## The window's API
 
 `internal/bridge` serves the React app the same REST and WebSocket contract 0.1.x did, so the
 renderer's client code is unchanged apart from the port.
 
-| Route                                                  | Since | Notes                                                           |
-| ------------------------------------------------------ | ----- | --------------------------------------------------------------- |
-| `GET /health`                                          | M0    | version, schema version                                         |
-| `GET /status`, `GET /ws`                               | M2    | one snapshot source for both; a status frame every 5 s          |
-| `POST /recording/stop`                                 | M2    | force-finalize, and stop an output the machine lost track of    |
-| `GET /matches`, `/matches/{id}`, `/markers`, `/pauses` | M2    | filters: `bucket`, `result`, `q`, `from`, `to`                  |
-| `PATCH`, `DELETE /matches/{id}`                        | M2    | star; delete under the maintenance lock, files before rows      |
-| `GET /matches/{id}/video/stream`                       | M2    | HTTP Range, capped at 4 MB a response                           |
-| `GET /buckets/counts`                                  | M2    | always all seven keys                                           |
-| `GET /clips`, `/matches/{id}/clips`, `PATCH`, `DELETE` | M2    | `clip.deleted` goes to every open view                          |
-| `GET /clips/{id}/video/stream`, `/clips/{id}/thumb`    | M2    | same containment check as the match stream                      |
-| `POST /matches/{id}/clips`                             | M3    | queues a cut and answers 202 with the pending row               |
-| `POST /matches/{id}/enrich`                            | M3    | retries a match's lookup; new in the remake                     |
-| `GET`, `PUT /settings`                                 | M2    | partial update; storage paths probed before the settings lock   |
-| `GET /storage/usage`                                   | M2    | per-drive used, free and total                                  |
-| `/obs/preview`, `/audio/inputs`, `/setup/gsi/*`        | M4    | not served yet                                                  |
+| Route                                                  | Since | Notes                                                              |
+| ------------------------------------------------------ | ----- | ------------------------------------------------------------------ |
+| `GET /health`                                          | M0    | version, schema version                                            |
+| `GET /status`, `GET /ws`                               | M2    | one snapshot source for both; a status frame every 5 s             |
+| `POST /recording/stop`                                 | M2    | force-finalize, and stop an output the machine lost track of       |
+| `GET /matches`, `/matches/{id}`, `/markers`, `/pauses` | M2    | filters: `bucket`, `result`, `q`, `from`, `to`                     |
+| `PATCH`, `DELETE /matches/{id}`                        | M2    | star; delete under the maintenance lock, files before rows         |
+| `GET /matches/{id}/video/stream`                       | M2    | HTTP Range, capped at 4 MB a response                              |
+| `GET /buckets/counts`                                  | M2    | always all seven keys                                              |
+| `GET /clips`, `/matches/{id}/clips`, `PATCH`, `DELETE` | M2    | `clip.deleted` goes to every open view                             |
+| `GET /clips/{id}/video/stream`, `/clips/{id}/thumb`    | M2    | same containment check as the match stream                         |
+| `POST /matches/{id}/clips`                             | M3    | queues a cut and answers 202 with the pending row                  |
+| `POST /matches/{id}/enrich`                            | M3    | retries a match's lookup; new in the remake                        |
+| `GET`, `PUT /settings`                                 | M2    | partial update; storage paths probed before the settings lock      |
+| `GET /storage/usage`                                   | M2    | per-drive used, free and total                                     |
+| `GET /obs/preview`, `GET /audio/inputs`                | M4    | a null frame and an empty list while OBS is down; asking wants OBS |
+| `POST /setup/gsi/install`, `/setup/gsi/install-manual` | M4    | Dota not found is an answer, not an error                          |
 
 The frames on `/ws` are `status`, `match.recorded`, `match.enriched`, `match.enrichFailed`,
 `clip.created`, `clip.progress`, `clip.ready`, `clip.deleted`, `retention.swept` and `error` (the
@@ -155,6 +156,47 @@ good. A match that still fails can be retried by hand from its right-click menu.
 The archiver and the sweeper do not run in a dry run. A dry run watches matches another app is
 recording and may be shown that app's library, and it must never delete or move a recording on its
 own.
+
+## What the window can't do for itself
+
+The page reaches the recorder over the loopback API. A few things need the process instead, and
+those are methods on `shell.Host`, bound by Wails behind the same `window.dotarec` interface the
+0.1.x preload exposed:
+
+| Binding                                | Does                                                                    |
+| -------------------------------------- | ----------------------------------------------------------------------- |
+| `BridgeToken`                          | hands the page this launch's API secret                                 |
+| `SelectFolder`                         | the native folder picker                                                |
+| `RevealPath`                           | Explorer with the recording selected, after a path check                |
+| `GetLaunchAtLogin`, `SetLaunchAtLogin` | the preference, and the user's `Run` key entry (`dotarec.exe --hidden`) |
+| `GetAutoUpdate`, `SetAutoUpdate`       | the background-download preference                                      |
+| `GetUpdateState`, `CheckForUpdates`    | the updater's state; changes are pushed as the `updates:state` event    |
+| `InstallUpdateNow`                     | runs the staged installer and quits, never during a match               |
+| `OpenReleaseNotes`                     | the release page, with the URL built here from a version                |
+
+The two preferences live in `app-prefs.json` beside `settings.json`, as in 0.1.x. A development or
+debug build keeps them but neither registers itself at sign-in nor updates itself: both would point
+Windows at a build folder.
+
+### The updater
+
+0.1.x used electron-updater. The Go app has its own, `internal/update`, with the same policy:
+
+- It reads GitHub's latest published release, takes the installer and `checksums.txt`, and offers
+  the release only when it is newer by semver. Drafts and pre-releases are never offered.
+- A background download needs auto-update on. A manual check always runs. Nothing downloads or
+  installs while a match is arming, recording or stopping, or while the recorder can't be asked.
+- The download is verified against the SHA-256 in `checksums.txt`, and again right before it is
+  run. A mismatch deletes the file.
+- A staged update installs when the user asks, or unattended once the app has been idle in the tray
+  for ten minutes: nothing recording, OBS not wanted, no window. After an unattended install the
+  new version comes back in the tray.
+- Installing means starting the NSIS installer with `/S /UPDATE` and quitting. The installer waits
+  for the app to go, replaces it, skips the firewall step (which would raise a UAC prompt), and
+  starts the new version.
+
+`tools/release` checks a release before it is published, using the updater's own checksum parser,
+so a release the updater would choke on can't be uploaded by mistake.
 
 ## Security model (unchanged in scope)
 
@@ -230,6 +272,9 @@ code (the milestone that owns it in brackets). The 0.1.x document explains each 
 - OpenDota enrichment with the retry queue, plus the re-enrich path for permanently failed matches
   (new in the remake). [M3]
 - Setup: Steam discovery through the registry, the GSI cfg template at 10 Hz with its token, the
-  launch-option helper; the audio mixer defaults (mic and desktop off). [M4]
+  launch-option helper; the audio mixer defaults (mic and desktop off). The cfg has its own file and
+  block name until cut-over, so Dota feeds both apps. [M4]
 - Updater: GitHub release JSON, SHA-256 from checksums.txt, the feed re-check after a download, the
   idle unattended install, never during a match. [M4]
+- Installer: OBS and ffmpeg inside, the loopback firewall rule, a WebView2 bootstrapper for a
+  Windows without the runtime, an uninstall that leaves the library alone. [M4]
