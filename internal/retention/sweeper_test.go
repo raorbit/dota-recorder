@@ -1,0 +1,836 @@
+package retention
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+)
+
+func newSweepFixture(t *testing.T) *fixture {
+	return newFixture(t, "video")
+}
+
+// seed is the sweeper tests' recording: video and thumbnail side by side in the video folder.
+func (f *fixture) seed(video, thumb string, size, playedAt int64, starred bool) int64 {
+	return f.seedMatch(f.videoDir, "", video, thumb, size, size, playedAt, starred)
+}
+
+func (f *fixture) seedClipHere(parent int64, video, thumb string, size, createdAt int64, starred bool) int64 {
+	return f.seedClip(f.videoDir, "", parent, video, thumb, size, size, createdAt, starred)
+}
+
+func (f *fixture) at(name string) string {
+	return filepath.Join(f.videoDir, name)
+}
+
+func TestTheOldestUnstarredRecordingIsSweptUntilUnderTheCap(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	oldest := f.seed("old.mp4", "old.jpg", gib, 1_000, false)
+	newer := f.seed("new.mp4", "new.jpg", gib, 2_000, false)
+	if _, err := f.db.InsertMarker(ctx, oldest, "kill", 10, nil, "", "gsi"); err != nil {
+		t.Fatal(err)
+	}
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{oldest}) || result.FreedBytes != gib {
+		t.Fatalf("result = %+v", result)
+	}
+	if exists(f.at("old.mp4")) || exists(f.at("old.jpg")) || !exists(f.at("new.mp4")) {
+		t.Fatal("the oldest files should be gone and the newer kept")
+	}
+	pruned := f.match(oldest)
+	if pruned.VideoPath != "" || pruned.ThumbPath != "" || pruned.FileSizeBytes != nil {
+		t.Fatalf("pruned row = %+v", pruned)
+	}
+	markers, err := f.db.FindMarkers(ctx, oldest)
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("markers = %v, %v", markers, err)
+	}
+	if f.match(newer).VideoPath == "" {
+		t.Fatal("the newer row should be untouched")
+	}
+}
+
+func TestClipsAreSweptAfterRecordingsAndAStarredClipIsKept(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	unit := 6 * gib / 10
+	match := f.seed("m.mp4", "m.jpg", unit, 1_000, false)
+	starredClip := f.seedClipHere(match, "c-star.mp4", "c-star.jpg", unit, 200, true)
+	plainClip := f.seedClipHere(match, "c-plain.mp4", "c-plain.jpg", unit, 100, false)
+
+	f.sweep(f.sweeper())
+
+	if f.match(match).VideoPath != "" || exists(f.at("m.mp4")) {
+		t.Fatal("the recording should be swept first")
+	}
+	if exists(f.at("c-plain.mp4")) || f.clipExists(plainClip) {
+		t.Fatal("the unstarred clip should be swept next, file and row")
+	}
+	if !exists(f.at("c-star.mp4")) || !f.clipExists(starredClip) {
+		t.Fatal("the starred clip should survive")
+	}
+}
+
+func TestClipsAreSweptOldestFirstAndTheNewestAndStarredSurvive(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	unit := 4 * gib / 10
+	match := f.parentMatch()
+	oldest := f.seedClipHere(match, "c-oldest.mp4", "c-oldest.jpg", unit, 100, false)
+	middle := f.seedClipHere(match, "c-middle.mp4", "c-middle.jpg", unit, 200, false)
+	older := f.seedClipHere(match, "c-older.mp4", "c-older.jpg", unit, 300, false)
+	newest := f.seedClipHere(match, "c-newest.mp4", "c-newest.jpg", unit, 400, false)
+	starred := f.seedClipHere(match, "c-starred.mp4", "c-starred.jpg", unit, 50, true)
+
+	f.sweep(f.sweeper())
+
+	for _, gone := range []int64{oldest, middle, older} {
+		if f.clipExists(gone) {
+			t.Fatalf("clip %d should be swept", gone)
+		}
+	}
+	if exists(f.at("c-oldest.mp4")) || exists(f.at("c-middle.mp4")) || exists(f.at("c-older.mp4")) {
+		t.Fatal("the three oldest clip files should be gone")
+	}
+	if !exists(f.at("c-newest.mp4")) || !f.clipExists(newest) {
+		t.Fatal("the newest clip should survive, the budget went under the cap first")
+	}
+	if !exists(f.at("c-starred.mp4")) || !f.clipExists(starred) {
+		t.Fatal("the starred clip should survive though it is the oldest")
+	}
+}
+
+func TestClipEvictionMeasuresTheRealFileSizeOverAStaleRowSize(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	unit := 6 * gib / 10
+	match := f.parentMatch()
+	// On the row's 0.1 GiB the total would read under the cap and nothing would go.
+	stale := f.seedClip(f.videoDir, "", match, "c-stale.mp4", "c-stale.jpg", unit, gib/10, 100, false)
+	accurate := f.seedClip(f.videoDir, "", match, "c-ok.mp4", "c-ok.jpg", unit, unit, 200, false)
+
+	result := f.sweep(f.sweeper())
+
+	if result.FreedBytes != unit {
+		t.Fatalf("freed = %d, want %d", result.FreedBytes, unit)
+	}
+	if exists(f.at("c-stale.mp4")) || f.clipExists(stale) {
+		t.Fatal("the oldest clip should be swept")
+	}
+	if !exists(f.at("c-ok.mp4")) || !f.clipExists(accurate) {
+		t.Fatal("the newer clip should survive")
+	}
+}
+
+func TestAFailedClipRowDeleteNeitherAbortsNorOverEvictsNorLeaksTheFile(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	unit := 6 * gib / 10
+	match := f.parentMatch()
+	boom := f.seedClipHere(match, "c-boom.mp4", "c-boom.jpg", unit, 100, false)
+	second := f.seedClipHere(match, "c-second.mp4", "c-second.jpg", unit, 200, false)
+	third := f.seedClipHere(match, "c-third.mp4", "c-third.jpg", unit, 300, false)
+	hooked := &hookedStore{Store: f.db, failClipDelete: boom}
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if exists(f.at("c-boom.mp4")) {
+		t.Fatal("the failed clip's file should be gone, it was unlinked before the row delete")
+	}
+	// The row keeps its dangling path, so a later sweep's miss flow drops it.
+	if c, ok := f.clip(boom); !ok || c.VideoPath != f.at("c-boom.mp4") {
+		t.Fatalf("failed clip row = %+v, %v", c, ok)
+	}
+	if f.clipExists(second) || exists(f.at("c-second.mp4")) {
+		t.Fatal("the second clip should be swept")
+	}
+	if !f.clipExists(third) || !exists(f.at("c-third.mp4")) {
+		t.Fatal("the pass must not evict an extra clip to offset already-deleted bytes")
+	}
+	if result.FreedBytes != unit || result.TotalAfterBytes != unit {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestAnUndeletableClipKeepsItsRowAndOtherClipsAreStillSwept(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	unit := 6 * gib / 10
+	match := f.parentMatch()
+	undeletablePath := f.at("c-undeletable.mp4")
+	undeletable(t, undeletablePath)
+	emptyFile(t, undeletablePath+".jpg")
+	stuck := f.insertClip(match, undeletablePath, undeletablePath+".jpg", nil, 100, false)
+	second := f.seedClipHere(match, "c-second.mp4", "c-second.jpg", unit, 200, false)
+	third := f.seedClipHere(match, "c-third.mp4", "c-third.jpg", unit, 300, false)
+
+	result := f.sweep(f.sweeper())
+
+	if c, ok := f.clip(stuck); !ok || c.VideoPath != undeletablePath {
+		t.Fatalf("a failed unlink must leave the row referencing its intact file: %+v, %v", c, ok)
+	}
+	if info, err := os.Stat(undeletablePath); err != nil || !info.IsDir() {
+		t.Fatal("the undeletable folder should survive")
+	}
+	if f.clipExists(second) || exists(f.at("c-second.mp4")) {
+		t.Fatal("the next clip should be swept")
+	}
+	if !f.clipExists(third) || !exists(f.at("c-third.mp4")) {
+		t.Fatal("the newest clip should survive")
+	}
+	if result.FreedBytes != unit {
+		t.Fatalf("freed = %d, want %d", result.FreedBytes, unit)
+	}
+}
+
+func TestTheSweepMeasuresTheRealFileSizeOverAStaleRowSize(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	stale := f.seedMatch(f.videoDir, "", "stale.mp4", "stale.jpg", 2*gib, 0, 1_000, false)
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{stale}) || result.FreedBytes != 2*gib {
+		t.Fatalf("result = %+v", result)
+	}
+	if exists(f.at("stale.mp4")) || f.match(stale).VideoPath != "" {
+		t.Fatal("the recording should be swept")
+	}
+}
+
+func TestAnUndeletablePathKeepsItsRowForTheNextSweep(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	const badPath = "bad\x00video.mp4"
+	id := f.insertMatch(badPath, "", ptr(2*gib), false, 1_000)
+
+	result := f.sweep(f.sweeper())
+
+	if len(result.DeletedIDs) != 0 || result.FreedBytes != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if got := f.match(id).VideoPath; got != badPath {
+		t.Fatalf("video path = %q", got)
+	}
+}
+
+func TestAFailedVideoDeleteLeavesTheThumbnailAndItsPath(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	videoPath := f.at("u-video.mp4")
+	thumbPath := f.at("u-thumb.jpg")
+	undeletable(t, videoPath)
+	emptyFile(t, thumbPath)
+	stuck := f.insertMatch(videoPath, thumbPath, nil, false, 1_000)
+	realVod := f.seed("real.mp4", "real.jpg", 2*gib, 2_000, false)
+
+	f.sweep(f.sweeper())
+
+	if !exists(thumbPath) {
+		t.Fatal("a failed video delete must leave the thumbnail intact")
+	}
+	row := f.match(stuck)
+	if row.VideoPath != videoPath || row.ThumbPath != thumbPath {
+		t.Fatalf("row = %+v", row)
+	}
+	if f.match(realVod).VideoPath != "" || exists(f.at("real.mp4")) {
+		t.Fatal("the pass should go on to sweep the real recording")
+	}
+}
+
+func TestAStarredRecordingIsNeverSwept(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	starred := f.seed("star.mp4", "star.jpg", 2*gib, 1_000, true)
+
+	result := f.sweep(f.sweeper())
+
+	if len(result.DeletedIDs) != 0 || !exists(f.at("star.mp4")) || f.match(starred).VideoPath == "" {
+		t.Fatalf("the starred recording should be untouched: %+v", result)
+	}
+}
+
+func TestTheProtectedRecordingIsSkippedEvenWhenOldest(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	protected := f.seed("rec.mp4", "rec.jpg", gib, 1_000, false)
+	newer := f.seed("new.mp4", "new.jpg", gib, 2_000, false)
+
+	result, err := f.sweeper().SweepProtecting(ctx, protected)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{newer}) {
+		t.Fatalf("deleted = %v", result.DeletedIDs)
+	}
+	if !exists(f.at("rec.mp4")) || f.match(protected).VideoPath == "" {
+		t.Fatal("the protected recording should be untouched")
+	}
+}
+
+func TestASweepUnderTheCapDoesNothingAndPublishesNothing(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(50)
+	f.seed("small.mp4", "small.jpg", 1024, 1_000, false)
+
+	result := f.sweep(f.sweeper())
+
+	if len(result.DeletedIDs) != 0 || result.FreedBytes != 0 || !exists(f.at("small.mp4")) {
+		t.Fatalf("result = %+v", result)
+	}
+	if got := f.events.ofKind("retention.swept"); len(got) != 0 {
+		t.Fatalf("published %v", got)
+	}
+}
+
+func TestASweepPublishesTheSweptEventWithTheFreedBytesAndIDs(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	oldest := f.seed("old.mp4", "old.jpg", 2*gib, 1_000, false)
+
+	f.sweep(f.sweeper())
+
+	events := f.events.ofKind("retention.swept")
+	if len(events) != 1 {
+		t.Fatalf("events = %v", events)
+	}
+	want := map[string]any{"freedBytes": 2 * gib, "deletedIds": []int64{oldest}}
+	if !reflect.DeepEqual(events[0], want) {
+		t.Fatalf("payload = %#v", events[0])
+	}
+}
+
+func TestAClipOnlySweepPublishesAnEmptyIDListNotNull(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	f.seedClipHere(f.parentMatch(), "c.mp4", "c.jpg", 2*gib, 100, false)
+
+	f.sweep(f.sweeper())
+
+	events := f.events.ofKind("retention.swept")
+	if len(events) != 1 {
+		t.Fatalf("events = %v", events)
+	}
+	if ids, ok := events[0]["deletedIds"].([]int64); !ok || ids == nil || len(ids) != 0 {
+		t.Fatalf("deletedIds = %#v", events[0]["deletedIds"])
+	}
+}
+
+func TestTheBudgetIsTheSumOfCapsAndTheGloballyOldestGoesFirst(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	archive := f.addArchive("archive", 1)
+	oldestOnArchive := f.seedMatch(archive, "", "old.mp4", "old.jpg", 3*gib/2, 3*gib/2, 1_000, false)
+	newerOnActive := f.seed("new.mp4", "new.jpg", gib, 2_000, false)
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{oldestOnArchive}) {
+		t.Fatalf("deleted = %v", result.DeletedIDs)
+	}
+	if exists(filepath.Join(archive, "old.mp4")) || !exists(f.at("new.mp4")) || f.match(newerOnActive).VideoPath == "" {
+		t.Fatal("only the globally oldest should go")
+	}
+	if result.TotalAfterBytes != gib {
+		t.Fatalf("total after = %d", result.TotalAfterBytes)
+	}
+}
+
+func TestACapLargerThanTheDiskIsClampedSoEvictionStillFires(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(500)
+	space := diskSpaceFrom(map[string][2]uint64{settings.NormalizePath(f.videoDir): {uint64(100 * gib), uint64(gib)}})
+	oldest := f.seed("old.mp4", "old.jpg", 3*gib/2, 1_000, false)
+	newer := f.seed("new.mp4", "new.jpg", gib/2, 2_000, false)
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.DiskSpace = space }))
+
+	if result.CapBytes != gib || !reflect.DeepEqual(result.DeletedIDs, []int64{oldest}) {
+		t.Fatalf("result = %+v", result)
+	}
+	if exists(f.at("old.mp4")) || f.match(oldest).VideoPath != "" {
+		t.Fatal("the oldest should be swept")
+	}
+	if !exists(f.at("new.mp4")) || f.match(newer).VideoPath == "" || result.TotalAfterBytes != gib/2 {
+		t.Fatalf("the newer should survive: %+v", result)
+	}
+}
+
+func TestAnUnmeasurableArchiveDriveAddsNoBudget(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	unplugged := filepath.Join(f.root, "unplugged-archive")
+	f.update(func(s *settings.Settings) {
+		s.StorageLocations = []settings.StorageLocation{{ID: "a", Path: unplugged, CapGB: 500}}
+	})
+	space := diskSpaceFrom(map[string][2]uint64{settings.NormalizePath(f.videoDir): {uint64(100 * gib), uint64(gib)}})
+	oldest := f.seed("old.mp4", "old.jpg", 3*gib/2, 1_000, false)
+	newer := f.seed("new.mp4", "new.jpg", gib/2, 2_000, false)
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.DiskSpace = space }))
+
+	if result.CapBytes != gib {
+		t.Fatalf("cap = %d, an unplugged archive must add no headroom", result.CapBytes)
+	}
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{oldest}) || exists(f.at("old.mp4")) || f.match(newer).VideoPath == "" {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestARecordingOnAnUnpluggedDriveIsNeverOrphaned(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	offlineFile := filepath.Join(f.root, "unplugged-archive", "old.mp4")
+	offline := f.insertMatch(offlineFile, "", ptr(2*gib), false, 1_000)
+	active := f.seed("new.mp4", "new.jpg", 2*gib, 2_000, false)
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{active}) || f.match(active).VideoPath != "" {
+		t.Fatalf("result = %+v", result)
+	}
+	if got := f.match(offline).VideoPath; got != offlineFile {
+		t.Fatalf("a recording on an unplugged drive must never be orphaned, path = %q", got)
+	}
+}
+
+func TestAnOfflineClipsBytesDoNotEvictReachableRecordings(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	reachable := f.seed("keep.mp4", "keep.jpg", gib/2, 2_000, false)
+	offlineFile := filepath.Join(f.root, "unplugged-archive", "offline-clip.mp4")
+	offlineClip := f.insertClip(reachable, offlineFile, "", ptr(gib), 100, false)
+
+	result := f.sweep(f.sweeper())
+
+	if len(result.DeletedIDs) != 0 || result.FreedBytes != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if !exists(f.at("keep.mp4")) || f.match(reachable).VideoPath == "" || !f.clipExists(offlineClip) {
+		t.Fatal("nothing should be touched")
+	}
+}
+
+func TestAFileOutsideEveryStorageRootIsNeitherDeletedNorPruned(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	outsideDir := filepath.Join(f.root, "outside-all-roots")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "tampered.mp4")
+	sparseFile(t, outsideFile, 3*gib/2)
+	outside := f.insertMatch(outsideFile, "", ptr(3*gib/2), false, 1_000)
+	inRoot := f.seed("in-root.mp4", "in-root.jpg", gib, 2_000, false)
+
+	result := f.sweep(f.sweeper())
+
+	if !exists(outsideFile) || f.match(outside).VideoPath != outsideFile {
+		t.Fatal("a file outside all storage roots must never be deleted or pruned")
+	}
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{inRoot}) || result.FreedBytes != gib {
+		t.Fatalf("the sweep should go on to the in-root recording: %+v", result)
+	}
+	if exists(f.at("in-root.mp4")) || f.match(inRoot).VideoPath != "" {
+		t.Fatal("the in-root recording should be swept")
+	}
+}
+
+func TestAMissingRecordingCountsZeroAndItsRowIsReconciledOnAnAgedLaterSweep(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	sweeper := f.sweeper()
+	phantomFile := f.at("phantom.mp4") // never created
+	phantom := f.insertMatch(phantomFile, "", ptr(2*gib), false, 1_000)
+	if _, err := f.db.InsertMarker(ctx, phantom, "death", 42, nil, "", "gsi"); err != nil {
+		t.Fatal(err)
+	}
+	realID := f.seed("real.mp4", "real.jpg", gib/2, 2_000, false)
+
+	first := f.sweep(sweeper)
+
+	if len(first.DeletedIDs) != 0 || first.FreedBytes != 0 || !exists(f.at("real.mp4")) {
+		t.Fatalf("a real recording must never be evicted to offset phantom bytes: %+v", first)
+	}
+	if got := f.match(phantom).VideoPath; got != phantomFile {
+		t.Fatalf("a single miss must not strip the row's path, got %q", got)
+	}
+
+	f.now.Add(31 * 60_000)
+	second := f.sweep(sweeper)
+
+	if len(second.DeletedIDs) != 0 || second.FreedBytes != 0 || f.match(realID).VideoPath == "" {
+		t.Fatalf("second = %+v", second)
+	}
+	reconciled := f.match(phantom)
+	if reconciled.VideoPath != "" || reconciled.ThumbPath != "" || reconciled.FileSizeBytes != nil {
+		t.Fatalf("reconciled = %+v", reconciled)
+	}
+	if markers, err := f.db.FindMarkers(ctx, phantom); err != nil || len(markers) != 1 {
+		t.Fatalf("markers = %v, %v", markers, err)
+	}
+}
+
+func TestAMissingStarredRecordingIsReconciledToo(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	sweeper := f.sweeper()
+	phantomFile := f.at("starred-phantom.mp4")
+	starred := f.insertMatch(phantomFile, "", ptr(2*gib), true, 1_000)
+	realID := f.seed("real.mp4", "real.jpg", gib/2, 2_000, false)
+
+	first := f.sweep(sweeper)
+	if len(first.DeletedIDs) != 0 || first.FreedBytes != 0 || f.match(starred).VideoPath != phantomFile {
+		t.Fatalf("first = %+v", first)
+	}
+
+	f.now.Add(31 * 60_000)
+	second := f.sweep(sweeper)
+
+	if len(second.DeletedIDs) != 0 || second.FreedBytes != 0 || !exists(f.at("real.mp4")) || f.match(realID).VideoPath == "" {
+		t.Fatalf("second = %+v", second)
+	}
+	reconciled := f.match(starred)
+	if reconciled.VideoPath != "" || reconciled.FileSizeBytes != nil || !reconciled.Starred {
+		t.Fatalf("reconciled = %+v", reconciled)
+	}
+}
+
+func TestAMissingClipCountsZeroAndItsRowIsDroppedOnAnAgedLaterSweep(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	sweeper := f.sweeper()
+	realVod := f.seed("keep.mp4", "keep.jpg", gib/2, 2_000, false)
+	phantomFile := f.at("phantom-clip.mp4")
+	phantom := f.insertClip(realVod, phantomFile, "", ptr(2*gib), 100, false)
+
+	first := f.sweep(sweeper)
+
+	if len(first.DeletedIDs) != 0 || first.FreedBytes != 0 || !exists(f.at("keep.mp4")) {
+		t.Fatalf("first = %+v", first)
+	}
+	if c, ok := f.clip(phantom); !ok || c.VideoPath != phantomFile {
+		t.Fatal("a single miss must keep the clip row")
+	}
+
+	f.now.Add(31 * 60_000)
+	second := f.sweep(sweeper)
+
+	if len(second.DeletedIDs) != 0 || second.FreedBytes != 0 || f.match(realVod).VideoPath == "" {
+		t.Fatalf("second = %+v", second)
+	}
+	if f.clipExists(phantom) {
+		t.Fatal("the confirmed miss should drop the clip row")
+	}
+}
+
+func TestARecordingStarredAfterTheCandidateReadIsNeverDeleted(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	oldest := f.seed("old.mp4", "old.jpg", 2*gib, 1_000, false)
+	newer := f.seed("new.mp4", "new.jpg", gib, 2_000, false)
+	hooked := &hookedStore{Store: f.db}
+	hooked.afterMatchCandidates = func() {
+		if _, err := f.db.SetMatchStarred(ctx, oldest, true); err != nil {
+			t.Error(err)
+		}
+	}
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if !exists(f.at("old.mp4")) {
+		t.Fatal("a recording starred after the candidate read must never be deleted")
+	}
+	survivor := f.match(oldest)
+	if survivor.VideoPath == "" || !survivor.Starred {
+		t.Fatalf("survivor = %+v", survivor)
+	}
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{newer}) || result.FreedBytes != gib || exists(f.at("new.mp4")) {
+		t.Fatalf("the next candidate should go: %+v", result)
+	}
+}
+
+func TestAClipStarredAfterTheCandidateReadIsNeverDeleted(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	match := f.parentMatch()
+	oldest := f.seedClipHere(match, "c-old.mp4", "c-old.jpg", 2*gib, 100, false)
+	newer := f.seedClipHere(match, "c-new.mp4", "c-new.jpg", gib, 200, false)
+	hooked := &hookedStore{Store: f.db}
+	hooked.afterClipCandidates = func() {
+		if _, err := f.db.SetClipStarred(ctx, oldest, true); err != nil {
+			t.Error(err)
+		}
+	}
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if !exists(f.at("c-old.mp4")) {
+		t.Fatal("a clip starred after the candidate read must never be deleted")
+	}
+	if c, ok := f.clip(oldest); !ok || c.VideoPath == "" || !c.Starred {
+		t.Fatalf("survivor = %+v, %v", c, ok)
+	}
+	if f.clipExists(newer) || exists(f.at("c-new.mp4")) || result.FreedBytes != gib {
+		t.Fatalf("the next clip should go: %+v", result)
+	}
+}
+
+func TestARecordingVanishingMidPassIsRefundedSoTheNextOneSurvives(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	vanishing := f.seed("vanish.mp4", "vanish.jpg", 2*gib, 1_000, false)
+	newer := f.seed("new.mp4", "new.jpg", gib, 2_000, false)
+	hooked := &hookedStore{Store: f.db}
+	hooked.afterMatchCandidates = func() {
+		if err := os.Remove(f.at("vanish.mp4")); err != nil {
+			t.Error(err)
+		}
+	}
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if len(result.DeletedIDs) != 0 || result.FreedBytes != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if !exists(f.at("new.mp4")) || f.match(newer).VideoPath == "" {
+		t.Fatal("the next victim must not be evicted to offset already-gone bytes")
+	}
+	if f.match(vanishing).VideoPath == "" {
+		t.Fatal("a first miss keeps the path")
+	}
+	if result.TotalAfterBytes != gib {
+		t.Fatalf("total after = %d", result.TotalAfterBytes)
+	}
+}
+
+func TestAClipVanishingMidPassIsRefundedSoTheNextOneSurvives(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	match := f.parentMatch()
+	vanishing := f.seedClipHere(match, "c-vanish.mp4", "c-vanish.jpg", 2*gib, 100, false)
+	survivor := f.seedClipHere(match, "c-keep.mp4", "c-keep.jpg", gib, 200, false)
+	hooked := &hookedStore{Store: f.db}
+	hooked.afterClipCandidates = func() {
+		if err := os.Remove(f.at("c-vanish.mp4")); err != nil {
+			t.Error(err)
+		}
+	}
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if result.FreedBytes != 0 || !exists(f.at("c-keep.mp4")) || !f.clipExists(survivor) {
+		t.Fatalf("the next clip must not be evicted to offset already-gone bytes: %+v", result)
+	}
+	if c, ok := f.clip(vanishing); !ok || c.VideoPath == "" {
+		t.Fatal("a first miss keeps the clip row")
+	}
+	if result.TotalAfterBytes != gib {
+		t.Fatalf("total after = %d", result.TotalAfterBytes)
+	}
+}
+
+func TestAReappearingFileKeepsItsRowAndRestartsTheMissClock(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(50) // no eviction pressure
+	vod := f.at("starred.mp4")
+	starred := f.seed("starred.mp4", "starred.jpg", 1024, 1_000, true)
+	elsewhere := filepath.Join(f.root, "elsewhere")
+	if err := os.MkdirAll(elsewhere, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	away := filepath.Join(elsewhere, "starred.mp4")
+	move := func(from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweeper := f.sweeper()
+
+	move(vod, away)
+	f.sweep(sweeper)
+	if f.match(starred).VideoPath != vod {
+		t.Fatal("a single miss must not strip the row")
+	}
+
+	f.now.Add(31 * 60_000)
+	move(away, vod)
+	f.sweep(sweeper)
+	if f.match(starred).VideoPath != vod {
+		t.Fatal("a present file keeps its row")
+	}
+
+	// The clock moves past the floor before every sweep, so only the reset keeps this row.
+	f.now.Add(31 * 60_000)
+	move(vod, away)
+	f.sweep(sweeper)
+	if f.match(starred).VideoPath != vod {
+		t.Fatal("a presence in between must reset the miss-confirmation clock")
+	}
+
+	f.now.Add(31 * 60_000)
+	f.sweep(sweeper)
+	reconciled := f.match(starred)
+	if reconciled.VideoPath != "" || !reconciled.Starred {
+		t.Fatalf("reconciled = %+v", reconciled)
+	}
+}
+
+func TestALaterPassBeforeThirtyMinutesCannotConfirmAMiss(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(50)
+	vod := f.at("starred.mp4")
+	starred := f.seed("starred.mp4", "starred.jpg", 1024, 1_000, true)
+	sweeper := f.sweeper()
+
+	if err := os.Remove(vod); err != nil {
+		t.Fatal(err)
+	}
+	f.sweep(sweeper)
+
+	f.now.Add(2 * 60_000) // an archiver-paced pass
+	f.sweep(sweeper)
+	if f.match(starred).VideoPath != vod {
+		t.Fatal("a later pass must not confirm a two-minute-old miss")
+	}
+
+	f.now.Add(29 * 60_000)
+	f.sweep(sweeper)
+	reconciled := f.match(starred)
+	if reconciled.VideoPath != "" || !reconciled.Starred {
+		t.Fatalf("reconciled = %+v", reconciled)
+	}
+}
+
+func TestAnAmbiguousStatSkipsEvictionForTheCycle(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	flaky := f.seed("flaky.mp4", "flaky.jpg", 2*gib, 1_000, false)
+	healthy := f.seed("healthy.mp4", "healthy.jpg", gib, 2_000, false)
+	failingStat := func(path string) (int64, error) {
+		if filepath.Base(path) == "flaky.mp4" {
+			return 0, errors.New("simulated I/O error")
+		}
+		return statSize(path)
+	}
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.FileSize = failingStat }))
+
+	if len(result.DeletedIDs) != 0 || result.FreedBytes != 0 {
+		t.Fatalf("result = %+v", result)
+	}
+	if !exists(f.at("flaky.mp4")) || !exists(f.at("healthy.mp4")) || f.match(flaky).VideoPath == "" || f.match(healthy).VideoPath == "" {
+		t.Fatal("nothing should be deleted this cycle")
+	}
+	if got := f.events.ofKind("retention.swept"); len(got) != 0 {
+		t.Fatalf("published %v", got)
+	}
+}
+
+func TestTheScheduledPassRunsTheFreeSpaceCheck(t *testing.T) {
+	f := newSweepFixture(t)
+	lowDisk := func(string) (uint64, uint64, error) { return uint64(gib), uint64(100 * gib), nil }
+
+	f.sweeper(func(o *SweeperOptions) { o.DiskSpace = lowDisk }).Pass(ctx)
+
+	events := f.events.ofKind("error")
+	if len(events) != 1 || events[0]["scope"] != "disk" {
+		t.Fatalf("events = %v", events)
+	}
+}
+
+func TestTheFreeSpaceCheckRecordsAndClearsTheLowDiskState(t *testing.T) {
+	f := newSweepFixture(t)
+	state := &LowDiskState{}
+	free := uint64(gib)
+	f.now.Store(12_345)
+	checked := f.sweeper(func(o *SweeperOptions) {
+		o.LowDisk = state
+		o.DiskSpace = func(string) (uint64, uint64, error) { return free, uint64(100 * gib), nil }
+	})
+
+	checked.CheckFreeSpace(ctx)
+	current := state.Current()
+	if current == nil || current.FreeBytes != gib || current.ThresholdBytes != 5*gib ||
+		!strings.Contains(current.Message, "Low disk space") || current.ObservedAtMs != 12_345 {
+		t.Fatalf("current = %+v", current)
+	}
+	if len(f.events.ofKind("error")) != 1 {
+		t.Fatal("the frame should still go out")
+	}
+
+	// Unknown is not healthy, so a failed probe leaves the last observation.
+	f.now.Store(99_999)
+	failing := f.sweeper(func(o *SweeperOptions) {
+		o.LowDisk = state
+		o.DiskSpace = func(string) (uint64, uint64, error) { return 0, 0, errors.New("drive asleep") }
+	})
+	if got := failing.CheckFreeSpace(ctx); got != "" {
+		t.Fatalf("warning = %q", got)
+	}
+	if current := state.Current(); current == nil || current.ObservedAtMs != 12_345 {
+		t.Fatalf("current = %+v", current)
+	}
+
+	free = uint64(50 * gib)
+	if got := checked.CheckFreeSpace(ctx); got != "" || state.Current() != nil {
+		t.Fatalf("a healthy check should clear the state: %q, %+v", got, state.Current())
+	}
+}
+
+func TestTheFreeSpaceCheckAgainstTheRealDriveNeverFails(t *testing.T) {
+	f := newSweepFixture(t)
+
+	warning := f.sweeper().CheckFreeSpace(ctx)
+
+	if warning != "" && !strings.Contains(warning, "Low disk space") {
+		t.Fatalf("warning = %q", warning)
+	}
+}
+
+func TestALowDriveWarnsAndPublishesADiskErrorFrame(t *testing.T) {
+	f := newSweepFixture(t)
+	lowDisk := func(string) (uint64, uint64, error) { return uint64(gib), uint64(100 * gib), nil }
+
+	warning := f.sweeper(func(o *SweeperOptions) { o.DiskSpace = lowDisk }).CheckFreeSpace(ctx)
+
+	if !strings.Contains(warning, "Low disk space") || !strings.Contains(warning, strconv.FormatInt(gib, 10)) {
+		t.Fatalf("warning = %q", warning)
+	}
+	events := f.events.ofKind("error")
+	if len(events) != 1 {
+		t.Fatalf("events = %v", events)
+	}
+	want := map[string]any{"scope": "disk", "freeBytes": gib, "thresholdBytes": 5 * gib, "message": warning}
+	if !reflect.DeepEqual(events[0], want) {
+		t.Fatalf("payload = %#v", events[0])
+	}
+}
+
+func TestRunReturnsWhenTheContextIsCancelled(t *testing.T) {
+	f := newSweepFixture(t)
+	cancelled, cancel := contextWithCancel()
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		f.sweeper().Run(cancelled)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after its context was cancelled")
+	}
+}

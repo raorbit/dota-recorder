@@ -1,0 +1,235 @@
+package store
+
+import "testing"
+
+func insertSweepMatch(t *testing.T, s *Store, videoPath, thumbPath string, size *int64, starred bool, playedAt int64) int64 {
+	t.Helper()
+	id, err := s.InsertMatch(ctx, NewMatch{
+		RecordKind:      "match",
+		EnrichmentState: "enriched",
+		Hero:            "puck",
+		PlayedAt:        &playedAt,
+		VideoPath:       videoPath,
+		ThumbPath:       thumbPath,
+		FileSizeBytes:   size,
+		Starred:         starred,
+		CreatedAt:       playedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func insertSweepClip(t *testing.T, s *Store, videoPath, thumbPath string, size *int64, starred bool, createdAt int64) int64 {
+	t.Helper()
+	parent := insertSweepMatch(t, s, "", "", nil, false, 1_000)
+	id, err := s.InsertClip(ctx, NewClip{
+		ParentMatchID: parent,
+		Kind:          "manual",
+		EndOffsetS:    10,
+		VideoPath:     videoPath,
+		ThumbPath:     thumbPath,
+		FileSizeBytes: size,
+		Status:        "ready",
+		CreatedAt:     createdAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if starred {
+		if _, err := s.SetClipStarred(ctx, id, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return id
+}
+
+func mustFindMatch(t *testing.T, s *Store, id int64) Match {
+	t.Helper()
+	m, err := s.FindMatch(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+func mustFindClip(t *testing.T, s *Store, id int64) Clip {
+	t.Helper()
+	c, err := s.FindClip(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestAClaimPrunesAnUnstarredMatchExactlyOnce(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\old.mp4`, `C:\vods\old.jpg`, int64Ptr(100), false, 1_000)
+
+	claimed, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\old.mp4`)
+	if err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	m := mustFindMatch(t, s, id)
+	if m.VideoPath != "" || m.ThumbPath != "" || m.FileSizeBytes != nil {
+		t.Fatalf("claimed row = %+v", m)
+	}
+	again, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\old.mp4`)
+	if err != nil || again {
+		t.Fatalf("second claim = %v, %v", again, err)
+	}
+}
+
+func TestAClaimRefusesAStarredMatch(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\starred.mp4`, "", int64Ptr(100), true, 1_000)
+
+	claimed, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\starred.mp4`)
+	if err != nil || claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	if got := mustFindMatch(t, s, id).VideoPath; got != `C:\vods\starred.mp4` {
+		t.Fatalf("video path = %q", got)
+	}
+}
+
+func TestAClaimRefusesARepointedMatch(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\old.mp4`, "", int64Ptr(100), false, 1_000)
+	// The archiver moved the file after the sweep read its candidates.
+	if _, err := s.UpdateVideoPath(ctx, id, `D:\archive\old.mp4`, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\old.mp4`)
+	if err != nil || claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	if got := mustFindMatch(t, s, id).VideoPath; got != `D:\archive\old.mp4` {
+		t.Fatalf("video path = %q", got)
+	}
+}
+
+func TestReconcilingAMissingVideoPrunesAStarredMatchToo(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\gone.mp4`, `C:\vods\gone.jpg`, int64Ptr(100), true, 1_000)
+
+	changed, err := s.ReconcileMissingMatchVideo(ctx, id, `C:\vods\gone.mp4`)
+	if err != nil || changed != 1 {
+		t.Fatalf("reconcile = %d, %v", changed, err)
+	}
+	m := mustFindMatch(t, s, id)
+	if m.VideoPath != "" || m.ThumbPath != "" || m.FileSizeBytes != nil || !m.Starred {
+		t.Fatalf("reconciled row = %+v", m)
+	}
+}
+
+func TestReconcilingAMissingVideoLeavesARepointedMatchAlone(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\gone.mp4`, "", int64Ptr(100), false, 1_000)
+	if _, err := s.UpdateVideoPath(ctx, id, `D:\archive\moved.mp4`, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	changed, err := s.ReconcileMissingMatchVideo(ctx, id, `C:\vods\gone.mp4`)
+	if err != nil || changed != 0 {
+		t.Fatalf("reconcile = %d, %v", changed, err)
+	}
+	if got := mustFindMatch(t, s, id).VideoPath; got != `D:\archive\moved.mp4` {
+		t.Fatalf("video path = %q", got)
+	}
+}
+
+func TestRestoringASweptMatchUndoesTheClaim(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\locked.mp4`, `C:\vods\locked.jpg`, int64Ptr(100), false, 1_000)
+	if claimed, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\locked.mp4`); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+
+	changed, err := s.RestoreSweptMatch(ctx, id, `C:\vods\locked.mp4`, `C:\vods\locked.jpg`, int64Ptr(100))
+	if err != nil || changed != 1 {
+		t.Fatalf("restore = %d, %v", changed, err)
+	}
+	m := mustFindMatch(t, s, id)
+	if m.VideoPath != `C:\vods\locked.mp4` || m.ThumbPath != `C:\vods\locked.jpg` || m.FileSizeBytes == nil || *m.FileSizeBytes != 100 {
+		t.Fatalf("restored row = %+v", m)
+	}
+}
+
+func TestMatchSweepCandidatesAreUnstarredWithAVideoOldestFirst(t *testing.T) {
+	s := openMigratedForTest(t)
+	newer := insertSweepMatch(t, s, `C:\vods\new.mp4`, "", nil, false, 2_000)
+	older := insertSweepMatch(t, s, `C:\vods\old.mp4`, "", nil, false, 1_000)
+	insertSweepMatch(t, s, `C:\vods\star.mp4`, "", nil, true, 500)
+	insertSweepMatch(t, s, "", "", nil, false, 100)
+
+	candidates, err := s.FindMatchSweepCandidates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 2 || candidates[0].ID != older || candidates[1].ID != newer {
+		t.Fatalf("candidates = %+v", candidates)
+	}
+}
+
+func TestAClipClaimAcceptsAnUnstarredClipAndChangesNothing(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepClip(t, s, `C:\vods\clips\old.mp4`, `C:\vods\clips\old.jpg`, int64Ptr(100), false, 1_000)
+
+	claimed, err := s.ClaimClipForSweep(ctx, id, `C:\vods\clips\old.mp4`)
+	if err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	// The row is untouched, so a crash between the claim and the unlink leaves it whole and still swept.
+	c := mustFindClip(t, s, id)
+	if c.VideoPath != `C:\vods\clips\old.mp4` || c.ThumbPath != `C:\vods\clips\old.jpg` || c.FileSizeBytes == nil || *c.FileSizeBytes != 100 {
+		t.Fatalf("claimed clip = %+v", c)
+	}
+}
+
+func TestAClipClaimRefusesAStarredClip(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepClip(t, s, `C:\vods\clips\starred.mp4`, "", int64Ptr(100), true, 1_000)
+
+	claimed, err := s.ClaimClipForSweep(ctx, id, `C:\vods\clips\starred.mp4`)
+	if err != nil || claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	if got := mustFindClip(t, s, id).VideoPath; got != `C:\vods\clips\starred.mp4` {
+		t.Fatalf("video path = %q", got)
+	}
+}
+
+func TestAClipClaimRefusesARepointedClip(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepClip(t, s, `C:\vods\clips\old.mp4`, "", int64Ptr(100), false, 1_000)
+	if err := s.UpdateClipVideoPath(ctx, id, `D:\archive\clips\old.mp4`, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := s.ClaimClipForSweep(ctx, id, `C:\vods\clips\old.mp4`)
+	if err != nil || claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	if got := mustFindClip(t, s, id).VideoPath; got != `D:\archive\clips\old.mp4` {
+		t.Fatalf("video path = %q", got)
+	}
+}
+
+func TestClipSweepCandidatesAreUnstarredWithAFileOldestFirst(t *testing.T) {
+	s := openMigratedForTest(t)
+	newer := insertSweepClip(t, s, `C:\vods\clips\new.mp4`, "", nil, false, 2_000)
+	older := insertSweepClip(t, s, `C:\vods\clips\old.mp4`, "", nil, false, 1_000)
+	insertSweepClip(t, s, `C:\vods\clips\star.mp4`, "", nil, true, 500)
+	insertSweepClip(t, s, "", "", nil, false, 100)
+
+	candidates, err := s.FindClipSweepCandidates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 2 || candidates[0].ID != older || candidates[1].ID != newer {
+		t.Fatalf("candidates = %+v", candidates)
+	}
+}

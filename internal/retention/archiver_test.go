@@ -1,0 +1,383 @@
+package retention
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+)
+
+// hugeFree is a drive with room for anything unless a test says otherwise.
+const hugeFree = 1_000 * gib
+
+type archiveFixture struct {
+	*fixture
+	freeByDir map[string]int64
+}
+
+func newArchiveFixture(t *testing.T) *archiveFixture {
+	return &archiveFixture{fixture: newFixture(t, "ssd"), freeByDir: map[string]int64{}}
+}
+
+func (f *archiveFixture) freeSpace(path string) (uint64, uint64, error) {
+	free, ok := f.freeByDir[settings.NormalizePath(path)]
+	if !ok {
+		free = hugeFree
+	}
+	return uint64(free), uint64(hugeFree), nil
+}
+
+func (f *archiveFixture) archiver(sweeper *Sweeper, adjust ...func(*ArchiverOptions)) *Archiver {
+	opts := ArchiverOptions{Sweeper: sweeper, Logger: quietLog(), DiskSpace: f.freeSpace}
+	for _, a := range adjust {
+		a(&opts)
+	}
+	return NewArchiver(opts)
+}
+
+func (f *archiveFixture) archive(a *Archiver) ArchiveResult {
+	f.t.Helper()
+	result, err := a.Archive(ctx)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return result
+}
+
+// seedIn is the archiver tests' recording: the thumbnail sits in a thumbs folder beside the video.
+func (f *archiveFixture) seedIn(dir, video, thumb string, size, playedAt int64, starred bool) int64 {
+	return f.seedMatch(dir, filepath.Join(dir, "thumbs"), video, thumb, size, size, playedAt, starred)
+}
+
+// crossVolume makes every rename fail the way one between drives does, so the copy path runs.
+func crossVolume(o *ArchiverOptions) {
+	o.Rename = func(oldPath, newPath string) error {
+		return &os.LinkError{Op: "rename", Old: oldPath, New: newPath, Err: windows.ERROR_NOT_SAME_DEVICE}
+	}
+}
+
+func prefixed(id int64, name string) string {
+	return strconv.FormatInt(id, 10) + "-" + name
+}
+
+func TestTheOldestRecordingMovesToTheArchiveAndItsRowIsRepointed(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", gib, 1_000, false)
+	newer := f.seedIn(f.videoDir, "new.mp4", "new.jpg", gib, 2_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	dstVideo := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+	dstThumb := filepath.Join(archive, "thumbs", prefixed(oldest, "old.jpg"))
+	if exists(f.at("old.mp4")) || !exists(dstVideo) || !exists(dstThumb) || !exists(f.at("new.mp4")) {
+		t.Fatal("the oldest should move under its id-prefixed name and the newest stay")
+	}
+	moved := f.match(oldest)
+	if moved.VideoPath != dstVideo || moved.ThumbPath != dstThumb || moved.FileSizeBytes == nil || *moved.FileSizeBytes != gib {
+		t.Fatalf("moved row = %+v", moved)
+	}
+	if f.match(newer).VideoPath != f.at("new.mp4") {
+		t.Fatal("the newer row should be untouched")
+	}
+}
+
+func TestTheOldestClipMovesToTheArchiveAndItsRowIsRepointed(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	parent := f.seedIn(f.videoDir, "match.mp4", "match.jpg", gib, 2_000, false)
+	clip := f.seedClip(f.videoDir, filepath.Join(f.videoDir, "thumbs"), parent, "clip.mp4", "clip.jpg", gib, gib, 1_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if len(result.MovedIDs) != 0 {
+		t.Fatalf("moved = %v, clips are not listed", result.MovedIDs)
+	}
+	clipPrefix := "clip-" + strconv.FormatInt(clip, 10) + "-"
+	dstVideo := filepath.Join(archive, clipPrefix+"clip.mp4")
+	dstThumb := filepath.Join(archive, "thumbs", clipPrefix+"clip.jpg")
+	if exists(f.at("clip.mp4")) || !exists(dstVideo) || !exists(dstThumb) {
+		t.Fatal("the clip should move under its clip-prefixed name")
+	}
+	moved, ok := f.clip(clip)
+	if !ok || moved.VideoPath != dstVideo || moved.ThumbPath != dstThumb {
+		t.Fatalf("moved clip = %+v", moved)
+	}
+	if f.match(parent).VideoPath != f.at("match.mp4") {
+		t.Fatal("the parent recording should stay")
+	}
+}
+
+func TestArchivesFillInListOrder(t *testing.T) {
+	f := newArchiveFixture(t)
+	first := f.addArchive("hdd1", 1)
+	second := f.addArchive("hdd2", 10)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "a.mp4", "a.jpg", gib, 1_000, false)
+	mid := f.seedIn(f.videoDir, "b.mp4", "b.jpg", gib, 2_000, false)
+	newest := f.seedIn(f.videoDir, "c.mp4", "c.jpg", gib, 3_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{oldest, mid}) {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	if got := f.match(oldest).VideoPath; got != filepath.Join(first, prefixed(oldest, "a.mp4")) {
+		t.Fatalf("oldest = %q", got)
+	}
+	if got := f.match(mid).VideoPath; got != filepath.Join(second, prefixed(mid, "b.mp4")) {
+		t.Fatalf("mid = %q", got)
+	}
+	if got := f.match(newest).VideoPath; got != f.at("c.mp4") {
+		t.Fatalf("newest = %q", got)
+	}
+}
+
+func TestAnArchiveWithoutPhysicalRoomIsSkipped(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.freeByDir[settings.NormalizePath(archive)] = gib / 2
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", gib, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", gib, 2_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if len(result.MovedIDs) != 0 || !exists(f.at("old.mp4")) || exists(filepath.Join(archive, prefixed(oldest, "old.mp4"))) {
+		t.Fatalf("nothing should move: %+v", result)
+	}
+}
+
+func TestStarredRecordingsMoveBeforeUnstarredOnes(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	unstarredOlder := f.seedIn(f.videoDir, "old.mp4", "old.jpg", gib, 1_000, false)
+	starredNewer := f.seedIn(f.videoDir, "star.mp4", "star.jpg", gib, 2_000, true)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{starredNewer}) {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	if got := f.match(starredNewer).VideoPath; got != filepath.Join(archive, prefixed(starredNewer, "star.mp4")) {
+		t.Fatalf("starred = %q", got)
+	}
+	if got := f.match(unstarredOlder).VideoPath; got != f.at("old.mp4") {
+		t.Fatalf("unstarred = %q", got)
+	}
+}
+
+func TestWithNoArchiveDrivesNothingMoves(t *testing.T) {
+	f := newArchiveFixture(t)
+	f.setCapGB(50)
+	id := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 2*gib, 1_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if len(result.MovedIDs) != 0 || f.match(id).VideoPath != f.at("old.mp4") {
+		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestTheGloballyOldestIsSweptWhenTotalExceedsTheSumOfCaps(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 1)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "a.mp4", "a.jpg", gib, 1_000, false)
+	mid := f.seedIn(f.videoDir, "b.mp4", "b.jpg", gib, 2_000, false)
+	newest := f.seedIn(f.videoDir, "c.mp4", "c.jpg", gib, 3_000, false)
+
+	f.archive(f.archiver(f.sweeper()))
+
+	if f.match(oldest).VideoPath != "" {
+		t.Fatal("the globally oldest should be swept")
+	}
+	if got := f.match(mid).VideoPath; got != filepath.Join(archive, prefixed(mid, "b.mp4")) {
+		t.Fatalf("mid = %q", got)
+	}
+	if got := f.match(newest).VideoPath; got != f.at("c.mp4") {
+		t.Fatalf("newest = %q", got)
+	}
+}
+
+func TestACrossVolumeMoveKeepsTheSourceWhenTheRepointFails(t *testing.T) {
+	f := newArchiveFixture(t)
+	f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	hooked := &hookedStore{Store: f.db, failRepoint: true}
+	// The candidate is tiny so the real copy is cheap; the large newer one only pushes over the cap.
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 4*1024, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", 2*gib, 2_000, false)
+	sweeper := f.sweeper(func(o *SweeperOptions) { o.Store = hooked })
+
+	result := f.archive(f.archiver(sweeper, crossVolume))
+
+	if len(result.MovedIDs) != 0 {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	if !exists(f.at("old.mp4")) || sizeOn(t, f.at("old.mp4")) != 4*1024 {
+		t.Fatal("the source must never be deleted before the row points at the destination")
+	}
+	if got := f.match(oldest).VideoPath; got != f.at("old.mp4") {
+		t.Fatalf("row = %q, it must still point at the source", got)
+	}
+}
+
+func TestACrossVolumeMoveCopiesRepointsThenDeletesTheSource(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 2*gib, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", 4*1024, 2_000, false)
+
+	result := f.archive(f.archiver(f.sweeper(), crossVolume))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	dst := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+	if !exists(dst) || sizeOn(t, dst) != 2*gib || exists(f.at("old.mp4")) {
+		t.Fatal("the destination should hold the bytes and the source be gone")
+	}
+	if exists(filepath.Join(f.videoDir, "thumbs", "old.jpg")) {
+		t.Fatal("the source thumbnail should be gone too")
+	}
+	row := f.match(oldest)
+	if row.VideoPath != dst || row.ThumbPath != filepath.Join(archive, "thumbs", prefixed(oldest, "old.jpg")) ||
+		row.FileSizeBytes == nil || *row.FileSizeBytes != 2*gib {
+		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestASameVolumeMoveIsPutBackWhenTheRepointFails(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	hooked := &hookedStore{Store: f.db, failRepoint: true}
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", gib, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", gib, 2_000, false)
+	sweeper := f.sweeper(func(o *SweeperOptions) { o.Store = hooked })
+
+	result := f.archive(f.archiver(sweeper))
+
+	// The rename already took the source, so it must come back to where the row still points.
+	if len(result.MovedIDs) != 0 || !exists(f.at("old.mp4")) || !exists(filepath.Join(f.videoDir, "thumbs", "old.jpg")) {
+		t.Fatalf("the files should be back at the source: %+v", result)
+	}
+	if exists(filepath.Join(archive, prefixed(oldest, "old.mp4"))) {
+		t.Fatal("nothing should be left on the archive")
+	}
+	if got := f.match(oldest).VideoPath; got != f.at("old.mp4") {
+		t.Fatalf("row = %q", got)
+	}
+}
+
+func TestTheArchivedNameCarriesTheMatchIDAndNeverClobbersAnotherFile(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	bystander := filepath.Join(archive, "clash.mp4")
+	if err := os.WriteFile(bystander, []byte{1, 2, 3}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldest := f.seedIn(f.videoDir, "clash.mp4", "clash.jpg", gib, 1_000, false)
+	f.seedIn(f.videoDir, "newer.mp4", "newer.jpg", gib, 2_000, false)
+
+	f.archive(f.archiver(f.sweeper()))
+
+	dst := filepath.Join(archive, prefixed(oldest, "clash.mp4"))
+	if f.match(oldest).VideoPath != dst || !exists(dst) {
+		t.Fatal("the moved file should land under its id-prefixed name")
+	}
+	content, err := os.ReadFile(bystander)
+	if err != nil || !bytes.Equal(content, []byte{1, 2, 3}) {
+		t.Fatalf("the bystander should be intact: %v, %v", content, err)
+	}
+}
+
+func TestAnUnplaceableFileDoesNotBlockASmallerOneBehindIt(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 5)
+	f.setCapGB(1)
+	// The total equals the 6 GiB budget, so the sweep deletes nothing, while the active drive is
+	// still over its own cap. The head is too big for the archive and the tail fits.
+	head := f.seedIn(f.videoDir, "head.mp4", "head.jpg", 11*gib/2, 1_000, false)
+	tail := f.seedIn(f.videoDir, "tail.mp4", "tail.jpg", gib/2, 2_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{tail}) {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	if got := f.match(tail).VideoPath; got != filepath.Join(archive, prefixed(tail, "tail.mp4")) {
+		t.Fatalf("tail = %q", got)
+	}
+	if f.match(head).VideoPath != f.at("head.mp4") || !exists(f.at("head.mp4")) {
+		t.Fatal("the oversized head should stay where it is")
+	}
+}
+
+func TestARecordingOnAPrefixSharingSiblingDriveIsNotTheActiveDrives(t *testing.T) {
+	f := newArchiveFixture(t)
+	vid := filepath.Join(f.root, "vid")
+	if err := os.MkdirAll(vid, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.update(func(s *settings.Settings) { s.VideoDir = vid })
+	f.videoDir = vid
+	video2 := f.addArchive("video2", 10)
+	f.setCapGB(1)
+	// The oldest of all, so a bare prefix match would pick it as the first to move.
+	onArchive := f.seedIn(video2, "v2.mp4", "v2.jpg", gib, 500, false)
+	activeOldest := f.seedIn(vid, "a.mp4", "a.jpg", gib, 1_000, false)
+	activeNewest := f.seedIn(vid, "b.mp4", "b.jpg", gib, 2_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{activeOldest}) {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	row := f.match(onArchive)
+	if row.VideoPath != filepath.Join(video2, "v2.mp4") || row.ThumbPath != filepath.Join(video2, "thumbs", "v2.jpg") {
+		t.Fatalf("archive row = %+v", row)
+	}
+	if !exists(filepath.Join(video2, "v2.mp4")) || sizeOn(t, filepath.Join(video2, "v2.mp4")) != gib ||
+		exists(filepath.Join(vid, prefixed(onArchive, "v2.mp4"))) {
+		t.Fatal("the sibling drive's recording should be untouched")
+	}
+	if got := f.match(activeOldest).VideoPath; got != filepath.Join(video2, prefixed(activeOldest, "a.mp4")) {
+		t.Fatalf("active oldest = %q", got)
+	}
+	if got := f.match(activeNewest).VideoPath; got != filepath.Join(vid, "b.mp4") {
+		t.Fatalf("active newest = %q", got)
+	}
+}
+
+func TestArchiverRunReturnsWhenTheContextIsCancelled(t *testing.T) {
+	f := newArchiveFixture(t)
+	cancelled, cancel := contextWithCancel()
+	cancel()
+	done := make(chan struct{})
+	go func() {
+		f.archiver(f.sweeper()).Run(cancelled)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after its context was cancelled")
+	}
+}

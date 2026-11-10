@@ -1,0 +1,416 @@
+package retention
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/procs"
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+)
+
+const (
+	// archiveFreeMarginBytes is left free on an archive drive after a move, so none is filled to zero.
+	archiveFreeMarginBytes = 256 * 1024 * 1024
+
+	archiveInitialDelay = 30 * time.Second
+	archiveInterval     = 2 * time.Minute
+)
+
+// ArchiverOptions wires an Archiver. It works through the sweeper's store, settings and lock, so the
+// two passes can never disagree about any of them.
+type ArchiverOptions struct {
+	Sweeper *Sweeper
+	Logger  *slog.Logger
+	// DiskSpace reports a folder's free and total bytes. Defaults to procs.DiskSpace.
+	DiskSpace func(path string) (free, total uint64, err error)
+	// Rename moves a file within a volume. Defaults to os.Rename.
+	Rename func(oldPath, newPath string) error
+	// CopyFile copies a file over another, for a move across volumes. Defaults to CopyFileW.
+	CopyFile func(src, dst string) error
+}
+
+// Archiver keeps recent recordings on the fast active drive and moves the oldest onto the archive
+// drives, filling each up to its own cap in the order they're configured. The file being recorded has
+// no row until it's finalized, so it's never a candidate.
+type Archiver struct {
+	sweeper   *Sweeper
+	store     Store
+	settings  *settings.Store
+	log       *slog.Logger
+	diskSpace func(string) (uint64, uint64, error)
+	rename    func(string, string) error
+	copyFile  func(string, string) error
+}
+
+// ArchiveResult is the outcome of a pass: the matches whose recordings moved. Clips that moved aren't
+// listed.
+type ArchiveResult struct {
+	MovedIDs []int64
+}
+
+// NewArchiver returns an Archiver.
+func NewArchiver(opts ArchiverOptions) *Archiver {
+	a := &Archiver{
+		sweeper:   opts.Sweeper,
+		store:     opts.Sweeper.store,
+		settings:  opts.Sweeper.settings,
+		log:       opts.Logger,
+		diskSpace: opts.DiskSpace,
+		rename:    opts.Rename,
+		copyFile:  opts.CopyFile,
+	}
+	if a.log == nil {
+		a.log = opts.Sweeper.log
+	}
+	if a.diskSpace == nil {
+		a.diskSpace = procs.DiskSpace
+	}
+	if a.rename == nil {
+		a.rename = os.Rename
+	}
+	if a.copyFile == nil {
+		a.copyFile = copyFile
+	}
+	return a
+}
+
+// Run archives 30 seconds after it starts, so the core and OBS settle first, and then two minutes after
+// each pass ends, until ctx is cancelled.
+func (a *Archiver) Run(ctx context.Context) {
+	runEvery(ctx, archiveInitialDelay, archiveInterval, func(ctx context.Context) {
+		if _, err := a.Archive(ctx); err != nil {
+			a.log.Warn("retention: archive pass failed", "err", err)
+		}
+	})
+}
+
+// Archive runs one pass. It sweeps first, so whatever remains fits the sum of the caps, then, while
+// the active drive is over its own cap, moves its files out to the first archive drive with room:
+// starred ones first, then oldest first.
+func (a *Archiver) Archive(ctx context.Context) (ArchiveResult, error) {
+	return a.archive(ctx, 0)
+}
+
+type location struct {
+	dir      string
+	capBytes int64
+}
+
+// movable is a recording or a clip, flattened to what a move needs.
+type movable struct {
+	isClip    bool
+	ownerID   int64
+	videoPath string
+	thumbPath string
+	size      int64
+	starred   bool
+	ageKey    int64
+}
+
+// fileNamePrefix keeps a moved file from ever landing on another's archived copy, so replacing an
+// existing destination can only overwrite this same file's earlier interrupted move. Clips have their
+// own id space. Boot recovery parses these names back.
+func (m movable) fileNamePrefix() string {
+	if m.isClip {
+		return "clip-" + strconv.FormatInt(m.ownerID, 10) + "-"
+	}
+	return strconv.FormatInt(m.ownerID, 10) + "-"
+}
+
+func (m movable) kindLabel() string {
+	if m.isClip {
+		return "clip"
+	}
+	return "match"
+}
+
+func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResult, error) {
+	a.sweeper.lock.Lock()
+	defer a.sweeper.lock.Unlock()
+
+	if _, err := a.sweeper.sweepLocked(ctx, protectedID); err != nil {
+		return ArchiveResult{MovedIDs: []int64{}}, err
+	}
+
+	locations := a.locations()
+	if len(locations) <= 1 {
+		return ArchiveResult{MovedIDs: []int64{}}, nil
+	}
+
+	var all []movable
+	matches, err := a.store.FindAllMatches(ctx)
+	if err != nil {
+		return ArchiveResult{MovedIDs: []int64{}}, err
+	}
+	for _, m := range matches {
+		if strings.TrimSpace(m.VideoPath) == "" {
+			continue
+		}
+		age := m.CreatedAt
+		if m.PlayedAt != nil {
+			age = *m.PlayedAt
+		}
+		all = append(all, movable{
+			ownerID: m.ID, videoPath: m.VideoPath, thumbPath: m.ThumbPath,
+			size: a.sizeOf(m.VideoPath, m.FileSizeBytes), starred: m.Starred, ageKey: age,
+		})
+	}
+	clips, err := a.store.FindAllClips(ctx)
+	if err != nil {
+		return ArchiveResult{MovedIDs: []int64{}}, err
+	}
+	for _, c := range clips {
+		if strings.TrimSpace(c.VideoPath) == "" {
+			continue
+		}
+		all = append(all, movable{
+			isClip: true, ownerID: c.ID, videoPath: c.VideoPath, thumbPath: c.ThumbPath,
+			size: a.sizeOf(c.VideoPath, c.FileSizeBytes), starred: c.Starred, ageKey: c.CreatedAt,
+		})
+	}
+
+	const active = 0
+	used := make([]int64, len(locations))
+	var queue []movable
+	for _, mv := range all {
+		at := locationOf(mv.videoPath, locations)
+		if at < 0 {
+			continue // outside every configured drive, for example after the video folder changed
+		}
+		used[at] += mv.size
+		isProtected := !mv.isClip && protectedID != 0 && mv.ownerID == protectedID
+		if at == active && !isProtected {
+			queue = append(queue, mv)
+		}
+	}
+	// Starred keepers reach the safe archive drive first. Deletion stays by age alone.
+	slices.SortStableFunc(queue, func(x, y movable) int {
+		return cmp.Or(cmp.Compare(starredRank(x), starredRank(y)), cmp.Compare(x.ageKey, y.ageKey))
+	})
+
+	movedIDs := []int64{}
+	movedClips, unplaced := 0, 0
+	for used[active] > locations[active].capBytes && len(queue) > 0 {
+		mv := queue[0]
+		queue = queue[1:]
+		target := a.firstWithHeadroom(locations, used, mv.size)
+		if target < 0 {
+			// A smaller file later in the queue may still fit, so keep draining.
+			unplaced++
+			continue
+		}
+		if a.moveToLocation(ctx, mv, locations[target].dir) {
+			used[active] -= mv.size
+			used[target] += mv.size
+			if mv.isClip {
+				movedClips++
+			} else {
+				movedIDs = append(movedIDs, mv.ownerID)
+			}
+		}
+		// A failed move is left for the next pass.
+	}
+	if len(movedIDs) > 0 || movedClips > 0 {
+		a.log.Info("retention: archiver moved files off the active drive",
+			"recordings", len(movedIDs), "clips", movedClips, "match_ids", movedIDs)
+	}
+	if unplaced > 0 {
+		a.log.Warn("retention: files could not be placed on any archive drive this pass (all full by cap or physical space), leaving them on the active drive",
+			"files", unplaced)
+	}
+	return ArchiveResult{MovedIDs: movedIDs}, nil
+}
+
+func starredRank(m movable) int {
+	if m.starred {
+		return 0
+	}
+	return 1
+}
+
+// firstWithHeadroom returns the first archive drive whose cap and real free space both fit size, or -1.
+func (a *Archiver) firstWithHeadroom(locations []location, used []int64, size int64) int {
+	for i := 1; i < len(locations); i++ {
+		if used[i]+size > locations[i].capBytes {
+			continue
+		}
+		free, _, err := a.diskSpace(locations[i].dir)
+		if err != nil {
+			// Unplugged or missing: skip it rather than risk a failed move.
+			a.log.Debug("retention: free-space probe failed", "dir", locations[i].dir, "err", err)
+			continue
+		}
+		if int64(free) < size+archiveFreeMarginBytes {
+			continue
+		}
+		return i
+	}
+	return -1
+}
+
+// moveToLocation moves a file and its thumbnail, into targetDir\thumbs, and repoints the row. Across
+// volumes the order is copy, verify, repoint, then delete the source, so a crash at any point leaves at
+// worst a duplicate for boot recovery and never a row pointing at a deleted file. It reports false,
+// with the row untouched, when the move fails.
+func (a *Archiver) moveToLocation(ctx context.Context, mv movable, targetDir string) bool {
+	src := mv.videoPath
+	dstVideo := filepath.Join(targetDir, mv.fileNamePrefix()+filepath.Base(src))
+	fail := func(err error) bool {
+		a.log.Warn("retention: could not archive a file", "kind", mv.kindLabel(), "id", mv.ownerID,
+			"from", src, "to", targetDir, "err", err)
+		return false
+	}
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		return fail(err)
+	}
+	videoRenamed, err := a.stage(src, dstVideo)
+	if err != nil {
+		return fail(err)
+	}
+
+	// The thumbnail is staged the same way. A failure keeps the old thumbnail path, still valid on the
+	// source drive, since the video is what matters.
+	newThumb := mv.thumbPath
+	thumbSrc := ""
+	thumbRenamed := false
+	if strings.TrimSpace(mv.thumbPath) != "" {
+		thumbDir := filepath.Join(targetDir, "thumbs")
+		dstThumb := filepath.Join(thumbDir, mv.fileNamePrefix()+filepath.Base(mv.thumbPath))
+		err := os.MkdirAll(thumbDir, 0o755)
+		if err == nil {
+			thumbRenamed, err = a.stage(mv.thumbPath, dstThumb)
+		}
+		if err != nil {
+			a.log.Warn("retention: moved a video but its thumbnail copy failed", "kind", mv.kindLabel(), "id", mv.ownerID, "err", err)
+		} else {
+			thumbSrc = mv.thumbPath
+			newThumb = dstThumb
+		}
+	}
+
+	// Repoint before deleting any source.
+	if mv.isClip {
+		err = a.store.UpdateClipVideoPath(ctx, mv.ownerID, dstVideo, newThumb)
+	} else {
+		_, err = a.store.UpdateVideoPath(ctx, mv.ownerID, dstVideo, newThumb)
+	}
+	if err != nil {
+		// A rename within the volume already took the source, so put it back while the row still
+		// points there.
+		if videoRenamed {
+			a.renameBack(dstVideo, src)
+		}
+		if thumbRenamed {
+			a.renameBack(newThumb, thumbSrc)
+		}
+		return fail(err)
+	}
+
+	if !videoRenamed {
+		a.deleteSource(src)
+	}
+	if thumbSrc != "" && !thumbRenamed {
+		a.deleteSource(thumbSrc)
+	}
+	a.log.Debug("retention: moved", "kind", mv.kindLabel(), "id", mv.ownerID, "to", dstVideo)
+	return true
+}
+
+// stage puts a file at dst. A rename within the volume is tried first and reports true: the source is
+// gone and the caller must not delete it. Across volumes it copies and verifies the size, leaving the
+// source for the caller to delete after the repoint, and reports false.
+func (a *Archiver) stage(src, dst string) (bool, error) {
+	err := a.rename(src, dst)
+	if err == nil {
+		return true, nil
+	}
+	if !isCrossDevice(err) {
+		return false, err
+	}
+	if err := a.copyFile(src, dst); err != nil {
+		return false, err
+	}
+	dstSize, err := statSize(dst)
+	if err != nil {
+		return false, err
+	}
+	srcSize, err := statSize(src)
+	if err != nil {
+		return false, err
+	}
+	if dstSize != srcSize {
+		return false, fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
+	}
+	return false, nil
+}
+
+func (a *Archiver) renameBack(from, to string) {
+	if err := a.rename(from, to); err != nil {
+		a.log.Warn("retention: could not put a moved file back after a failed repoint, boot recovery will re-link it",
+			"from", from, "to", to, "err", err)
+	}
+}
+
+// deleteSource removes a source the row no longer points at. A failure only leaves a duplicate.
+func (a *Archiver) deleteSource(path string) {
+	if err := os.Remove(path); err != nil {
+		a.log.Warn("retention: an archived source could not be deleted (harmless duplicate)", "path", path, "err", err)
+	}
+}
+
+// locations is the ordered fill list: the active drive first, then each archive drive.
+func (a *Archiver) locations() []location {
+	current := a.settings.Get()
+	if strings.TrimSpace(current.VideoDir) == "" {
+		return nil
+	}
+	capGB := current.RetentionCapGB
+	if capGB <= 0 {
+		capGB = defaultCapGB
+	}
+	out := []location{{dir: current.VideoDir, capBytes: int64(capGB) * bytesPerGB}}
+	for _, l := range current.StorageLocations {
+		if strings.TrimSpace(l.Path) == "" || l.CapGB <= 0 {
+			continue
+		}
+		out = append(out, location{dir: l.Path, capBytes: int64(l.CapGB) * bytesPerGB})
+	}
+	return out
+}
+
+// locationOf returns the index of the drive a file lives under, or -1.
+func locationOf(path string, locations []location) int {
+	if !parsablePath(path) {
+		return -1
+	}
+	normalized := settings.NormalizePath(path)
+	for i, l := range locations {
+		if strings.HasPrefix(normalized, settings.DirPrefix(settings.NormalizePath(l.dir))) {
+			return i
+		}
+	}
+	return -1
+}
+
+// sizeOf is a file's real size, or the row's when it can't be read.
+func (a *Archiver) sizeOf(path string, fallback *int64) int64 {
+	if parsablePath(path) {
+		size, err := statSize(path)
+		if err == nil {
+			return size
+		}
+		a.log.Debug("retention: could not stat a file during the archive pass", "path", path, "err", err)
+	}
+	if fallback != nil {
+		return *fallback
+	}
+	return 0
+}
