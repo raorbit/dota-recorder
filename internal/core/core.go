@@ -15,6 +15,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
 	"github.com/raorbit/dota-recorder-go/internal/clip"
 	"github.com/raorbit/dota-recorder-go/internal/clock"
+	"github.com/raorbit/dota-recorder-go/internal/enrich"
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
 	"github.com/raorbit/dota-recorder-go/internal/gsi"
 	"github.com/raorbit/dota-recorder-go/internal/obs"
@@ -44,6 +45,8 @@ type Options struct {
 	OBSVersion string
 	// FFmpegPath is the ffmpeg that cuts clips. Blank leaves it to the PATH.
 	FFmpegPath string
+	// OpenDotaURL is where match details come from. Blank means the real OpenDota.
+	OpenDotaURL string
 	// DryRun ingests GSI, runs the state machine and writes the journal without ever starting OBS.
 	DryRun bool
 	// BridgeToken is this launch's secret for the window's API, and BridgeOrigins the origins a window
@@ -139,10 +142,20 @@ func Start(opts Options) (*Core, error) {
 	}
 	c.loops.Go(func() { clips.Run(ctx) })
 
+	enricher := enrich.New(enrich.Options{
+		Store:     db,
+		Settings:  config,
+		Publisher: c.hub,
+		Clock:     clk,
+		Logger:    logger,
+		BaseURL:   opts.OpenDotaURL,
+	})
+	c.loops.Go(func() { enricher.Run(ctx) })
+
 	machineOptions := fsm.Options{
 		Store:       db,
 		Settings:    config,
-		Publisher:   hubEvents{c.hub},
+		Publisher:   hubEvents{hub: c.hub, onRecorded: enricher.Kick},
 		Clock:       clk,
 		AutoClipper: clips,
 		Logger:      logger,
@@ -198,6 +211,7 @@ func Start(opts Options) (*Core, error) {
 		Hub:         c.hub,
 		Recorder:    c.machine,
 		Clips:       clips,
+		Enricher:    enricher,
 		OBS:         obsSettings,
 	})
 	if err != nil {
@@ -258,13 +272,18 @@ func waitFor(group *sync.WaitGroup, limit time.Duration) bool {
 	}
 }
 
-// hubEvents hands the state machine's events to the Hub.
+// hubEvents hands the state machine's events to the Hub, and tells the enricher when a match has
+// been saved so its first lookup doesn't wait for the next poll.
 type hubEvents struct {
-	hub *bridge.Hub
+	hub        *bridge.Hub
+	onRecorded func()
 }
 
 func (e hubEvents) Publish(event string, payload map[string]any) {
 	e.hub.Publish(event, payload)
+	if event == "match.recorded" && e.onRecorded != nil {
+		e.onRecorded()
+	}
 }
 
 // publishStatusEvery keeps an open window's status card current until ctx ends.

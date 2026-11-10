@@ -65,8 +65,9 @@ type Options struct {
 	Maintenance sync.Locker
 	Hub         *Hub
 	Recorder    Recorder
-	// Clips cuts clips.
-	Clips ClipCutter
+	// Clips cuts clips, and Enricher retries a match's OpenDota lookup.
+	Clips    ClipCutter
+	Enricher Requeuer
 	// OBS applies saved settings, and is nil in a dry run.
 	OBS OBSSettings
 }
@@ -84,6 +85,7 @@ type Server struct {
 	hub         *Hub
 	recorder    Recorder
 	clips       ClipCutter
+	enricher    Requeuer
 	obs         OBSSettings
 }
 
@@ -115,6 +117,8 @@ func New(opts Options) (*Server, error) {
 		return nil, errors.New("bridge: a recorder is required")
 	case opts.Clips == nil:
 		return nil, errors.New("bridge: a clip cutter is required")
+	case opts.Enricher == nil:
+		return nil, errors.New("bridge: an enricher is required")
 	}
 	origins := make(map[string]struct{}, len(opts.Origins))
 	for _, origin := range opts.Origins {
@@ -132,11 +136,13 @@ func New(opts Options) (*Server, error) {
 		hub:         opts.Hub,
 		recorder:    opts.Recorder,
 		clips:       opts.Clips,
+		enricher:    opts.Enricher,
 		obs:         opts.OBS,
 	}
 	s.route("GET /health", s.handleHealth)
 	s.registerMatchRoutes()
 	s.registerClipRoutes()
+	s.registerEnrichRoutes()
 	s.registerSettingsRoutes()
 	s.registerStorageRoutes()
 	s.registerStatusRoutes()

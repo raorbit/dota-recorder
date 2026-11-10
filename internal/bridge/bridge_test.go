@@ -53,6 +53,7 @@ func TestNewRefusesAMissingPart(t *testing.T) {
 		"hub":         func(opts *Options) { opts.Hub = nil },
 		"recorder":    func(opts *Options) { opts.Recorder = nil },
 		"clip cutter": func(opts *Options) { opts.Clips = nil },
+		"enricher":    func(opts *Options) { opts.Enricher = nil },
 	}
 	for name, remove := range cases {
 		t.Run(name, func(t *testing.T) {

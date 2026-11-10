@@ -14,6 +14,7 @@ import (
 
 	"github.com/raorbit/dota-recorder-go/internal/clip"
 	"github.com/raorbit/dota-recorder-go/internal/clock"
+	"github.com/raorbit/dota-recorder-go/internal/enrich"
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
@@ -61,13 +62,17 @@ func newFixture(t *testing.T, customize ...func(*Options)) *fixture {
 	f.hub.SetStatus(func() StatusSnapshot { return *f.status.Load() })
 	t.Cleanup(f.hub.Close)
 
-	// The real service, never started: a clip is queued and stays pending.
+	// The real services, never started: a clip is queued and stays pending, and nothing is ever
+	// fetched from OpenDota.
 	clips, err := clip.New(clip.Options{
 		Store: db, Settings: config, Publisher: f.hub, Clock: clock.System(), Logger: quietLog(), Maintenance: f.lock,
 	})
 	if err != nil {
 		t.Fatalf("build the clip service: %v", err)
 	}
+	enricher := enrich.New(enrich.Options{
+		Store: db, Settings: config, Publisher: f.hub, Clock: clock.System(), Logger: quietLog(), BaseURL: "http://127.0.0.1:1",
+	})
 
 	opts := Options{
 		Token:       testToken,
@@ -80,6 +85,7 @@ func newFixture(t *testing.T, customize ...func(*Options)) *fixture {
 		Hub:         f.hub,
 		Recorder:    f.recorder,
 		Clips:       clips,
+		Enricher:    enricher,
 		OBS:         f.obs,
 	}
 	for _, change := range customize {

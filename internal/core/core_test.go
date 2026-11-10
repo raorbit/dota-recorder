@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,13 +27,42 @@ var background = context.Background()
 
 const testBridgeToken = "test-token"
 
+// noOpenDota is an address nothing listens on, for a test that must never reach the real OpenDota.
+const noOpenDota = "http://127.0.0.1:1"
+
+// openDotaStub answers every match lookup with 404, as OpenDota does for a match it hasn't parsed
+// yet, and counts the lookups.
+type openDotaStub struct {
+	server  *httptest.Server
+	lookups atomic.Int64
+	paths   sync.Map
+}
+
+func newOpenDotaStub(t *testing.T) *openDotaStub {
+	t.Helper()
+	stub := &openDotaStub{}
+	stub.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stub.paths.Store(r.URL.Path, true)
+		stub.lookups.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(stub.server.Close)
+	return stub
+}
+
 func startDryRun(t *testing.T, dir string) *Core {
+	t.Helper()
+	return startDryRunAgainst(t, dir, newOpenDotaStub(t).server.URL)
+}
+
+func startDryRunAgainst(t *testing.T, dir, openDotaURL string) *Core {
 	t.Helper()
 	c, err := Start(Options{
 		DataDir:         filepath.Join(dir, "data"),
 		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
+		OpenDotaURL:     openDotaURL,
 		BridgeToken:     testBridgeToken,
 		Version:         "1.2.3",
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -184,6 +215,7 @@ func TestShutdownIsPromptWithNothingRecording(t *testing.T) {
 		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
+		OpenDotaURL:     noOpenDota,
 		BridgeToken:     testBridgeToken,
 		Version:         "1.2.3",
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -207,6 +239,7 @@ func TestStartRefusesToRunWithoutABridgeToken(t *testing.T) {
 		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
+		OpenDotaURL:     noOpenDota,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
 	if err == nil {
@@ -344,6 +377,7 @@ func TestShutdownDisconnectsAnOpenWindow(t *testing.T) {
 		DatabasePath:    filepath.Join(dir, "data", "dota-recorder.sqlite"),
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
+		OpenDotaURL:     noOpenDota,
 		BridgeToken:     testBridgeToken,
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
@@ -382,5 +416,31 @@ func TestTheWindowsClipRequestReachesTheClipService(t *testing.T) {
 
 	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "no recorded video") {
 		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+// 0.1.x left a new match waiting up to a minute for the enricher's next poll.
+func TestAFinishedMatchIsLookedUpWithoutWaitingForThePoll(t *testing.T) {
+	openDota := newOpenDotaStub(t)
+	c := startDryRunAgainst(t, t.TempDir(), openDota.server.URL)
+	match := newReplay(t, c)
+
+	match.post(frameOptions{gameState: "GAME_IN_PROGRESS", clock: 30})
+	match.post(frameOptions{gameState: "POST_GAME", clock: 420})
+
+	deadline := time.Now().Add(5 * time.Second)
+	for openDota.lookups.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the match was never looked up")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, asked := openDota.paths.Load("/api/matches/7891234567"); !asked {
+		t.Fatal("the lookup was not for the match that was just recorded")
+	}
+	// OpenDota doesn't have it yet, so the row waits its turn rather than failing.
+	matches, err := c.db.FindAllMatches(background)
+	if err != nil || len(matches) != 1 || matches[0].EnrichmentState != "pending" {
+		t.Fatalf("matches = %+v, err = %v", matches, err)
 	}
 }
