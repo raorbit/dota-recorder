@@ -81,6 +81,12 @@ func serve(logger, wailsLogger *slog.Logger) error {
 				recorder.Shutdown()
 			}
 		},
+		Status: func() (shell.StatusReading, bool) {
+			if recorder == nil {
+				return shell.StatusReading{}, false
+			}
+			return statusReading(recorder.Status()), true
+		},
 	})
 
 	// Only now: shell.New exits a second launch, which must never get as far as the database, crash
@@ -96,6 +102,15 @@ func serve(logger, wailsLogger *slog.Logger) error {
 		return err
 	}
 	return app.Run()
+}
+
+// statusReading picks out what the shell's background toasts read.
+func statusReading(status bridge.StatusSnapshot) shell.StatusReading {
+	reading := shell.StatusReading{Recording: status.OBS.Recording, FSMState: status.FSM.State}
+	if low := status.Storage.LowDisk; low != nil {
+		reading.LowDisk = &shell.LowDiskReading{FreeBytes: low.FreeBytes, ObservedAtMs: low.ObservedAtMs}
+	}
+	return reading
 }
 
 func recorderOptions(logger *slog.Logger) (core.Options, error) {

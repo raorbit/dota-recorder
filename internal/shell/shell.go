@@ -57,6 +57,9 @@ type Config struct {
 	WailsLogger *slog.Logger
 	// OnShutdown runs while the app is quitting, before the process exits.
 	OnShutdown func()
+	// Status reads the recorder's live status for the background toasts. It reports false while the
+	// recorder has nothing to say, which before it has started is always.
+	Status func() (StatusReading, bool)
 }
 
 // Shell owns the Wails application.
@@ -66,8 +69,11 @@ type Shell struct {
 	icon     []byte
 	hidden   bool
 	log      *slog.Logger
+	status   func() (StatusReading, bool)
 
 	quitting atomic.Bool
+	// done closes when the app shuts down.
+	done chan struct{}
 
 	mu            sync.Mutex
 	window        *application.WebviewWindow // nil whenever no window exists
@@ -82,7 +88,10 @@ func New(cfg Config) *Shell {
 		icon:     cfg.Icon,
 		hidden:   cfg.Hidden,
 		log:      cfg.Logger,
+		status:   cfg.Status,
+		done:     make(chan struct{}),
 	}
+	s.notifier.OnNotificationResponse(s.onToastResponse)
 	s.app = application.New(application.Options{
 		Name:   appinfo.ProductName,
 		Logger: cfg.WailsLogger,
@@ -102,7 +111,12 @@ func New(cfg Config) *Shell {
 			WebviewUserDataPath:           cfg.WebviewDataDir,
 			AdditionalBrowserArgs:         strings.Fields(debugBrowserArgs),
 		},
-		OnShutdown: cfg.OnShutdown,
+		OnShutdown: func() {
+			close(s.done)
+			if cfg.OnShutdown != nil {
+				cfg.OnShutdown()
+			}
+		},
 	})
 	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
 	return s
@@ -132,6 +146,9 @@ func (s *Shell) onStarted(*application.ApplicationEvent) {
 	s.log.Info("shell: tray ready")
 	if !s.hidden {
 		s.OpenWindow()
+	}
+	if s.status != nil {
+		go s.watchStatus()
 	}
 	time.AfterFunc(startupSettleDelay, s.releaseMemoryIfIdle)
 }
@@ -203,13 +220,47 @@ func (s *Shell) releaseMemoryIfIdle() {
 
 // showTrayHint tells the user, once per run, that closing the window didn't quit the app.
 func (s *Shell) showTrayHint() {
-	err := s.notifier.SendNotification(notifications.NotificationOptions{
-		ID:    "tray-hint",
-		Title: "Still running in the tray",
-		Body:  appinfo.ProductName + " keeps running in the tray. Right-click its icon to quit.",
-	})
-	if err != nil {
-		s.log.Warn("shell: could not show the tray hint", "err", err)
+	s.toast("tray-hint", "Still running in the tray", appinfo.ProductName+" keeps running in the tray. Right-click its icon to quit.")
+}
+
+// toast shows a notification. One with the id of an earlier one replaces it rather than stacking.
+// Each is logged, so the log shows what the user was told.
+func (s *Shell) toast(id, title, body string) {
+	s.log.Info("shell: notifying", "id", id, "title", title, "body", body)
+	if err := s.notifier.SendNotification(notifications.NotificationOptions{ID: id, Title: title, Body: body}); err != nil {
+		s.log.Warn("shell: could not show a notification", "id", id, "err", err)
+	}
+}
+
+// onToastResponse brings the window back when a background toast is clicked: both of them ask the
+// user to come and look.
+func (s *Shell) onToastResponse(result notifications.NotificationResult) {
+	if result.Error != nil {
+		s.log.Warn("shell: could not read a notification response", "err", result.Error)
+		return
+	}
+	if id := result.Response.ID; id == orphanToastID || id == lowDiskToastID {
+		// Off whatever thread delivered the click: OpenWindow waits on the UI thread.
+		go s.OpenWindow()
+	}
+}
+
+// watchStatus feeds the recorder's status to the background toasts until the app shuts down.
+func (s *Shell) watchStatus() {
+	notifier := &backgroundNotifier{notify: s.toast}
+	ticker := time.NewTicker(statusPollEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case now := <-ticker.C:
+			if reading, ok := s.status(); ok {
+				notifier.onStatus(&reading, now)
+			} else {
+				notifier.onStatus(nil, now)
+			}
+		}
 	}
 }
 
