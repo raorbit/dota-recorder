@@ -22,6 +22,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/procs"
 	"github.com/raorbit/dota-recorder-go/internal/retention"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/setup"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
@@ -48,6 +49,12 @@ type Options struct {
 	FFmpegPath string
 	// OpenDotaURL is where match details come from. Blank means the real OpenDota.
 	OpenDotaURL string
+	// GSIPort is the port the GSI cfg points Dota at.
+	GSIPort int
+	// SteamRegistry and ProgramFilesX86 are where the GSI setup looks for Steam. Nil and blank skip
+	// them, which leaves Dota unfound.
+	SteamRegistry   setup.Registry
+	ProgramFilesX86 string
 	// DryRun ingests GSI, runs the state machine and writes the journal without ever starting OBS.
 	DryRun bool
 	// BridgeToken is this launch's secret for the window's API, and BridgeOrigins the origins a window
@@ -232,7 +239,14 @@ func Start(opts Options) (*Core, error) {
 		Recorder:    c.machine,
 		Clips:       clips,
 		Enricher:    enricher,
-		OBS:         obsSettings,
+		Setup: setup.New(setup.Options{
+			Settings:        config,
+			GSIPort:         opts.GSIPort,
+			Registry:        opts.SteamRegistry,
+			ProgramFilesX86: opts.ProgramFilesX86,
+			Logger:          logger,
+		}),
+		OBS: obsSettings,
 	})
 	if err != nil {
 		c.Shutdown()

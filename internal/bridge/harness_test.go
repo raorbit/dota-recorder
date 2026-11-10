@@ -18,6 +18,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
 	"github.com/raorbit/dota-recorder-go/internal/obs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/setup"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
@@ -35,6 +36,9 @@ type fixture struct {
 	lock     *sync.Mutex
 	// videoDir is the settings' video folder, so a file written under it is inside the storage roots.
 	videoDir string
+	// programFiles stands in for %ProgramFiles(x86)%, the one place the fixture's GSI setup looks for
+	// Steam. It starts empty, so Dota isn't found until a test lays a tree out in it.
+	programFiles string
 	// status is what the Hub reports. A test changes it before asking for /status.
 	status atomic.Pointer[StatusSnapshot]
 }
@@ -43,7 +47,10 @@ type fixture struct {
 // a test that needs its own settings store or no OBS.
 func newFixture(t *testing.T, customize ...func(*Options)) *fixture {
 	t.Helper()
-	f := &fixture{t: t, recorder: &fakeRecorder{}, obs: &fakeOBS{}, lock: &sync.Mutex{}, videoDir: t.TempDir()}
+	f := &fixture{
+		t: t, recorder: &fakeRecorder{}, obs: &fakeOBS{}, lock: &sync.Mutex{},
+		videoDir: t.TempDir(), programFiles: t.TempDir(),
+	}
 
 	config, err := settings.Load(t.TempDir(), f.videoDir, quietLog())
 	if err != nil {
@@ -87,7 +94,9 @@ func newFixture(t *testing.T, customize ...func(*Options)) *fixture {
 		Recorder:    f.recorder,
 		Clips:       clips,
 		Enricher:    enricher,
-		OBS:         f.obs,
+		// No registry: a test must never read the real one, or find the real Steam.
+		Setup: setup.New(setup.Options{Settings: config, GSIPort: 3323, ProgramFilesX86: f.programFiles, Logger: quietLog()}),
+		OBS:   f.obs,
 	}
 	for _, change := range customize {
 		change(&opts)

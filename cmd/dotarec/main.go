@@ -20,6 +20,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
 	"github.com/raorbit/dota-recorder-go/internal/core"
 	"github.com/raorbit/dota-recorder-go/internal/logging"
+	"github.com/raorbit/dota-recorder-go/internal/setup"
 	"github.com/raorbit/dota-recorder-go/internal/shell"
 )
 
@@ -138,6 +139,9 @@ func recorderOptions(logger *slog.Logger) (core.Options, error) {
 		OBSSource:       appinfo.BundledOBSDir(),
 		OBSVersion:      appinfo.OBSVersion,
 		FFmpegPath:      appinfo.FFmpegPath(),
+		GSIPort:         appinfo.GSIPort,
+		SteamRegistry:   setup.WindowsRegistry{},
+		ProgramFilesX86: os.Getenv("ProgramFiles(x86)"),
 		DryRun:          slices.Contains(os.Args[1:], dryRunFlag),
 		BridgeOrigins:   bridge.DefaultOrigins,
 		Version:         appinfo.Version,

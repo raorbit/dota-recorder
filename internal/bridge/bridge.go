@@ -73,6 +73,8 @@ type Options struct {
 	// Clips cuts clips, and Enricher retries a match's OpenDota lookup.
 	Clips    ClipCutter
 	Enricher Requeuer
+	// Setup installs the GSI cfg into Dota.
+	Setup GSISetup
 	// OBS is nil in a dry run.
 	OBS OBS
 }
@@ -91,6 +93,7 @@ type Server struct {
 	recorder    Recorder
 	clips       ClipCutter
 	enricher    Requeuer
+	setup       GSISetup
 	obs         OBS
 }
 
@@ -124,6 +127,8 @@ func New(opts Options) (*Server, error) {
 		return nil, errors.New("bridge: a clip cutter is required")
 	case opts.Enricher == nil:
 		return nil, errors.New("bridge: an enricher is required")
+	case opts.Setup == nil:
+		return nil, errors.New("bridge: the GSI setup is required")
 	}
 	origins := make(map[string]struct{}, len(opts.Origins))
 	for _, origin := range opts.Origins {
@@ -142,6 +147,7 @@ func New(opts Options) (*Server, error) {
 		recorder:    opts.Recorder,
 		clips:       opts.Clips,
 		enricher:    opts.Enricher,
+		setup:       opts.Setup,
 		obs:         opts.OBS,
 	}
 	s.route("GET /health", s.handleHealth)
@@ -152,6 +158,7 @@ func New(opts Options) (*Server, error) {
 	s.registerStorageRoutes()
 	s.registerStatusRoutes()
 	s.registerOBSRoutes()
+	s.registerSetupRoutes()
 	return s, nil
 }
 

@@ -64,6 +64,7 @@ func startDryRunAgainst(t *testing.T, dir, openDotaURL string) *Core {
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
 		OpenDotaURL:     openDotaURL,
+		GSIPort:         3323,
 		BridgeToken:     testBridgeToken,
 		Version:         "1.2.3",
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -482,5 +483,36 @@ func TestADryRunAnswersTheSettingsPagesWithNothingFromOBS(t *testing.T) {
 	}
 	if inputs := bridgeGet[[]any](t, c, "/audio/inputs?kind=input"); len(inputs) != 0 {
 		t.Fatalf("inputs = %v, want none", inputs)
+	}
+}
+
+// The cfg the window offers has to carry the token the receiver will check, or a hand-installed cfg
+// would have every frame dropped.
+func TestTheManualGSICfgCarriesTheTokenTheReceiverChecks(t *testing.T) {
+	c := startDryRun(t, t.TempDir())
+
+	request := httptest.NewRequest(http.MethodPost, "/setup/gsi/install-manual", nil)
+	request.Header.Set(bridge.TokenHeader, testBridgeToken)
+	recorder := httptest.NewRecorder()
+	c.BridgeHandler().ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d (%s)", recorder.Code, recorder.Body.String())
+	}
+	var manual struct {
+		CfgBody   string  `json:"cfgBody"`
+		TargetDir *string `json:"targetDir"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &manual); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(manual.CfgBody, "http://127.0.0.1:3323/gsi") || manual.TargetDir != nil {
+		t.Fatalf("cfg = %s, target = %v", manual.CfgBody, manual.TargetDir)
+	}
+
+	// Preparing the cfg saved its token, so a frame without it no longer drives the recorder.
+	match := newReplay(t, c)
+	match.post(frameOptions{gameState: "GAME_IN_PROGRESS", clock: 30})
+	if got := c.Status().FSM.State; got != "IDLE" {
+		t.Fatalf("state = %s: a frame without the installed token started a recording", got)
 	}
 }
