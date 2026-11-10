@@ -130,6 +130,7 @@ func New(opts Options) (*Server, error) {
 	}
 	s.route("GET /health", s.handleHealth)
 	s.registerMatchRoutes()
+	s.registerClipRoutes()
 	s.registerStatusRoutes()
 	return s, nil
 }
