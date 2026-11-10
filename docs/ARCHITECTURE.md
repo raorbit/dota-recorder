@@ -125,15 +125,36 @@ renderer's client code is unchanged apart from the port.
 | `GET /buckets/counts`                                  | M2    | always all seven keys                                           |
 | `GET /clips`, `/matches/{id}/clips`, `PATCH`, `DELETE` | M2    | `clip.deleted` goes to every open view                          |
 | `GET /clips/{id}/video/stream`, `/clips/{id}/thumb`    | M2    | same containment check as the match stream                      |
-| `POST /matches/{id}/clips`                             | M3    | answers 501 with a plain message until the clipper exists       |
+| `POST /matches/{id}/clips`                             | M3    | queues a cut and answers 202 with the pending row               |
+| `POST /matches/{id}/enrich`                            | M3    | retries a match's lookup; new in the remake                     |
 | `GET`, `PUT /settings`                                 | M2    | partial update; storage paths probed before the settings lock   |
 | `GET /storage/usage`                                   | M2    | per-drive used, free and total                                  |
 | `/obs/preview`, `/audio/inputs`, `/setup/gsi/*`        | M4    | not served yet                                                  |
 
-The frames on `/ws` are `status`, `match.recorded` and `clip.deleted` today; the clip progress,
-enrichment, retention and low-disk frames arrive with the packages that send them (M3). A client
-that stops reading is dropped rather than waited on, because events are published from inside the
-state machine.
+The frames on `/ws` are `status`, `match.recorded`, `match.enriched`, `match.enrichFailed`,
+`clip.created`, `clip.progress`, `clip.ready`, `clip.deleted`, `retention.swept` and `error` (the
+low-disk warning). A client that stops reading is dropped rather than waited on, because events are
+published from inside the state machine.
+
+## Background work
+
+Each of these is a loop the core starts and cancels; none of them is on the path that records.
+
+| Loop     | Runs                                    | Does                                                                      |
+| -------- | --------------------------------------- | ------------------------------------------------------------------------- |
+| Clips    | on request, plus a sweep every minute   | one ffmpeg cut at a time; a cut interrupted by a quit is redone at boot   |
+| Enricher | at once, every minute, and after a save | asks OpenDota for pending matches, two at a time                          |
+| Archiver | 30 s after start, then every 2 minutes  | moves the oldest recordings off a full recording folder to archive drives |
+| Sweeper  | 1 minute after start, then hourly       | deletes the oldest unstarred recordings over budget; checks free space    |
+
+Enrichment retries in two lanes. The fast lane is 0.1.x's ten attempts over about three hours. A
+match that runs out of those is no longer failed: it is tried every six hours until a week after it
+was recorded, because an OpenDota outage of a few hours used to strand real matches in Unsorted for
+good. A match that still fails can be retried by hand from its right-click menu.
+
+The archiver and the sweeper do not run in a dry run. A dry run watches matches another app is
+recording and may be shown that app's library, and it must never delete or move a recording on its
+own.
 
 ## Security model (unchanged in scope)
 
@@ -203,7 +224,7 @@ code (the milestone that owns it in brackets). The 0.1.x document explains each 
   the status, and the origin allow-list. The window has a real http origin under Wails, so the
   `null` / `file://` Origin quirk of the packaged 0.1.x cannot occur. [M2]
 - Clips: stream-copy cut with `-ss` before `-i`, x264 veryfast fallback, 480 px thumbnail; the
-  rampage detector and clip queue. [M3]
+  rampage detector and clip queue. ffmpeg runs in the Job Object, so it dies with the app. [M3]
 - Retention: files deleted before rows, offline drives excluded, per-item failures skipped; the
   archiver's move residue reconciled at boot. [M3]
 - OpenDota enrichment with the retry queue, plus the re-enrich path for permanently failed matches

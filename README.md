@@ -22,12 +22,12 @@ OBS and ffmpeg carry over unchanged.
 
 ## Status
 
-**M2 — library and playback.** The M0 gate passed ([results](docs/M0-spike.md)), M1 added the record
-path, and the window can now browse, filter, play, seek to markers, star and delete recordings, with
-the status card and the library kept live over the WebSocket. Still to come: cutting clips,
-enrichment and retention (M3), then setup, the scene preview, the audio pickers, the updater and
+**M3 — clips, enrichment, retention.** The M0 gate passed ([results](docs/M0-spike.md)), M1 added the
+record path and M2 the library and playback. The app now cuts clips with ffmpeg (by hand and on a
+rampage), fills in each match from OpenDota, and keeps recordings inside the disk budgets by
+archiving and sweeping. Still to come: setup, the scene preview, the audio pickers, the updater and
 packaging (M4). `dotarec.exe --dry-run` watches matches without starting OBS, which is how the app
-runs beside an installed 0.1.x.
+runs beside an installed 0.1.x; a dry run never sweeps or archives.
 
 ## Layout
 
@@ -53,7 +53,7 @@ scripts/              measure-footprint.ps1, spike-gate.ps1 (+ gsi-replay / veri
 docs/                 ARCHITECTURE.md, milestone notes, media
 ```
 
-`clip`, `enrich`, `retention` and `setup` don't exist yet; they arrive with M3 and M4. Only `cmd/dotarec` and `internal/shell` may import Wails (a test enforces it);
+`setup` doesn't exist yet; it arrives with M4. Only `cmd/dotarec` and `internal/shell` may import Wails (a test enforces it);
 every other package builds and tests without it, so the two-process fallback (a window-only child)
 stays cheap if the one-process model ever has to go.
 
