@@ -129,6 +129,7 @@ func New(opts Options) (*Server, error) {
 		obs:         opts.OBS,
 	}
 	s.route("GET /health", s.handleHealth)
+	s.registerMatchRoutes()
 	s.registerStatusRoutes()
 	return s, nil
 }
