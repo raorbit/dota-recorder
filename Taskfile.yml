@@ -100,9 +100,16 @@ tasks:
       - npm --prefix frontend run lint
 
   package:
-    desc: Build the NSIS installer into bin/
+    desc: Build the NSIS installer into bin/, with OBS and ffmpeg inside (run `task fetch` first)
     deps: [build]
+    preconditions:
+      - sh: test -f build/obs/obs-portable/bin/64bit/obs64.exe
+        msg: OBS is missing from build/obs. Run `task fetch` first.
+      - sh: test -f build/ffmpeg/ffmpeg.exe
+        msg: ffmpeg is missing from build/ffmpeg. Run `task fetch` first.
     cmds:
+      # Microsoft's WebView2 bootstrapper, for a Windows 10 that lacks the runtime.
+      - wails3 generate webview2bootstrapper -dir build/windows
       - makensis -V2 -DVERSION={{.VERSION}} build/windows/installer.nsi
 
   footprint:

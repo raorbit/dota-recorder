@@ -1,5 +1,5 @@
 ; NSIS installer for Dota 2 Recorder (Go). `task package` builds it with VERSION defined on the
-; makensis command line, after building ..\..\bin\dotarec.exe.
+; makensis command line, after building ..\..\bin\dotarec.exe and fetching OBS and ffmpeg.
 ;
 ; The identity here is deliberately separate from 0.1.x (its own display name, uninstall key and
 ; install folder), so this installs beside an installed Dota 2 Recorder without touching it.
@@ -22,6 +22,19 @@ SetCompressor /SOLID lzma
 ; obs-websocket's port for this build. 0.1.x uses 4466 and has its own rule.
 !define OBS_WS_PORT 4467
 !define FIREWALL_RULE "${PRODUCT_NAME} OBS WebSocket"
+; Where the app registers itself to start at sign-in (internal/shell/loginitem.go).
+!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+; The WebView2 runtime's entry in Edge Update's client list.
+!define WEBVIEW2_CLIENT "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+
+; What `task fetch` downloads. They can be pointed elsewhere on the makensis command line; a build
+; without them stops here rather than shipping an app that can't record or cut a clip.
+!ifndef OBS_SOURCE
+  !define OBS_SOURCE "..\obs\obs-portable"
+!endif
+!ifndef FFMPEG_SOURCE
+  !define FFMPEG_SOURCE "..\ffmpeg"
+!endif
 
 Name "${PRODUCT_NAME}"
 OutFile "..\..\bin\Dota-2-Recorder-Go-Setup-${VERSION}.exe"
@@ -74,6 +87,24 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
   ExecShellWait "runas" "cmd.exe" '/c netsh advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT}' SW_HIDE
 !macroend
 
+; Windows 11 ships the WebView2 runtime. An older Windows 10 may not have it, and without it the
+; window never opens, so the installer carries Microsoft's small bootstrapper for that case
+; (`wails3 generate webview2bootstrapper` writes it beside this script).
+!macro EnsureWebView2
+  ReadRegStr $0 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\${WEBVIEW2_CLIENT}" "pv"
+  ${If} $0 == ""
+    ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\${WEBVIEW2_CLIENT}" "pv"
+  ${EndIf}
+  ${If} $0 == ""
+  ${OrIf} $0 == "0.0.0.0"
+    DetailPrint "Installing the WebView2 runtime..."
+    InitPluginsDir
+    SetOutPath "$PLUGINSDIR"
+    File "MicrosoftEdgeWebview2Setup.exe"
+    ExecWait '"$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe" /silent /install'
+  ${EndIf}
+!macroend
+
 ; The exe can't be replaced or removed while it runs.
 !macro StopRunningApp
   nsExec::Exec 'taskkill /F /T /IM ${PRODUCT_EXE}'
@@ -86,6 +117,20 @@ Section "Install"
 
   SetOutPath "$INSTDIR"
   File "..\..\bin\${PRODUCT_EXE}"
+
+  ; The read-only OBS. The app copies it to a folder it can write to on first run, and again when
+  ; the bundled version changes. Cleared first so an update can't leave an older OBS's files mixed in.
+  RMDir /r "$INSTDIR\obs"
+  SetOutPath "$INSTDIR\obs"
+  File /r "${OBS_SOURCE}\*.*"
+
+  SetOutPath "$INSTDIR\ffmpeg"
+  File "${FFMPEG_SOURCE}\ffmpeg.exe"
+  File "${FFMPEG_SOURCE}\LICENSE"
+
+  !insertmacro EnsureWebView2
+
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"
@@ -116,7 +161,12 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
   Delete "$INSTDIR\${PRODUCT_EXE}"
   Delete "$INSTDIR\uninstall.exe"
+  RMDir /r "$INSTDIR\obs"
+  RMDir /r "$INSTDIR\ffmpeg"
   RMDir "$INSTDIR"
+
+  ; Otherwise Windows would keep trying to start an exe that is gone at every sign-in.
+  DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT_NAME}"
 
   !insertmacro RemoveFirewallRule
 
@@ -129,9 +179,13 @@ Section "Uninstall"
   ; Wails' notifications service saves its (empty) category list here on every clean quit.
   DeleteRegKey HKCU "Software\${PRODUCT_NAME}"
 
-  ; The WebView2 profile is a regenerable cache. Everything else under the data dir stays, as it
-  ; did in 0.1.x: an uninstall must never cost anyone their library.
+  ; The WebView2 profile, the app's working copy of OBS and a downloaded update are regenerable.
+  ; Everything else under the data dir stays, as it did in 0.1.x: an uninstall must never cost
+  ; anyone their library.
   RMDir /r "$APPDATA\dota-recorder-go\webview2"
+  RMDir /r "$APPDATA\dota-recorder-go\updates"
+  RMDir /r "$LOCALAPPDATA\dota-recorder-go\obs"
+  RMDir "$LOCALAPPDATA\dota-recorder-go"
 
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
 SectionEnd
