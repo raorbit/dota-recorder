@@ -239,8 +239,14 @@ func (s *Server) deleteFileQuietly(path, owner string) {
 	if strings.TrimSpace(path) == "" {
 		return
 	}
-	if !settings.IsUnder(path, s.settings.Get().Roots()) {
+	current := s.settings.Get()
+	if !settings.IsUnder(path, current.Roots()) {
 		s.log.Warn("bridge: not deleting a file outside the storage roots", "file", path, "owner", owner)
+		return
+	}
+	if current.IsReadOnly(path) {
+		// The row goes from this library and the file stays where another app keeps it.
+		s.log.Info("bridge: leaving a file in a read-only folder", "file", path, "owner", owner)
 		return
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -206,6 +206,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 // checkOverlap applies the overlap rule to what the patch would leave in place. A videoDir-only patch
 // still has to clear the archives already stored.
 func checkOverlap(patch *settingsPatch, current *settings.Settings) error {
+	if err := checkReadOnly(patch, current); err != nil {
+		return err
+	}
 	if patch.StorageLocations != nil {
 		activeDir := current.VideoDir
 		if patch.VideoDir != nil {
@@ -215,6 +218,20 @@ func checkOverlap(patch *settingsPatch, current *settings.Settings) error {
 	}
 	if patch.VideoDir != nil {
 		return validateStorageLocations(current.StorageLocations, *patch.VideoDir)
+	}
+	return nil
+}
+
+// checkReadOnly refuses to record or archive into a folder the app may only read from. Files written
+// there would be ones it could never sweep, mixed in with a library that isn't its own.
+func checkReadOnly(patch *settingsPatch, current *settings.Settings) error {
+	if patch.VideoDir != nil && current.OverlapsReadOnly(*patch.VideoDir) {
+		return badRequest("video directory overlaps a read-only folder imported from another library: %s", strings.TrimSpace(*patch.VideoDir))
+	}
+	for _, location := range patch.StorageLocations {
+		if current.OverlapsReadOnly(location.Path) {
+			return badRequest("storage location overlaps a read-only folder imported from another library: %s", location.Path)
+		}
 	}
 	return nil
 }

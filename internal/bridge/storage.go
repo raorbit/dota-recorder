@@ -78,14 +78,20 @@ func (s *Server) storedFiles(r *http.Request) ([]storedFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A read-only folder's files aren't this app's storage: they count toward no budget and the
+	// sweeper never frees them.
+	current := s.settings.Get()
+	counted := func(path string) bool {
+		return strings.TrimSpace(path) != "" && !current.IsReadOnly(path)
+	}
 	files := make([]storedFile, 0, len(matches)+len(clips))
 	for _, match := range matches {
-		if strings.TrimSpace(match.VideoPath) != "" && match.FileSizeBytes != nil {
+		if counted(match.VideoPath) && match.FileSizeBytes != nil {
 			files = append(files, storedFile{match.VideoPath, *match.FileSizeBytes, match.Starred})
 		}
 	}
 	for _, clip := range clips {
-		if strings.TrimSpace(clip.VideoPath) != "" && clip.FileSizeBytes != nil {
+		if counted(clip.VideoPath) && clip.FileSizeBytes != nil {
 			files = append(files, storedFile{clip.VideoPath, *clip.FileSizeBytes, clip.Starred})
 		}
 	}
