@@ -78,6 +78,12 @@ type Shell struct {
 	mu            sync.Mutex
 	window        *application.WebviewWindow // nil whenever no window exists
 	trayHintShown bool
+
+	// placementMu guards where the window was when it last closed. It is never held across a call
+	// into Wails: the close hook runs on the UI thread, and OpenWindow waits on that thread with mu.
+	placementMu    sync.Mutex
+	savedBounds    *rect
+	savedMaximised bool
 }
 
 // New builds the application. It takes the single-instance lock, so a second launch signals the
@@ -172,7 +178,7 @@ func (s *Shell) OpenWindow() {
 		s.window.Focus()
 		return
 	}
-	window := s.app.Window.NewWithOptions(application.WebviewWindowOptions{
+	options := application.WebviewWindowOptions{
 		Name:                       "main",
 		Title:                      appinfo.ProductName,
 		Width:                      1280,
@@ -182,9 +188,58 @@ func (s *Shell) OpenWindow() {
 		BackgroundColour:           application.NewRGB(0x0e, 0x0f, 0x12),
 		DefaultContextMenuDisabled: true,
 		URL:                        "/",
-	})
+	}
+	bounds, maximised := s.restoredPlacement()
+	if bounds != nil {
+		options.InitialPosition = application.WindowXY
+		options.X, options.Y, options.Width, options.Height = bounds.X, bounds.Y, bounds.Width, bounds.Height
+	}
+	window := s.app.Window.NewWithOptions(options)
+	if maximised {
+		// Not through StartState: Wails maximises first and positions second, which leaves a
+		// maximised window pushed off the screen by the remembered offset. Maximising once the window
+		// is in place also makes its restore size the remembered one.
+		window.Maximise()
+	}
+	// A hook, because it runs before the window is destroyed. A listener runs after, when the window
+	// can no longer say where it was.
+	window.RegisterHook(events.Common.WindowClosing, func(*application.WindowEvent) { s.rememberPlacement(window) })
 	window.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) { s.onWindowClosing(window) })
 	s.window = window
+}
+
+// rememberPlacement records where the window is, for the one that replaces it. A maximised or
+// minimised window keeps the rectangle remembered before, which is the one to restore it to.
+func (s *Shell) rememberPlacement(window *application.WebviewWindow) {
+	maximised := window.IsMaximised()
+	var bounds *rect
+	if !maximised && !window.IsMinimised() {
+		if b := window.Bounds(); b.Width > 0 && b.Height > 0 {
+			bounds = &rect{X: b.X, Y: b.Y, Width: b.Width, Height: b.Height}
+		}
+	}
+
+	s.placementMu.Lock()
+	defer s.placementMu.Unlock()
+	s.savedMaximised = maximised
+	if bounds != nil {
+		s.savedBounds = bounds
+	}
+}
+
+// restoredPlacement returns where the next window goes: the last one's rectangle if it still lands
+// on a display, and whether to maximise it.
+func (s *Shell) restoredPlacement() (*rect, bool) {
+	s.placementMu.Lock()
+	saved, maximised := s.savedBounds, s.savedMaximised
+	s.placementMu.Unlock()
+
+	var workAreas []rect
+	for _, screen := range s.app.Screen.GetAll() {
+		area := screen.WorkArea
+		workAreas = append(workAreas, rect{X: area.X, Y: area.Y, Width: area.Width, Height: area.Height})
+	}
+	return restorableBounds(saved, workAreas), maximised
 }
 
 // onWindowClosing forgets the window. Wails destroys a window on close and tears down its WebView2
