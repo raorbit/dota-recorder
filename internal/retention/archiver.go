@@ -180,7 +180,11 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 	const active = 0
 	used := make([]int64, len(locations))
 	var queue []movable
+	current := a.sweeper.settings.Get()
 	for _, mv := range all {
+		if current.IsReadOnly(mv.videoPath) {
+			continue // another app's file: neither moved nor counted against a drive here
+		}
 		at := locationOf(mv.videoPath, locations)
 		if at < 0 {
 			continue // outside every configured drive, for example after the video folder changed

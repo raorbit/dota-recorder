@@ -215,9 +215,9 @@ func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResu
 		if protectedID != 0 && m.ID == protectedID {
 			continue
 		}
-		if !driveReachable(m.VideoPath) {
-			// An unplugged drive. Deleting would see the path as already gone and orphan an intact
-			// recording, and its bytes are out of the budget anyway.
+		if s.unmanaged(m.VideoPath) {
+			// An unplugged drive, where deleting would see the path as already gone and orphan an
+			// intact recording, or a read-only folder. Either way its bytes are out of the budget.
 			continue
 		}
 		freedBytes, ok, err := s.evictMatch(ctx, m, stored, &total)
@@ -243,7 +243,7 @@ func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResu
 		if total <= capBytes {
 			break
 		}
-		if !driveReachable(clip.VideoPath) {
+		if s.unmanaged(clip.VideoPath) {
 			continue
 		}
 		freedBytes, ok, err := s.evictClip(ctx, clip, stored, &total)
@@ -447,8 +447,9 @@ func (s *Sweeper) measureStoredBytes(ctx context.Context) (storedBytes, error) {
 		}
 		key := missKey("match", m.ID, m.VideoPath)
 		live[key] = struct{}{}
-		// An offline drive is neither presence nor a miss, so its entry is left alone.
-		if !driveReachable(m.VideoPath) {
+		// An offline drive is neither presence nor a miss, so its entry is left alone. Neither is a
+		// read-only folder: a file missing there is another app's business.
+		if s.unmanaged(m.VideoPath) {
 			continue
 		}
 		stat := s.statFileBytes(m.VideoPath, m.FileSizeBytes)
@@ -473,7 +474,7 @@ func (s *Sweeper) measureStoredBytes(ctx context.Context) (storedBytes, error) {
 		}
 		key := missKey("clip", clip.ID, clip.VideoPath)
 		live[key] = struct{}{}
-		if !driveReachable(clip.VideoPath) {
+		if s.unmanaged(clip.VideoPath) {
 			continue
 		}
 		stat := s.statFileBytes(clip.VideoPath, clip.FileSizeBytes)
@@ -585,6 +586,12 @@ func (s *Sweeper) statFileBytes(path string, dbSize *int64) fileStat {
 	return fileStat{bytes: fallback, ambiguous: true}
 }
 
+// unmanaged reports that a file is outside what a pass may count or touch: its drive isn't answering,
+// or it sits in a read-only folder, where it is another app's to keep or delete.
+func (s *Sweeper) unmanaged(path string) bool {
+	return !driveReachable(path) || s.settings.Get().IsReadOnly(path)
+}
+
 // deleteFileQuietly reports whether path is gone afterwards. A blank path counts as gone. A file
 // outside every storage root is refused and reported as still there, so its row stays visible.
 func (s *Sweeper) deleteFileQuietly(path string) bool {
@@ -595,8 +602,13 @@ func (s *Sweeper) deleteFileQuietly(path string) bool {
 		s.log.Warn("retention: could not delete an unparsable path during the sweep", "path", path)
 		return false
 	}
-	if !settings.IsUnder(path, s.settings.Get().Roots()) {
+	current := s.settings.Get()
+	if !settings.IsUnder(path, current.Roots()) {
 		s.log.Warn("retention: refusing to delete a file outside all storage roots", "path", path)
+		return false
+	}
+	if current.IsReadOnly(path) {
+		s.log.Warn("retention: refusing to delete a file in a read-only folder", "path", path)
 		return false
 	}
 	if err := os.Remove(path); err != nil {
