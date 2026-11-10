@@ -231,9 +231,14 @@ Recorder without touching it:
 | GSI cfg         | `gamestate_integration_dotarec.cfg` | `gamestate_integration_dotarec_go.cfg` |
 | NSIS GUID / dir | electron-builder's                  | its own                                |
 
-The two apps never open the same database file: a one-time import copies the 0.1.x database and
-settings at cut-over (recordings stay where they are, `video_path` is absolute). The videos folders
-differ because the orphan scan adopts any recording it finds in its own folders.
+The two apps never open the same database file. To try the Go app on a real library before
+cut-over, `tools/import-legacy` copies the 0.1.x database and the user's settings across as files
+(recordings stay where they are, `video_path` is absolute) and marks 0.1.x's folders read-only in
+the Go app's settings: it plays from them and never deletes, moves or budgets anything in them,
+because 0.1.x is still managing those files. At cut-over there is no import: the Go app takes over
+the 0.1.x data folder and opens its database in place. [M5-soak-and-cutover.md](M5-soak-and-cutover.md)
+has both procedures. The videos folders differ because the orphan scan adopts any recording it
+finds in its own folders.
 
 Two Game Capture hooks on one Dota conflict, so only one app may record a match. `dotarec.exe
 --dry-run` ingests GSI, runs the state machine and writes the journal without ever starting OBS, so
