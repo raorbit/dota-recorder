@@ -10,6 +10,8 @@ SetCompressor /SOLID lzma
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+; $StartedAsUpdate and $StartAppAfter, from the command line.
+!include "update-args.nsh"
 
 !define PRODUCT_NAME "Dota 2 Recorder (Go)"
 !define PRODUCT_EXE "dotarec.exe"
@@ -75,8 +77,9 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 ; add). It is non-fatal: if the user declines the prompt the install still completes, and
 ; obs-websocket's own password still protects the port.
 ;
-; The app's updater passes /S /UPDATE. The rule is keyed to the port rather than the install path,
-; so it stays valid across updates, and the "runas" verb would raise a UAC prompt even under /S.
+; An update skips this (update-args.nsh says how the installer knows it is one). The rule is keyed
+; to the port rather than the install path, so it stays valid across updates, and the "runas" verb
+; would raise a UAC prompt even under /S.
 !macro AddFirewallRule
   DetailPrint "Scoping the OBS control port (${OBS_WS_PORT}) to loopback (may prompt for administrator)..."
   ExecShellWait "runas" "cmd.exe" '/c netsh advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT} & netsh advfirewall firewall add rule name="${FIREWALL_RULE}" dir=in action=block protocol=TCP localport=${OBS_WS_PORT}' SW_HIDE
@@ -160,14 +163,13 @@ Section "Install"
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
 
-  ${GetParameters} $R0
-  ClearErrors
-  ${GetOptions} $R0 "/UPDATE" $R1
-  ${If} ${Errors}
+  !insertmacro ReadUpdateArgs
+  ${If} $StartedAsUpdate != 1
     !insertmacro AddFirewallRule
-  ${Else}
-    ; The app started this as an update of itself and has quit. Bring the new version back. Whether it
-    ; opens its window or stays in the tray is the app's call (internal/update/relaunch.go).
+  ${EndIf}
+  ${If} $StartAppAfter == 1
+    ; A running app started this to replace itself and has quit. Bring the new version back. Whether
+    ; it opens its window or stays in the tray is the app's call (internal/update/relaunch.go).
     Exec '"$INSTDIR\${PRODUCT_EXE}"'
   ${EndIf}
 SectionEnd
