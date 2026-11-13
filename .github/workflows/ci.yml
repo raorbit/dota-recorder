@@ -49,9 +49,17 @@ jobs:
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
+      # build/windows compiles a small NSIS probe to test how the installer reads its command line.
+      - name: Install NSIS
+        shell: bash
+        run: |
+          choco install nsis --no-progress --yes
+          echo "C:/Program Files (x86)/NSIS" >> "$GITHUB_PATH"
+
       # The product is cgo-free. The race detector is the one thing that needs cgo, and the runner
-      # has gcc for it.
+      # has gcc for it. Without DOTAREC_REQUIRE_NSIS the probe test skips when makensis is missing.
       - name: go test -race
         env:
           CGO_ENABLED: '1'
+          DOTAREC_REQUIRE_NSIS: '1'
         run: go test -race ./...
