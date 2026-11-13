@@ -76,7 +76,7 @@ task dev       # Vite dev server + the app, with hot reload
 task test      # go vet, go test (-race with gcc) + the frontend typecheck, vitest and eslint
 task build     # bin/dotarec.exe with the frontend embedded
 task package   # the NSIS installer under bin/
-task release   # task package, then bin/checksums.txt and the release checks
+task release   # task package, then bin/checksums.txt, bin/latest.yml and the release checks
 ```
 
 `task dev` and `task build:debug` open a WebView2 debugging port on 9333. After `task build`,
@@ -90,13 +90,17 @@ carry `Dota-2-Recorder-Go-Setup-X.Y.Z.exe` and a `checksums.txt` holding its SHA
 missing either shows every installed copy an update error, so `tools/release` checks them before
 anything is published.
 
+A release also carries a `latest.yml`. This app never reads it. It is what the electron-updater inside
+0.1.x reads, so that once a final 0.1.x release points its feed here, those installs update into this
+app ([docs/M5-soak-and-cutover.md](docs/M5-soak-and-cutover.md)). Until then nothing reads it.
+
 1. Bump the version in `frontend/package.json`. The same version also sits in
    `frontend/package-lock.json` (twice) and `build/windows/info.json` (four times, the exe's file
    properties); the release check fails if any of them disagree.
 2. Merge, then tag the merged commit on main and push the tag: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. The `package` workflow builds the installer, writes `checksums.txt`, verifies both against the
-   tag, and creates a **draft** release with the two files attached.
-4. Check the draft (notes, assets, ideally install it), then publish it. The updater ignores drafts,
+3. The `package` workflow builds the installer, writes `checksums.txt` and `latest.yml`, verifies all
+   three against the tag, and creates a **draft** release with them attached.
+4. Check the draft (notes, assets, ideally install it), then publish it. Both updaters ignore drafts,
    so nothing reaches installed copies before that.
 
 Locally, `task fetch` then `task release` does the same build and checks, and prints the `gh release

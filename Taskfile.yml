@@ -113,18 +113,18 @@ tasks:
       - makensis -V2 -DVERSION={{.VERSION}} build/windows/installer.nsi
 
   release:checksums:
-    desc: Write bin/checksums.txt for this version's installer
+    desc: Write bin/checksums.txt and bin/latest.yml for this version's installer
     cmds:
       - go run ./tools/release checksums
 
   # Extra flags pass through: `task release:verify -- -latest 0.2.0` also checks the version is newer.
   release:verify:
-    desc: Check the installer and checksums.txt are what the updater needs, and print the gh command
+    desc: Check the installer, checksums.txt and latest.yml are what the updaters need, and print the gh command
     cmds:
       - go run ./tools/release verify {{.CLI_ARGS}}
 
   release:
-    desc: Build the installer, write its checksums and verify them (run `task fetch` first)
+    desc: Build the installer, write checksums.txt and latest.yml and verify them (run `task fetch` first)
     cmds:
       - task: package
       - task: release:checksums
