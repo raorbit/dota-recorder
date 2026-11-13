@@ -4,9 +4,10 @@
 //	go run ./tools/release checksums [-dir bin]
 //	go run ./tools/release verify [-dir bin] [-tag vX.Y.Z] [-latest X.Y.Z] [-allow-small]
 //
-// checksums writes checksums.txt for this version's installer. verify lists every problem it finds
-// and, when there are none, prints the gh command that publishes the release. It never calls gh or
-// the network: the caller passes the pushed tag and the latest published version.
+// checksums writes the two files a release carries beside this version's installer: checksums.txt for
+// this app's updater, and latest.yml for the electron-updater inside 0.1.x. verify lists every problem
+// it finds and, when there are none, prints the gh command that publishes the release. It never calls
+// gh or the network: the caller passes the pushed tag and the latest published version.
 package main
 
 import (
@@ -15,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/raorbit/dota-recorder-go/tools/internal/fetch"
 )
@@ -50,11 +52,16 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		path, err := writeChecksums(resolve(root, *dir), version)
+		sums, err := writeChecksums(resolve(root, *dir), version)
 		if err != nil {
 			return err
 		}
-		fmt.Println("Wrote", path)
+		fmt.Println("Wrote", sums)
+		yml, err := writeLatestYML(resolve(root, *dir), version, time.Now())
+		if err != nil {
+			return err
+		}
+		fmt.Println("Wrote", yml)
 		return nil
 
 	case "verify":
