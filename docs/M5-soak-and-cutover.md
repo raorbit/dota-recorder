@@ -42,9 +42,12 @@ Do them in this order: each one is cheaper than the next and catches what would 
    brings it back in the tray after signing out and in, and the uninstaller leaves the library and
    removes the rest.
 4. **An update from a staged release.** Publish a real release, install it, then publish a newer
-   one (section 5 says how to keep this from reaching anyone else). Pass: the app finds it,
-   downloads and verifies it, "Restart to update" installs it and the app comes back; then again
-   unattended, idle in the tray, and the app comes back in the tray.
+   one. That reaches nobody else: the only copies of this app are the ones installed for these
+   checks, and 0.1.x reads the other repository's releases. It does need this repository public
+   first (see the decisions at the end). The updater asks GitHub without signing in, a private
+   repository answers 404, and the app takes that for "no release yet" and reports it is up to
+   date. Pass: the app finds it, downloads and verifies it, "Restart to update" installs it and the
+   app comes back; then again unattended, idle in the tray, and the app comes back in the tray.
 5. **A week of real matches** (the soak, next section).
 
 ## 3. The soak
@@ -114,7 +117,8 @@ update that leaves the app not running.
 
 One deliberate step, after the soak. The Go app takes over the original identity, so existing
 installs become the Go app through the updater they already run and keep their library in place.
-None of this is built yet, on purpose: it changes what the installed 0.1.x on real machines does.
+Almost none of this is built yet, on purpose: it changes what the installed 0.1.x on real machines
+does. The exception is the two parts of step 5 that do nothing until a 0.1.x release points here.
 
 ### Identity: every place it is written
 
@@ -130,7 +134,7 @@ None of this is built yet, on purpose: it changes what the installed 0.1.x on re
 | obs-websocket port      | 4467                                                             | 4466                                | `internal/settings` (`ManagedOBSPort`), `installer.nsi` (firewall rule)                                            |
 | GSI cfg                 | `gamestate_integration_dotarec_go.cfg`, block `dota-recorder-go` | the 0.1.x file and block            | `internal/setup`                                                                                                   |
 | Install folder and GUID | `Programs\dota-recorder-go`, its own GUID                        | the 0.1.x ones                      | `installer.nsi`                                                                                                    |
-| Installer name          | `Dota-2-Recorder-Go-Setup-X.Y.Z.exe`                             | to be decided with the feed (below) | `installer.nsi`, `internal/update` (a test ties the two together)                                                  |
+| Installer name          | `Dota-2-Recorder-Go-Setup-X.Y.Z.exe`                             | any name: `latest.yml` carries it   | `installer.nsi`, `internal/update` (a test ties the two together)                                                  |
 | Window class            | `DotarecGoWindow`                                                | any                                 | `internal/shell`, `scripts/spike-gate.ps1`                                                                         |
 
 The ports, the data folder and the product name are constants read in a dozen places. Changing
@@ -143,8 +147,17 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 2. **Switch the identity** per the table.
 3. **Adopt the library in place.** With the data folder switched, the Go app opens the real
    `%APPDATA%\dota-recorder` database and `settings.json` directly. That is what the schema and
-   settings compatibility was kept for, and it needs no import. `app-prefs.json` has the same name
-   and keys in both apps. Things to handle on that first launch:
+   settings compatibility was kept for, and it needs no import. Things to handle on that first
+   launch:
+   - 0.1.x does not keep `app-prefs.json` (launch at sign-in, auto-update) beside `settings.json`.
+     It is in Electron's own folder, `%APPDATA%\@dota-recorder\app`, and so is the `relaunch-hidden`
+     marker an unattended install leaves. Both have the same name and content in the two apps, but
+     this app looks for them in its data folder. So when it has no `app-prefs.json` of its own, copy
+     0.1.x's across, and honour a fresh marker from that folder. Without the first, anyone with
+     launch at sign-in turned on loses it without being told, because step 4 removes Electron's
+     sign-in entry and this app's default is off, and then no match is recorded until they notice.
+     Without the second, a hand-over that happened unattended opens the window on whatever the
+     user is doing;
    - the settings carry 0.1.x's OBS password and port: rewrite the OBS config for the Go app's OBS;
    - the settings may carry `readOnlyDirs` from a soak import in the *other* data folder: they
      don't, because that folder is abandoned, but a user who soaked should not have their real
@@ -154,17 +167,40 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 4. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
    `QuietUninstallString` from the registry), removes the extra `_go` GSI cfg from Dota's folder,
    removes 0.1.x's sign-in entry, and installs into the original location. Electron's login item
-   and this app's `Run` value have different names; remove the old one.
+   and this app's `Run` value have different names; remove the old one. Two things about the
+   order. electron-updater starts the installer first and quits 0.1.x after, so wait for
+   `Dota 2 Recorder.exe` to go before running its uninstaller, the way `StopRunningApp` waits for
+   this app's exe. And pass that uninstaller `--updated` with `/S`: its firewall hook
+   (`build-resources/installer.nsh` in the 0.1.x repository) is skipped then, so there is no UAC
+   prompt, and the rule it would have removed is the one this app wants, the same name and port
+   once the identity is switched. Check what else it skips under `--updated`; as far as I know the
+   shortcuts stay, and the installer has to remove those itself.
 5. **Point existing installs at the new releases.** Ship a final 0.1.x release whose update feed is
-   this repository. 0.1.x updates through electron-updater, which reads a `latest.yml` (version,
-   file name, SHA-512, size) from the release, not `checksums.txt`. So for at least that one
-   hand-over release, a release here must also carry a `latest.yml` describing the Go installer,
-   and the installer name must be the one that file names. `tools/release` does not write
-   `latest.yml` yet; it needs to, and the verifier needs to check it, before this step.
-   electron-updater also starts the installer with its own arguments (as far as I know `--updated`,
-   `/S` and `--force-run`, never this app's `/UPDATE`), so the installer has to treat those the way
-   it treats `/UPDATE`: no firewall prompt, and start the app afterwards. Confirm the arguments
-   against the electron-updater version 0.1.20 ships before relying on this.
+   this repository: `publish.repo` in its `electron-builder.yml`, which becomes `app-update.yml` in
+   the install. From then on the electron-updater inside it reads this repository's latest release.
+   What that takes, read from the source of electron-updater 6.8.9, the version 0.1.20's lockfile
+   pins:
+   - **The repository public.** It reads `releases.atom`, `releases/latest` and
+     `releases/download/<tag>/latest.yml` from github.com without signing in.
+   - **A `latest.yml` on the latest release**, naming the installer, its size and its SHA-512 in
+     base64. `task release:checksums` writes it, `task release:verify` checks it against the
+     installer, and the `package` workflow attaches it. Every release needs one, not only the first:
+     an install that comes online months later is given whichever release is the latest by then.
+   - **A version above every 0.1.x**, which 0.2.0 is.
+   - **No signature and no blockmap.** It checks a signature only when `app-update.yml` names a
+     publisher, and 0.1.20's doesn't. It asks for `<installer>.blockmap` first, logs an error when
+     there is none, and downloads the whole installer.
+   - **An installer that takes its arguments.** 0.1.x installs with `quitAndInstall(true, true)`,
+     which runs `<installer> --updated /S --force-run`, never this app's `/UPDATE`. The installer
+     treats `--updated` as it treats `/UPDATE` (no firewall prompt) and starts the app for
+     `--force-run` (`build/windows/update-args.nsh`).
+
+   The `latest.yml` and the installer's arguments are built, because they change nothing until a
+   0.1.x release points here. A `latest.yml` the tool wrote for the one installer built so far went
+   through electron-updater's own parsing and file resolution and came out as the right download
+   address with a matching hash and size, and the argument handling is tested by compiling it into
+   a small NSIS program and running that with each command line. Neither has had the real thing: a
+   0.1.x install updating itself from a published release. That is step 6.
 6. **Verify on a machine that has 0.1.20 installed with a real library**: it updates itself to the
    Go build, the library is all there, the next match records, and the old install is gone.
 7. **Retire.** Archive `dota-recorder` with a README pointer. Rename the repositories later if the
@@ -172,6 +208,10 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 
 ### Decisions still open
 
+- **Making the repository public.** It is private, and both updaters ask GitHub without signing
+  in. Check 4 can't pass until it is public, and step 5 would leave every 0.1.x install with an
+  update error. The 0.1.x repository this one was cloned from is already public, so what going
+  public adds is the Go code and these pull requests.
 - **Code signing.** The plan accepted the SmartScreen click-through for now and signing before a
   public launch. An unsigned Go exe is flagged more often than an unsigned Electron one, and the
   hand-over in step 5 runs an unsigned installer through electron-updater. Worth deciding before

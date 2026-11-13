@@ -179,7 +179,8 @@ those are methods on `shell.Host`, bound by Wails behind the same `window.dotare
 | `InstallUpdateNow`                     | runs the staged installer and quits, never during a match               |
 | `OpenReleaseNotes`                     | the release page, with the URL built here from a version                |
 
-The two preferences live in `app-prefs.json` beside `settings.json`, as in 0.1.x. Only a copy the
+The two preferences live in `app-prefs.json` beside `settings.json`. 0.1.x kept a file of the same
+name and keys, but in Electron's own folder, `%APPDATA%\@dota-recorder\app`. Only a copy the
 installer put on the machine acts on them. A build run from a source tree keeps them but neither
 registers itself at sign-in nor updates itself: the first would point Windows at a build folder,
 and the second would install over the real app from one. A release version doesn't tell the two
@@ -206,6 +207,11 @@ exe.
 
 `tools/release` checks a release before it is published, using the updater's own checksum parser,
 so a release the updater would choke on can't be uploaded by mistake.
+
+A release also carries a `latest.yml`, which this updater never reads. It is for the electron-updater
+inside 0.1.x, so that those installs can update into this app once a 0.1.x release points its feed
+here. That updater starts the installer as `--updated /S --force-run`, which the installer handles
+as it handles `/S /UPDATE` (`build/windows/update-args.nsh`). The cut-over runbook has the rest.
 
 ## Security model (unchanged in scope)
 
