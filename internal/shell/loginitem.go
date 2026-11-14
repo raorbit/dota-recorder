@@ -17,16 +17,23 @@ type runKey interface {
 }
 
 // loginCommand is what Windows runs at sign-in. The flag starts the app in the tray, so signing in
-// doesn't put a window on the screen.
-func loginCommand(exe string) string {
-	return `"` + exe + `" ` + HiddenFlag
+// doesn't put a window on the screen. A dry run signs in as a dry run: the entry is rewritten at every
+// launch, so it always starts the app the way it last ran, and a dry run must not come back after a
+// restart as a run that records beside 0.1.x.
+func (s *Shell) loginCommand(exe string) string {
+	command := `"` + exe + `" ` + HiddenFlag
+	if s.dryRun {
+		command += " " + DryRunFlag
+	}
+	return command
 }
 
-// applyLoginItem makes the Run key match the preference. It runs on every launch as well as on a
-// change, so an entry that has drifted, or that points at an older install path, is put right.
-func applyLoginItem(key runKey, name, exe string, enabled bool) error {
+// applyLoginItem makes the Run key match the preference, with command as the entry. It runs on every
+// launch as well as on a change, so an entry that has drifted, or that points at an older install
+// path or the other mode, is put right.
+func applyLoginItem(key runKey, name, command string, enabled bool) error {
 	if enabled {
-		if err := key.Set(name, loginCommand(exe)); err != nil {
+		if err := key.Set(name, command); err != nil {
 			return fmt.Errorf("register the app to start at sign-in: %w", err)
 		}
 		return nil
