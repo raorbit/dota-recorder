@@ -609,7 +609,8 @@ func (s *Sweeper) unmanaged(path string) bool {
 }
 
 // deleteFileQuietly reports whether path is gone afterwards. A blank path counts as gone. A file
-// outside every storage root is refused and reported as still there, so its row stays visible.
+// outside every storage root is refused and reported as still there, so its row stays visible. So is
+// a file the unlink failed on.
 func (s *Sweeper) deleteFileQuietly(path string) bool {
 	if strings.TrimSpace(path) == "" {
 		return true
@@ -636,8 +637,13 @@ func (s *Sweeper) deleteFileQuietly(path string) bool {
 	} else {
 		s.log.Debug("retention: deleted", "path", path)
 	}
-	_, err := os.Stat(path)
-	return errors.Is(err, fs.ErrNotExist)
+	// Once the unlink has succeeded the file is gone unless a stat proves it's still there, as 0.1.x's
+	// !Files.exists read it. A delete stays pending while another handle has the file open, an
+	// antivirus scan or a thumbnail handler, and on a volume without POSIX deletes, such as exFAT, the
+	// file fails to stat with access denied until that handle closes and it vanishes. Read as still
+	// there, its row would be restored and one more recording evicted that the budget never needed.
+	_, err := s.fileSize(path)
+	return err != nil
 }
 
 func emptyResult(total, capBytes int64) SweepResult {
