@@ -2,6 +2,9 @@ package shell
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/raorbit/dota-recorder-go/internal/update"
@@ -81,5 +84,28 @@ func TestAnUnattendedInstallNeedsTheAppIdleInTheTrayWithOBSUnwanted(t *testing.T
 	quitting.quitting.Store(true)
 	if quitting.IdleForInstall(idle, true) || quitting.IdleInTray() {
 		t.Fatal("installed while the app was already quitting")
+	}
+}
+
+// A dry run that updated itself would come back as a normal run that records, so it never installs,
+// and the update controls say why rather than claiming there is nothing new.
+func TestADryRunNeverUpdatesAndSaysSo(t *testing.T) {
+	dryRun := &Shell{dryRun: true}
+	installer := filepath.Join(t.TempDir(), "Dota-2-Recorder-Go-Setup-9.9.9.exe")
+	if err := os.WriteFile(installer, []byte("not run"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := dryRun.InstallUpdate(installer); err == nil || !strings.Contains(err.Error(), "dry run") {
+		t.Fatalf("a dry run went ahead with an install: err = %v", err)
+	}
+
+	host := &Host{shell: dryRun}
+	for name, state := range map[string]UpdateState{"the state": host.GetUpdateState(), "a check": host.CheckForUpdates()} {
+		if state.Status != string(update.StatusError) || !strings.Contains(state.Error, DryRunFlag) {
+			t.Errorf("%s in a dry run reads %+v, which doesn't say a dry run never updates", name, state)
+		}
+	}
+	if normal := (&Host{shell: &Shell{}}).GetUpdateState(); normal.Status != string(update.StatusIdle) {
+		t.Errorf("a build without an updater that isn't a dry run reads %+v", normal)
 	}
 }

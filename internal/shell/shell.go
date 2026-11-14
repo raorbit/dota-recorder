@@ -24,6 +24,10 @@ import (
 // HiddenFlag starts the app in the tray with no window. The launch-at-login entry passes it.
 const HiddenFlag = "--hidden"
 
+// DryRunFlag ingests GSI and journals matches without ever starting OBS, so the app can watch matches
+// that the installed 0.1.x is recording.
+const DryRunFlag = "--dry-run"
+
 // windowClass names the app's Win32 windows. scripts/spike-gate.ps1 finds the tray by it.
 const windowClass = "DotarecGoWindow"
 
@@ -45,6 +49,8 @@ var debugBrowserArgs string
 type Config struct {
 	// Hidden starts in the tray without opening the window.
 	Hidden bool
+	// DryRun is set when the recorder only watches matches (DryRunFlag).
+	DryRun bool
 	// BridgeToken is handed to the renderer through the Host binding.
 	BridgeToken string
 	// Assets is the built frontend.
@@ -71,6 +77,7 @@ type Shell struct {
 	notifier *notifications.NotificationService
 	icon     []byte
 	hidden   bool
+	dryRun   bool
 	log      *slog.Logger
 	status   func() (StatusReading, bool)
 	prefs    *update.Prefs
@@ -98,6 +105,7 @@ func New(cfg Config) *Shell {
 		notifier: notifications.New(),
 		icon:     cfg.Icon,
 		hidden:   cfg.Hidden,
+		dryRun:   cfg.DryRun,
 		log:      cfg.Logger,
 		status:   cfg.Status,
 		prefs:    cfg.Prefs,
@@ -157,6 +165,11 @@ func endSessionCancelled(msg uint32, wParam uintptr) bool {
 	return msg == wmEndSession && wParam == 0
 }
 
+// DryRun reports whether the recorder only watches matches.
+func (s *Shell) DryRun() bool {
+	return s.dryRun
+}
+
 // StartHidden keeps the window closed at launch, as the --hidden flag does. Call it before Run.
 func (s *Shell) StartHidden() {
 	s.hidden = true
@@ -199,10 +212,24 @@ func (s *Shell) onStarted(*application.ApplicationEvent) {
 // creating a window keeps the UI thread pumping those messages, so a burst of launches leaves each
 // side waiting on the other: no window, a dead tray, and every later launch hung.
 func (s *Shell) onSecondInstance(data application.SecondInstanceData) {
+	if dryRunRefused(data.Args, s.dryRun) {
+		// The launch exits either way, so the user would otherwise believe a dry run had started.
+		s.log.Warn("shell: a launch asked for a dry run, but the app already running records")
+		go s.toast(dryRunToastID, "Already running and recording", appinfo.ProductName+" is already running and records matches itself, so it didn't start a dry run. Quit it from the tray first.")
+	}
 	if slices.Contains(data.Args, HiddenFlag) {
 		return
 	}
 	go s.OpenWindow()
+}
+
+// dryRunToastID is the toast saying a dry-run launch was turned away.
+const dryRunToastID = "dry-run-refused"
+
+// dryRunRefused reports a later launch asking for a dry run while this app records. It can't become
+// one without quitting, and it must not quietly carry on as if it had.
+func dryRunRefused(args []string, dryRun bool) bool {
+	return !dryRun && slices.Contains(args, DryRunFlag)
 }
 
 // OpenWindow brings the window to the front, creating it if none exists. Call it off the UI thread.

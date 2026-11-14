@@ -56,6 +56,14 @@ func toUpdateState(state update.State) UpdateState {
 	return out
 }
 
+// dryRunUpdateState is what the update controls show in a dry run, which has no updater. An update
+// would come back as a normal run that records, and without OBS a dry run can't tell an open Dota
+// from a closed one, so its unattended install could land in the middle of a session.
+var dryRunUpdateState = UpdateState{
+	Status: string(update.StatusError),
+	Error:  "A dry run doesn't update itself. Quit it from the tray and start the app without " + DryRunFlag + " to update.",
+}
+
 // SetUpdater hands the shell the updater. Until it has one, as in a development build that can't
 // update itself, the window's update controls answer that nothing is going on.
 func (s *Shell) SetUpdater(updater Updater) {
@@ -80,6 +88,10 @@ func (s *Shell) EmitUpdateState(state update.State) {
 // updater only calls it with nothing recording. The installer runs silently, skips the firewall step
 // that would raise a UAC prompt, waits for this process to go, and starts the new version.
 func (s *Shell) InstallUpdate(installer string) error {
+	// main gives a dry run no updater. This holds the line should one ever be wired in.
+	if s.dryRun {
+		return fmt.Errorf("a dry run doesn't update itself")
+	}
 	if s.quitting.Load() {
 		return fmt.Errorf("the app is already quitting")
 	}

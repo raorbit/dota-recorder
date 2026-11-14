@@ -61,3 +61,24 @@ func TestOnlyACancelledEndOfSessionIsHeldBackFromWails(t *testing.T) {
 		t.Error("a real shutdown never reached Wails, which is what quits the app cleanly")
 	}
 }
+
+// A later launch can't turn a running app into a dry run, so asking for one is answered, not folded in.
+func TestADryRunLaunchIntoARecordingAppIsTurnedAway(t *testing.T) {
+	cases := []struct {
+		name   string
+		args   []string
+		dryRun bool
+		want   bool
+	}{
+		{"a dry run asked of an app that records", []string{DryRunFlag}, false, true},
+		{"the same, hidden", []string{HiddenFlag, DryRunFlag}, false, true},
+		{"a dry run asked of a dry run", []string{DryRunFlag}, true, false},
+		{"a plain launch", nil, false, false},
+		{"a plain launch into a dry run", []string{HiddenFlag}, true, false},
+	}
+	for _, c := range cases {
+		if got := dryRunRefused(c.args, c.dryRun); got != c.want {
+			t.Errorf("%s: turned away = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

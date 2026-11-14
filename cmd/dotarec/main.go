@@ -26,10 +26,6 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/update"
 )
 
-// dryRunFlag ingests GSI and journals matches without ever starting OBS, so the app can watch matches
-// that the installed 0.1.x is recording.
-const dryRunFlag = "--dry-run"
-
 func main() {
 	os.Exit(run())
 }
@@ -94,6 +90,7 @@ func serve(logger, wailsLogger *slog.Logger) error {
 	})
 	app := shell.New(shell.Config{
 		Hidden:         slices.Contains(os.Args[1:], shell.HiddenFlag),
+		DryRun:         options.DryRun,
 		BridgeToken:    token,
 		Assets:         frontend.Assets(),
 		Icon:           build.Icon,
@@ -165,7 +162,7 @@ func recorderOptions(logger *slog.Logger) (core.Options, error) {
 		GSIPort:         appinfo.GSIPort,
 		SteamRegistry:   setup.WindowsRegistry{},
 		ProgramFilesX86: os.Getenv("ProgramFiles(x86)"),
-		DryRun:          slices.Contains(os.Args[1:], dryRunFlag),
+		DryRun:          slices.Contains(os.Args[1:], shell.DryRunFlag),
 		BridgeOrigins:   bridge.DefaultOrigins,
 		Version:         appinfo.Version,
 		Logger:          logger,
