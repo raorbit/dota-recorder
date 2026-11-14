@@ -20,6 +20,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/raorbit/dota-recorder-go/internal/obs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
@@ -32,6 +33,10 @@ const TokenHeader = "X-Dotarec-Token"
 // tokenParam carries the token where a header can't be set: the WebSocket handshake and <video> or
 // <img> sources.
 const tokenParam = "token"
+
+// maxLoggedRequestBytes bounds how much of a refused request's origin or path reaches the log. Both
+// are whatever the sender chose, and the sender may be any page open in the user's browser.
+const maxLoggedRequestBytes = 200
 
 // DefaultOrigins are the two origins the Wails window can have on Windows: the embedded build, and
 // `task dev`, where Wails keeps the same host but adds the Vite dev server's port.
@@ -168,7 +173,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// decides it below.
 	if origin := r.Header.Get("Origin"); origin != "" {
 		if _, ok := s.origins[origin]; !ok {
-			s.log.Warn("bridge: rejected a request from a disallowed origin", "origin", origin, "path", r.URL.Path)
+			// Debug, and clipped: a page can send these in a loop with no token, and at warn level
+			// a megabyte path each time would rotate the size-capped log, and with it whatever
+			// explains a lost recording, out within a second.
+			s.log.Debug("bridge: rejected a request from a disallowed origin",
+				"origin", clipForLog(origin), "path", clipForLog(r.URL.Path))
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
 		}
@@ -188,6 +197,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mux.ServeHTTP(w, r)
+}
+
+// clipForLog cuts an untrusted value to maxLoggedRequestBytes, on a rune boundary.
+func clipForLog(value string) string {
+	if len(value) <= maxLoggedRequestBytes {
+		return value
+	}
+	cut := maxLoggedRequestBytes
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return value[:cut] + "..."
 }
 
 func (s *Server) authenticated(r *http.Request) bool {

@@ -1,10 +1,12 @@
 package bridge
 
 import (
+	"bytes"
 	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/raorbit/dota-recorder-go/internal/store"
@@ -151,6 +153,30 @@ func TestDisallowedOriginIsRefusedEvenWithTheToken(t *testing.T) {
 	}
 	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "" {
 		t.Fatalf("a disallowed origin got Access-Control-Allow-Origin: %q", got)
+	}
+}
+
+func TestADisallowedOriginCannotFloodTheLog(t *testing.T) {
+	// Any page in the user's browser can send this in a loop, with no token.
+	hugePath := "/" + strings.Repeat("a", 1<<20)
+	headers := map[string]string{"Origin": "https://evil.example/" + strings.Repeat("b", 1<<16)}
+	logged := func(level slog.Level) string {
+		var buffer bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buffer, &slog.HandlerOptions{Level: level}))
+		s := newFixture(t, func(o *Options) { o.Logger = logger }).server
+		if rec := request(t, s, http.MethodPost, hugePath, headers); rec.Code != http.StatusForbidden {
+			t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
+		}
+		return buffer.String()
+	}
+
+	// The app logs at info, where a refusal writes nothing.
+	if got := logged(slog.LevelInfo); got != "" {
+		t.Fatalf("at info level the refusal logged %d bytes", len(got))
+	}
+	got := logged(slog.LevelDebug)
+	if !strings.Contains(got, "disallowed origin") || len(got) > 1024 {
+		t.Fatalf("at debug level the refusal logged %d bytes: %.300q", len(got), got)
 	}
 }
 
