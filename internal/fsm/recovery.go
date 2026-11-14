@@ -542,10 +542,12 @@ func recoverArchivedThumb(archiveDir, prefix, fallback string) string {
 	if err != nil {
 		return fallback
 	}
-	// ReadDir sorts by name, so a same-owner multiple match resolves deterministically.
+	// ReadDir sorts by name, so a same-owner multiple match resolves deterministically. A ".partial" is
+	// the archiver's copy still in flight, cut short if the app died mid-copy, so it is never the thumb.
 	for _, entry := range entries {
 		path := filepath.Join(thumbs, entry.Name())
-		if strings.HasPrefix(entry.Name(), prefix) && isRegularFile(path) {
+		if strings.HasPrefix(entry.Name(), prefix) && !strings.HasSuffix(entry.Name(), ".partial") &&
+			isRegularFile(path) {
 			return path
 		}
 	}
