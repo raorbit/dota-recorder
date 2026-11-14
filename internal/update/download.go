@@ -11,19 +11,28 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // partialSuffix marks a download still in flight, so a half-written file is never mistaken for an
 // installer.
 const partialSuffix = ".part"
 
+// defaultStallTimeout is how long a download may go without a single byte arriving.
+const defaultStallTimeout = time.Minute
+
 // errChecksumMismatch means the bytes on disk aren't the ones the release's checksums.txt names.
 var errChecksumMismatch = errors.New("checksum mismatch")
+
+// errStalled means the download stopped delivering bytes and was given up.
+var errStalled = errors.New("the download stalled")
 
 // downloader streams installers into one directory.
 type downloader struct {
 	client *http.Client
 	dir    string
+	// stallTimeout defaults to defaultStallTimeout. Tests shorten it.
+	stallTimeout time.Duration
 }
 
 // fetch puts rel's installer in the download directory and returns its path. An installer already
@@ -58,7 +67,29 @@ func (d *downloader) fetch(ctx context.Context, rel *release, progress func(perc
 }
 
 func (d *downloader) stream(ctx context.Context, rel *release, partial string, progress func(int)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.InstallerURL, nil)
+	// A connection that stays open but delivers nothing, as a proxy or a web shield can leave one,
+	// would hold io.Copy forever, and the updater checks nothing while a download is in flight. So the
+	// request is given up once no byte has arrived for the stall timeout. Every read that brings bytes
+	// puts that off again, so a slow line still finishes.
+	stall := d.stallTimeout
+	if stall <= 0 {
+		stall = defaultStallTimeout
+	}
+	transfer, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	watchdog := time.AfterFunc(stall, func() { cancel(errStalled) })
+	defer watchdog.Stop()
+	failed := func(err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(context.Cause(transfer), errStalled) {
+			return fmt.Errorf("download the installer: %w after %s without data", errStalled, stall)
+		}
+		return fmt.Errorf("download the installer: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(transfer, http.MethodGet, rel.InstallerURL, nil)
 	if err != nil {
 		return fmt.Errorf("download the installer: %w", err)
 	}
@@ -66,7 +97,7 @@ func (d *downloader) stream(ctx context.Context, rel *release, partial string, p
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("download the installer: %w", err)
+		return failed(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -83,13 +114,11 @@ func (d *downloader) stream(ctx context.Context, rel *release, partial string, p
 	}
 	hash := sha256.New()
 	counter := &progressWriter{total: total, report: progress, last: -1}
-	_, copyErr := io.Copy(io.MultiWriter(file, hash, counter), resp.Body)
+	body := &stallReader{body: resp.Body, watchdog: watchdog, stall: stall}
+	_, copyErr := io.Copy(io.MultiWriter(file, hash, counter), body)
 	closeErr := file.Close()
 	if copyErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return fmt.Errorf("download the installer: %w", copyErr)
+		return failed(copyErr)
 	}
 	if closeErr != nil {
 		return fmt.Errorf("write the installer file: %w", closeErr)
@@ -134,6 +163,21 @@ func verifyFile(path, want string) error {
 		return fmt.Errorf("%s: %w", filepath.Base(path), errChecksumMismatch)
 	}
 	return nil
+}
+
+// stallReader puts the stall watchdog off each time bytes arrive.
+type stallReader struct {
+	body     io.Reader
+	watchdog *time.Timer
+	stall    time.Duration
+}
+
+func (s *stallReader) Read(p []byte) (int, error) {
+	n, err := s.body.Read(p)
+	if n > 0 {
+		s.watchdog.Reset(s.stall)
+	}
+	return n, err
 }
 
 // progressWriter turns byte counts into whole-percent reports, one per change.
