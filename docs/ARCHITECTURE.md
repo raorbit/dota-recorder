@@ -250,10 +250,11 @@ The two apps never open the same database file. To try the Go app on a real libr
 cut-over, `tools/import-legacy` copies the 0.1.x database and the user's settings across as files
 (recordings stay where they are, `video_path` is absolute) and marks 0.1.x's folders read-only in
 the Go app's settings: it plays from them and never deletes, moves or budgets anything in them,
-because 0.1.x is still managing those files. At cut-over there is no import: the Go app takes over
-the 0.1.x data folder and opens its database in place. [M5-soak-and-cutover.md](M5-soak-and-cutover.md)
-has both procedures. The videos folders differ because the orphan scan adopts any recording it
-finds in its own folders.
+because 0.1.x is still managing those files. At cut-over nothing is imported:
+`tools/import-legacy -merge-back` first adds what the Go app recorded, cut and starred during the
+soak to the 0.1.x library, and the Go app then takes over the 0.1.x data folder and opens its
+database in place. [M5-soak-and-cutover.md](M5-soak-and-cutover.md) has both procedures. The
+videos folders differ because the orphan scan adopts any recording it finds in its own folders.
 
 Two Game Capture hooks on one Dota conflict, so only one app may record a match. `dotarec.exe
 --dry-run` ingests GSI, runs the state machine and writes the journal without ever starting OBS, so
