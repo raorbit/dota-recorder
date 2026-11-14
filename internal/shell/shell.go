@@ -171,11 +171,15 @@ func (s *Shell) onStarted(*application.ApplicationEvent) {
 	time.AfterFunc(startupSettleDelay, s.releaseMemoryIfIdle)
 }
 
+// onSecondInstance runs on Wails' single listener goroutine, which must never wait on the UI thread.
+// The next launch's message lands on the UI thread and waits there for the listener to take it, and
+// creating a window keeps the UI thread pumping those messages, so a burst of launches leaves each
+// side waiting on the other: no window, a dead tray, and every later launch hung.
 func (s *Shell) onSecondInstance(data application.SecondInstanceData) {
 	if slices.Contains(data.Args, HiddenFlag) {
 		return
 	}
-	s.OpenWindow()
+	go s.OpenWindow()
 }
 
 // OpenWindow brings the window to the front, creating it if none exists. Call it off the UI thread.
