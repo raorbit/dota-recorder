@@ -143,6 +143,11 @@ func validateSimpleFields(patch *settingsPatch) error {
 	if patch.RetentionCapGB != nil && *patch.RetentionCapGB <= 0 {
 		return badRequest("retention cap must be > 0 GB (was %d)", *patch.RetentionCapGB)
 	}
+	// A huge number typed to mean unlimited is refused too, not stored: 0.1.x can't read it back, and
+	// multiplied out to bytes it is what overflows a budget.
+	if patch.RetentionCapGB != nil && *patch.RetentionCapGB > settings.MaxCapGB {
+		return badRequest("retention cap must be at most %d GB (was %d)", settings.MaxCapGB, *patch.RetentionCapGB)
+	}
 	// A blank would survive until the next launch's backfill, with OBS, thumbnails and the archiver
 	// each reading it differently in the meantime.
 	if patch.VideoDir != nil && strings.TrimSpace(*patch.VideoDir) == "" {
@@ -236,10 +241,10 @@ func checkReadOnly(patch *settingsPatch, current *settings.Settings) error {
 	return nil
 }
 
-// validateStorageLocations rejects a blank path, a cap that isn't positive, and any two paths that are
-// the same or nested. An archive on the active folder would move a file onto itself, and with a nested
-// pair the bytes under the inner folder count toward both drives and the archiver keeps moving them.
-// A cap larger than the drive isn't refused: the UI only warns about that.
+// validateStorageLocations rejects a blank path, a cap that isn't positive or is past MaxCapGB, and any
+// two paths that are the same or nested. An archive on the active folder would move a file onto
+// itself, and with a nested pair the bytes under the inner folder count toward both drives and the
+// archiver keeps moving them. A cap larger than the drive isn't refused: the UI only warns about that.
 func validateStorageLocations(locations []settings.StorageLocation, activeDir string) error {
 	var accepted []string
 	if strings.TrimSpace(activeDir) != "" {
@@ -251,6 +256,9 @@ func validateStorageLocations(locations []settings.StorageLocation, activeDir st
 		}
 		if location.CapGB <= 0 {
 			return badRequest("storage location cap must be > 0 GB (was %d for %s)", location.CapGB, location.Path)
+		}
+		if location.CapGB > settings.MaxCapGB {
+			return badRequest("storage location cap must be at most %d GB (was %d for %s)", settings.MaxCapGB, location.CapGB, location.Path)
 		}
 		candidate := normalizeForCompare(location.Path)
 		for _, existing := range accepted {

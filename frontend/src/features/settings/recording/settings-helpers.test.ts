@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DriveUsage } from '../../../api/client';
 import {
+  CAP_MAX_GB,
   CAP_MIN_GB,
   PADDING_MAX_S,
   PADDING_MIN_S,
@@ -30,6 +31,14 @@ describe('clampCapGb', () => {
   it('passes an in-range integer through', () => {
     expect(clampCapGb(CAP_MIN_GB)).toBe(CAP_MIN_GB);
     expect(clampCapGb(1234)).toBe(1234);
+    expect(clampCapGb(CAP_MAX_GB)).toBe(CAP_MAX_GB);
+  });
+
+  it('clamps a huge "unlimited" value down to the ceiling the core accepts', () => {
+    expect(CAP_MAX_GB).toBe(2 ** 31 - 1);
+    expect(clampCapGb(CAP_MAX_GB + 1)).toBe(CAP_MAX_GB);
+    expect(clampCapGb(9999999999)).toBe(CAP_MAX_GB);
+    expect(clampCapGb(1e300)).toBe(CAP_MAX_GB);
   });
 });
 

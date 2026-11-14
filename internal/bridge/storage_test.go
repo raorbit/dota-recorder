@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"path/filepath"
 	"testing"
@@ -67,5 +68,22 @@ func TestStorageUsageCountsClipBytesPerDriveAndInTheTotals(t *testing.T) {
 	// The starred recording and the starred clip.
 	if usage.StarredBytes != 6_000 {
 		t.Fatalf("starredBytes = %d, want 2000 + 4000", usage.StarredBytes)
+	}
+}
+
+func TestAHandEditedHugeCapReportsSaturatedNotNegative(t *testing.T) {
+	f := newFixture(t)
+	// Past what a save accepts, as only a hand-edited settings.json can hold.
+	err := f.config.Update(func(s *settings.Settings) { s.RetentionCapGB = 9_999_999_999 })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := f.get("/storage/usage")
+	wantStatus(t, rec, http.StatusOK)
+	usage := decode[storageUsage](t, rec)
+
+	if len(usage.Drives) != 1 || usage.Drives[0].CapBytes != math.MaxInt64 {
+		t.Fatalf("drives = %+v, want the active cap saturated at MaxInt64", usage.Drives)
 	}
 }

@@ -2,6 +2,7 @@ package retention
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -859,5 +860,54 @@ func TestRunReturnsWhenTheContextIsCancelled(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after its context was cancelled")
+	}
+}
+
+func TestAHugeHandEditedCapNeverWrapsTheBudgetNegative(t *testing.T) {
+	// Past what a save accepts, as only a hand-edited settings.json can hold. Multiplied out unchecked
+	// it wraps to about -7.7e18, which puts a 1 KB library on a 2 TB drive over budget.
+	const huge = 9_999_999_999
+	cases := map[string]struct{ activeGB, archiveGB int }{
+		"on the active drive": {huge, 10},
+		"on an archive drive": {10, huge},
+		"on both drives":      {huge, huge},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newSweepFixture(t)
+			f.setCapGB(c.activeGB)
+			archive := f.addArchive("archive", c.archiveGB)
+			twoTB := [2]uint64{uint64(2_000 * gib), uint64(2_000 * gib)}
+			space := diskSpaceFrom(map[string][2]uint64{settings.NormalizePath(f.videoDir): twoTB, settings.NormalizePath(archive): twoTB})
+			id := f.seed("old.mp4", "old.jpg", 1024, 1_000, false)
+			clip := f.seedClipHere(id, "clip.mp4", "clip.jpg", 1024, 2_000, false)
+
+			result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.DiskSpace = space }))
+
+			// Each cap is clamped to its 2 TB drive.
+			want := min(settings.CapBytes(c.activeGB), 2_000*gib) + min(settings.CapBytes(c.archiveGB), 2_000*gib)
+			if result.CapBytes != want || len(result.DeletedIDs) != 0 {
+				t.Fatalf("result = %+v, want a %d byte budget and nothing deleted", result, want)
+			}
+			if !exists(f.at("old.mp4")) || f.match(id).VideoPath == "" || !exists(f.at("clip.mp4")) || !f.clipExists(clip) {
+				t.Fatal("the recording and the clip should survive")
+			}
+		})
+	}
+}
+
+func TestTheBudgetSumSaturatesInsteadOfWrapping(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(9_999_999_999)
+	archive := f.addArchive("archive", 10)
+	// The active drive can't be measured, so it adds its raw cap, which saturates. The archive adds
+	// its own on top.
+	space := diskSpaceFrom(map[string][2]uint64{settings.NormalizePath(archive): {uint64(100 * gib), uint64(100 * gib)}})
+	f.seed("old.mp4", "old.jpg", 1024, 1_000, false)
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.DiskSpace = space }))
+
+	if result.CapBytes != math.MaxInt64 || len(result.DeletedIDs) != 0 || !exists(f.at("old.mp4")) {
+		t.Fatalf("result = %+v, want the budget saturated and nothing deleted", result)
 	}
 }

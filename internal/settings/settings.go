@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -49,6 +50,24 @@ type StorageLocation struct {
 	ID    string `json:"id"`
 	Path  string `json:"path"`
 	CapGB int    `json:"capGb"`
+}
+
+// MaxCapGB is the largest drive cap a save accepts, in GiB. It is 0.1.x's limit, a Java int: 0.1.x
+// can't read a settings.json holding anything larger and would start over from its defaults.
+const MaxCapGB = math.MaxInt32
+
+// CapBytes is a cap in GiB as bytes, and zero for a cap that isn't positive. It saturates rather than
+// wraps: a cap too large for an int64, which only a hand-edited settings.json can hold, must read as
+// unlimited, not as a negative budget that has retention delete every recording it may.
+func CapBytes(capGB int) int64 {
+	const bytesPerGB = 1024 * 1024 * 1024
+	if capGB <= 0 {
+		return 0
+	}
+	if int64(capGB) > math.MaxInt64/bytesPerGB {
+		return math.MaxInt64
+	}
+	return int64(capGB) * bytesPerGB
 }
 
 // Settings is the persisted shape. A Settings returned by Store.Get is shared between goroutines and

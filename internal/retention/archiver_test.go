@@ -366,6 +366,25 @@ func TestARecordingOnAPrefixSharingSiblingDriveIsNotTheActiveDrives(t *testing.T
 	}
 }
 
+func TestAHugeHandEditedCapNeitherEmptiesNorSweepsTheActiveDrive(t *testing.T) {
+	f := newArchiveFixture(t)
+	// Past what a save accepts, as only a hand-edited settings.json can hold. Wrapped negative, it
+	// would put the active drive always over its cap and make every file on it a move or sweep
+	// candidate.
+	f.setCapGB(9_999_999_999)
+	archive := f.addArchive("hdd", 10)
+	id := f.seedIn(f.videoDir, "old.mp4", "old.jpg", gib, 1_000, false)
+
+	result := f.archive(f.archiver(f.sweeper(func(o *SweeperOptions) { o.DiskSpace = f.freeSpace })))
+
+	if len(result.MovedIDs) != 0 || f.match(id).VideoPath != f.at("old.mp4") || !exists(f.at("old.mp4")) {
+		t.Fatalf("result = %+v, the recording should stay where it is", result)
+	}
+	if exists(filepath.Join(archive, prefixed(id, "old.mp4"))) {
+		t.Fatal("nothing should land on the archive")
+	}
+}
+
 func TestArchiverRunReturnsWhenTheContextIsCancelled(t *testing.T) {
 	f := newArchiveFixture(t)
 	cancelled, cancel := contextWithCancel()
