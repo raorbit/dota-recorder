@@ -950,6 +950,26 @@ func TestTheManagerRelaunchesACrashedOBS(t *testing.T) {
 	waitFor(t, "the relaunch", func() bool { return f.spawner.count() == 2 })
 }
 
+// The output died with the process. A flag left set kept OBS wanted and busy for good, so once the
+// relaunches had spent the budget nothing ever refilled it and OBS stayed down until the app restarted.
+func TestAnOBSThatExitsMidRecordingNoLongerCountsAsRecording(t *testing.T) {
+	f := newManagerFixture(t)
+	f.game.Store(true)
+	f.manager.demand.Tick()
+	waitFor(t, "the launch", func() bool { return f.spawner.count() == 1 })
+	waitFor(t, "the launch to finish", func() bool { return !f.manager.relauncher.IsLaunching() })
+	f.health.SetRecording(true)
+
+	f.spawner.child(0).exit(1)
+
+	waitFor(t, "the flag to clear", func() bool { return !f.health.IsRecording() })
+	f.game.Store(false)
+	f.nanos.Add(int64(processScanCache))
+	if reading := f.manager.readStatus(); reading.wanted || reading.busy {
+		t.Fatalf("reading = %+v, want OBS free to go idle once Dota is gone", reading)
+	}
+}
+
 func TestShutdownStopsOBSAndKeepsItStopped(t *testing.T) {
 	f := newManagerFixture(t)
 	f.game.Store(true)

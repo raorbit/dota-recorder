@@ -473,6 +473,32 @@ func TestAReconnectToAnOBSStillRecordingNamesNoStoppedFile(t *testing.T) {
 	}
 }
 
+// OBS died and never came back, so a finalize's stop finds nothing to talk to. The Manager has cleared
+// the flag on the exit, which lets the finalize keep the file instead of retrying a dead output.
+func TestARecordingWhoseOBSDiedForGoodStillNamesItsFile(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.client.onStart = func() error {
+		f.events.HandleRecordState(OutputStarted, `C:/videos/match.mp4`)
+		return nil
+	}
+	if err := f.controller.StartRecording(); err != nil {
+		t.Fatalf("StartRecording: %v", err)
+	}
+
+	f.controller.onConnectionLost()
+	if got := f.controller.LastStoppedOutputPath(); got != "" {
+		t.Fatalf("path = %q, want none while OBS may still be recording", got)
+	}
+	f.health.SetRecording(false) // what the Manager does when the process exits
+
+	if _, err := f.controller.StopRecording(); err == nil {
+		t.Fatal("expected the stop to fail while disconnected")
+	}
+	if got := f.controller.LastStoppedOutputPath(); got != `C:/videos/match.mp4` {
+		t.Fatalf("path = %q", got)
+	}
+}
+
 func TestANewStartForgetsThePreviousRecordingsFile(t *testing.T) {
 	f := newControllerFixture(t, nil)
 	f.controller.startConfirmWait = 20 * time.Millisecond

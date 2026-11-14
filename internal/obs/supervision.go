@@ -334,7 +334,7 @@ func (m *Manager) startSupervisor() error {
 		Connected:        m.opts.Health.IsConnected,
 		Job:              m.opts.Job,
 		Log:              m.opts.Log,
-		OnUnexpectedExit: m.relauncher.HandleCrash,
+		OnUnexpectedExit: m.onUnexpectedExit,
 		spawn:            m.opts.spawn,
 	})
 	m.mu.Lock()
@@ -345,6 +345,16 @@ func (m *Manager) startSupervisor() error {
 	}
 	m.opts.Log("OBS connected")
 	return nil
+}
+
+// onUnexpectedExit handles OBS exiting on its own: a crash, or the healer ending it. Its record output
+// died with the process, so the recording flag is cleared here. A lost socket alone leaves the flag,
+// because OBS keeps recording through a blip, but after an exit a stale flag would keep OBS wanted and
+// busy for good: a spent relaunch budget would never refill and OBS would stay down. The state machine
+// still learns of the crash, from the output it finds inactive on the next connection.
+func (m *Manager) onUnexpectedExit(info ExitInfo) {
+	m.opts.Health.SetRecording(false)
+	m.relauncher.HandleCrash(info)
 }
 
 func (m *Manager) stopSupervisor() {
