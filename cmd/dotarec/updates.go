@@ -11,8 +11,14 @@ import (
 
 // startUpdater builds the self-updater, hands it to the shell and starts its loop. A development
 // build gets none: it has no release version to compare, and updating it would replace a build folder
-// with an install. A failure here is logged and the app runs on without updates.
+// with an install. Nor does a dry run: the new version would start as a normal run that records, and
+// the window says why there are no updates. A failure here is logged and the app runs on without
+// updates.
 func startUpdater(ctx context.Context, logger *slog.Logger, app *shell.Shell, prefs *update.Prefs, dataDir string, status func() (shell.StatusReading, bool)) {
+	if app.DryRun() {
+		logger.Info("dotarec: a dry run, so it won't update itself")
+		return
+	}
 	if !appinfo.IsInstalledBuild() {
 		logger.Info("dotarec: a development build, so it won't update itself", "version", appinfo.Version)
 		return

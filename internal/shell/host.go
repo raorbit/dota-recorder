@@ -84,6 +84,9 @@ func (h *Host) GetUpdateState() UpdateState {
 	if updater := h.shell.currentUpdater(); updater != nil {
 		return toUpdateState(updater.State())
 	}
+	if h.shell.dryRun {
+		return dryRunUpdateState
+	}
 	return UpdateState{Status: string(update.StatusIdle)}
 }
 
@@ -91,6 +94,9 @@ func (h *Host) GetUpdateState() UpdateState {
 // check left. A download it starts carries on in the background and reports through the event.
 func (h *Host) CheckForUpdates() UpdateState {
 	updater := h.shell.currentUpdater()
+	if updater == nil && h.shell.dryRun {
+		return dryRunUpdateState
+	}
 	if updater == nil {
 		return UpdateState{Status: string(update.StatusNotAvailable)}
 	}
