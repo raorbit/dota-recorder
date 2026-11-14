@@ -217,13 +217,55 @@ func TestWritesTheUsersVideoControlsIntoTheProfile(t *testing.T) {
 	wantContains(t, readFile(t, f.layout.ProfileIni()), "FPSCommon=30", "RecQuality=Stream", "RecFormat2=mkv", "FPSType=0")
 }
 
+// iniValue reads one key of one section, as OBS's config reader would.
+func iniValue(ini, section, key string) (string, bool) {
+	current := ""
+	for _, line := range strings.Split(strings.ReplaceAll(ini, "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			current = line[1 : len(line)-1]
+			continue
+		}
+		if name, value, ok := strings.Cut(line, "="); ok && current == section && name == key {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+// In Simple output mode OBS records the "Stream" quality ("Same as stream") with the streaming encoder
+// and never reads RecEncoder, so at the default quality a probed AMD or Intel encoder was ignored and
+// Dota shared its CPU with x264. Lossless isn't listed: OBS records it with its own lossless codec and
+// reads neither key.
+func TestTheEncoderIsWrittenWhereOBSReadsItAtEveryQuality(t *testing.T) {
+	for _, tc := range []struct{ quality, key string }{
+		{"Stream", "StreamEncoder"},
+		{"Small", "RecEncoder"},
+		{"HQ", "RecEncoder"},
+	} {
+		t.Run(tc.quality, func(t *testing.T) {
+			f := newConfigFixture(t)
+			f.update(t, func(s *settings.Settings) { s.Quality = tc.quality })
+
+			if err := f.writer("", "0", probeWith([]string{"AMD Radeon RX 7800 XT"}, nil)).Configure(); err != nil {
+				t.Fatal(err)
+			}
+
+			ini := readFile(t, f.layout.ProfileIni())
+			if got, _ := iniValue(ini, "SimpleOutput", tc.key); got != encoderAMF {
+				t.Fatalf("[SimpleOutput] %s = %q, want %q in:\n%s", tc.key, got, encoderAMF, ini)
+			}
+		})
+	}
+}
+
 func TestAManualEncoderOverrideIsWrittenVerbatimAndNotProbed(t *testing.T) {
 	f := newConfigFixture(t)
 	f.update(t, func(s *settings.Settings) { s.Encoder = "x264" })
 
 	f.configure(t)
 
-	wantContains(t, readFile(t, f.layout.ProfileIni()), "RecEncoder=x264")
+	wantContains(t, readFile(t, f.layout.ProfileIni()), "RecEncoder=x264", "StreamEncoder=x264")
 	if f.settings.Get().Encoder != "x264" {
 		t.Errorf("encoder = %q", f.settings.Get().Encoder)
 	}
