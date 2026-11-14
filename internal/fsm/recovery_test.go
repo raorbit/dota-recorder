@@ -1018,3 +1018,27 @@ func TestAMarkerLabelWithControlCharsRoundTripsThroughTheJournalAndRecovery(t *t
 		t.Fatalf("markers = %+v", markers)
 	}
 }
+
+// An archive move cut short leaves its thumbnail copy as "<id>-x.jpg.partial", which sorts before the
+// whole one. Re-linking a row to it would point the library at a truncated image.
+func TestRecoverArchivedThumbSkipsAnInterruptedCopy(t *testing.T) {
+	archive := t.TempDir()
+	thumbs := filepath.Join(archive, "thumbs")
+	if err := os.MkdirAll(thumbs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	partial := filepath.Join(thumbs, "42-2026-11-14 20-01-02.jpg.partial")
+	if err := os.WriteFile(partial, []byte("cut"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := recoverArchivedThumb(archive, "42-", "fallback"); got != "fallback" {
+		t.Fatalf("with only a partial copy: got %q, want the fallback", got)
+	}
+	whole := filepath.Join(thumbs, "42-2026-11-14 20-01-02.jpg")
+	if err := os.WriteFile(whole, []byte("whole"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := recoverArchivedThumb(archive, "42-", "fallback"); got != whole {
+		t.Fatalf("with both copies: got %q, want %q", got, whole)
+	}
+}
