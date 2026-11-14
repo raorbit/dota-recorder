@@ -89,7 +89,9 @@ is still empty. What it guarantees:
   `-replace -discard-go-library` goes ahead anyway.
 
 The import is a snapshot. Matches 0.1.x records afterwards don't appear in the Go library, and
-nothing flows back.
+nothing flows back during the soak: what the Go app records, cuts and stars reaches 0.1.x's library
+through the merge-back, the first step of the cut-over. Until then a star set in the Go window on a
+match from 0.1.x doesn't protect it from 0.1.x's sweeper.
 
 ### Which app records
 
@@ -131,7 +133,8 @@ update that leaves the app not running.
 One deliberate step, after the soak. The Go app takes over the original identity, so existing
 installs become the Go app through the updater they already run and keep their library in place.
 Almost none of this is built yet, on purpose: it changes what the installed 0.1.x on real machines
-does. The exception is the two parts of step 5 that do nothing until a 0.1.x release points here.
+does. The exceptions are the merge-back in step 1, which runs only where someone runs it, and the
+two parts of step 6 that do nothing until a 0.1.x release points here.
 
 ### Identity: every place it is written
 
@@ -155,19 +158,62 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 
 ### Steps
 
-1. **Remove the coexistence guards.** `legacyIsCapturingDota` in `internal/core` (the Go app's OBS
+1. **Bring the soak back into 0.1.x's library**, on every machine that ran the soak. The cut-over
+   build opens 0.1.x's library in place, so without this the matches the Go app recorded drop out
+   of the app, and their files sit outside every folder it plays, deletes or budgets. Run it before
+   steps 2 and 3 land, or from a checkout of the last coexisting release: the tool finds the Go
+   app's folder through `internal/appinfo`, which step 3 changes, and checks that 0.1.x is closed
+   through `LegacyExecutable`, which step 2 removes. Update 0.1.x to 0.1.20 if it isn't, quit both
+   apps from their tray icons, and run:
+
+   ```
+   go run ./tools/import-legacy -merge-back
+   ```
+
+   What it does:
+   - **It copies what the Go app made.** Each match whose file is in one of the Go app's folders
+     goes into 0.1.x's database under a new id, with its markers, pauses and OpenDota results, and
+     so does each finished clip cut in the Go window, on those matches or on matches from 0.1.x.
+   - **It carries the stars.** A match or clip from 0.1.x that was starred in the Go window is
+     starred in 0.1.x too. Such a row is recognised by its id, which the import kept, and by the
+     moments it was created and started recording, so a newer 0.1.x match that was given a deleted
+     match's id can't be mistaken for it. A star taken off in the Go window is not carried: that
+     could only expose a recording to deletion.
+   - **It adds the Go app's folders** (`Videos\Dota2RecGo` and any archive drive set in the Go app)
+     to `previousVideoDirs` and `previousArchiveDirs` in 0.1.x's `settings.json`, so 0.1.x and the
+     cut-over build play, delete and budget those files. It changes no other setting and writes no
+     key 0.1.x doesn't know, because 0.1.x replaces a settings file it can't read with its defaults.
+   - **It leaves out** dry-run journals and other rows without a recording, and any clip whose match
+     0.1.x has deleted since the import. It lists those clips, and their files stay where they are.
+   - **It deletes nothing.** The Go app's folder is only read. 0.1.x's database and settings are
+     kept beside the new ones as `dota-recorder.sqlite.before-merge` and
+     `settings.json.before-merge`, and putting both back, with the database's `-wal` and `-shm`
+     files if it has them, undoes it. A failure puts both back by itself; the same two files are the
+     way back if it is interrupted.
+   - **It refuses** while the Go app is in the middle of a recording or a clip (start it, let it
+     finish, quit it and run this again), and a second time while its backup is there.
+
+   Before starting 0.1.x again, read what it printed. The soak's recordings now count against
+   0.1.x's cap. If they take the library over it, 0.1.x's first sweep, a minute after it starts,
+   deletes the oldest unstarred recordings until it fits, much as it would have done had it
+   recorded the week itself. To keep them all, raise `retentionCapGb` in
+   `%APPDATA%\dota-recorder\settings.json` first. From here on 0.1.x records until the hand-over in
+   step 6 reaches it. The Go app must not record again: a second merge-back is refused, so what it
+   records after this one is never carried.
+2. **Remove the coexistence guards.** `legacyIsCapturingDota` in `internal/core` (the Go app's OBS
    refuses to start while 0.1.x and Dota run) and `LegacyExecutable` in `internal/appinfo`.
-2. **Switch the identity** per the table.
-3. **Adopt the library in place.** With the data folder switched, the Go app opens the real
+   `tools/import-legacy` uses the second, and has done its job once step 1 has run.
+3. **Switch the identity** per the table.
+4. **Adopt the library in place.** With the data folder switched, the Go app opens the real
    `%APPDATA%\dota-recorder` database and `settings.json` directly. That is what the schema and
-   settings compatibility was kept for, and it needs no import. Things to handle on that first
-   launch:
+   settings compatibility was kept for, and it needs no import: on a machine that ran the soak, step
+   1 has already put the Go app's matches and clips in it. Things to handle on that first launch:
    - 0.1.x does not keep `app-prefs.json` (launch at sign-in, auto-update) beside `settings.json`.
      It is in Electron's own folder, `%APPDATA%\@dota-recorder\app`, and so is the `relaunch-hidden`
      marker an unattended install leaves. Both have the same name and content in the two apps, but
      this app looks for them in its data folder. So when it has no `app-prefs.json` of its own, copy
      0.1.x's across, and honour a fresh marker from that folder. Without the first, anyone with
-     launch at sign-in turned on loses it without being told, because step 4 removes Electron's
+     launch at sign-in turned on loses it without being told, because step 5 removes Electron's
      sign-in entry and this app's default is off, and then no match is recorded until they notice.
      Without the second, a hand-over that happened unattended opens the window on whatever the
      user is doing;
@@ -177,7 +223,7 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      library read-only. Clear the key at cut-over.
    - 0.1.x's journal may hold a recording that was live when it was last killed: crash recovery
      handles that already, and it is the same code path as any crash.
-4. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
+5. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
    `QuietUninstallString` from the registry), removes the extra `_go` GSI cfg from Dota's folder,
    removes 0.1.x's sign-in entry, and installs into the original location. Electron's login item
    and this app's `Run` value have different names; remove the old one. Two things about the
@@ -188,7 +234,7 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    prompt, and the rule it would have removed is the one this app wants, the same name and port
    once the identity is switched. Check what else it skips under `--updated`; as far as I know the
    shortcuts stay, and the installer has to remove those itself.
-5. **Point existing installs at the new releases.** Ship a final 0.1.x release whose update feed is
+6. **Point existing installs at the new releases.** Ship a final 0.1.x release whose update feed is
    this repository: `publish.repo` in its `electron-builder.yml`, which becomes `app-update.yml` in
    the install. From then on the electron-updater inside it reads this repository's latest release.
    What that takes, read from the source of electron-updater 6.8.9, the version 0.1.20's lockfile
@@ -213,21 +259,24 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    through electron-updater's own parsing and file resolution and came out as the right download
    address with a matching hash and size, and the argument handling is tested by compiling it into
    a small NSIS program and running that with each command line. Neither has had the real thing: a
-   0.1.x install updating itself from a published release. That is step 6.
-6. **Verify on a machine that has 0.1.20 installed with a real library**: it updates itself to the
-   Go build, the library is all there, the next match records, and the old install is gone.
-7. **Retire.** Archive `dota-recorder` with a README pointer. Rename the repositories later if the
+   0.1.x install updating itself from a published release. That is step 7.
+7. **Verify on a machine that has 0.1.20 installed with a real library**: it updates itself to the
+   Go build, the library is all there, the next match records, and the old install is gone. On a
+   machine that ran the soak, "all there" includes the soak: as many of the Go app's matches and
+   clips as step 1 counted, which play, seek to their markers and keep the stars set in the Go
+   window, besides 0.1.x's own.
+8. **Retire.** Archive `dota-recorder` with a README pointer. Rename the repositories later if the
    original name is wanted back; the updater's feed (`appinfo.ReleaseRepo`) follows the rename.
 
 ### Decisions still open
 
 - **Making the repository public.** It is private, and both updaters ask GitHub without signing
-  in. Check 4 can't pass until it is public, and step 5 would leave every 0.1.x install with an
+  in. Check 4 can't pass until it is public, and step 6 would leave every 0.1.x install with an
   update error. The 0.1.x repository this one was cloned from is already public, so what going
   public adds is the Go code and these pull requests.
 - **Code signing.** The plan accepted the SmartScreen click-through for now and signing before a
   public launch. An unsigned Go exe is flagged more often than an unsigned Electron one, and the
-  hand-over in step 5 runs an unsigned installer through electron-updater. Worth deciding before
+  hand-over in step 6 runs an unsigned installer through electron-updater. Worth deciding before
   that step, not after.
 - **Navigation lockdown.** 0.1.x denied popups and blocked the window from navigating away from
   its page. Wails v3.1.0 has no navigation veto. The page has a strict CSP and no external links,
