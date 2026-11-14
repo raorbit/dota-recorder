@@ -46,6 +46,10 @@ var (
 
 	// ErrSourceBusy means the 0.1.x database kept changing while it was being copied.
 	ErrSourceBusy = errors.New("the 0.1.x database kept changing during the copy")
+
+	// ErrOwnRecordings means Replace would set aside a library holding recordings this app made, and
+	// DiscardOwnRecordings wasn't set.
+	ErrOwnRecordings = errors.New("this app's library has recordings it made itself")
 )
 
 // Options says what to import and where.
@@ -61,6 +65,10 @@ type Options struct {
 	// Replace allows the import over a library that already has recordings. The old database is
 	// kept beside the new one under a timestamped name.
 	Replace bool
+	// DiscardOwnRecordings lets Replace go ahead over recordings this app made itself, in its own
+	// folders. Their files stay, but the recordings, with their stars, markers, enrichment and clips,
+	// are then only in the old database.
+	DiscardOwnRecordings bool
 	// Now defaults to time.Now.
 	Now    func() time.Time
 	Logger *slog.Logger
@@ -114,6 +122,10 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	}
 	if !opts.Replace {
 		if err := requireEmptyLibrary(ctx, target, opts.Logger); err != nil {
+			return Result{}, err
+		}
+	} else if !opts.DiscardOwnRecordings {
+		if err := refuseOwnRecordings(ctx, target, config.Get(), opts.Logger); err != nil {
 			return Result{}, err
 		}
 	}
@@ -287,6 +299,73 @@ func requireEmptyLibrary(ctx context.Context, target string, logger *slog.Logger
 		return fmt.Errorf("%w (%d matches, %d clips)", ErrLibraryNotEmpty, len(matches), clips)
 	}
 	return nil
+}
+
+// refuseOwnRecordings stops a Replace that would take recordings this app made out of its library.
+// Replace exists to refresh an earlier import, and what that import brought is still in 0.1.x's
+// library. What this app recorded is only in this database.
+func refuseOwnRecordings(ctx context.Context, target string, current *settings.Settings, logger *slog.Logger) error {
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	db, err := store.OpenMigrated(ctx, target, logger)
+	if err != nil {
+		return fmt.Errorf("open this app's database: %w", err)
+	}
+	defer db.Close()
+	matches, err := db.FindAllMatches(ctx)
+	if err != nil {
+		return err
+	}
+	clips, err := db.FindAllClips(ctx)
+	if err != nil {
+		return err
+	}
+	var own, starred, ownClips int
+	for _, match := range matches {
+		if isOwnFile(current, match.VideoPath) {
+			own++
+			if match.Starred {
+				starred++
+			}
+		}
+	}
+	for _, clip := range clips {
+		if isOwnFile(current, clip.VideoPath) {
+			ownClips++
+		}
+	}
+	if own == 0 && ownClips == 0 {
+		return nil
+	}
+	described := plural(own, "match", "matches")
+	if starred > 0 {
+		described += fmt.Sprintf(" (%d starred)", starred)
+	}
+	return fmt.Errorf("%w: %s and %s", ErrOwnRecordings, described, plural(ownClips, "clip", "clips"))
+}
+
+// ownFolders are the folders this app records and archives into, and the ones it did before a move.
+func ownFolders(s *settings.Settings) []string {
+	folders := []string{s.VideoDir}
+	for _, location := range s.StorageLocations {
+		folders = append(folders, location.Path)
+	}
+	folders = append(folders, s.PreviousVideoDirs...)
+	return append(folders, s.PreviousArchiveDirs...)
+}
+
+// isOwnFile reports whether path is a file this app made: in one of its own folders, and in no folder
+// it was given read-only.
+func isOwnFile(s *settings.Settings, path string) bool {
+	return strings.TrimSpace(path) != "" && settings.IsUnder(path, ownFolders(s)) && !s.IsReadOnly(path)
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return "1 " + one
+	}
+	return fmt.Sprintf("%d %s", n, many)
 }
 
 // copyStable copies the database and its write-ahead log. 0.1.x may be running, so the copy only

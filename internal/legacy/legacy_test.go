@@ -349,6 +349,65 @@ func TestReplaceKeepsThePreviousDatabaseBesideTheNewOne(t *testing.T) {
 	}
 }
 
+// Replace refreshes an earlier import, and what that brought is still in 0.1.x's library. A recording
+// this app made is only in this one, so Replace must not take it out unless told to.
+func TestReplaceRefusesALibraryWithRecordingsThisAppMadeUnlessToldToDiscardThem(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	own := openImported(t, opts)
+	recorded, err := own.InsertMatch(ctx, store.NewMatch{
+		Hero: "npc_dota_hero_zuus", VideoPath: filepath.Join(opts.DefaultVideoDir, "2026-11-10 20-00-00.mp4"),
+		Starred: true, CreatedAt: 9_000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := own.InsertClip(ctx, store.NewClip{
+		ParentMatchID: recorded, Kind: "manual", EndOffsetS: 10, Status: "ready",
+		VideoPath: filepath.Join(opts.DefaultVideoDir, "clips", "9-clip-2.mp4"), CreatedAt: 9_500,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A clip this app cut from an imported 0.1.x match is its own as well.
+	if _, err := own.InsertClip(ctx, store.NewClip{
+		ParentMatchID: old.matchID, Kind: "manual", EndOffsetS: 10, Status: "ready",
+		VideoPath: filepath.Join(opts.DefaultVideoDir, "clips", "1-clip-3.mp4"), CreatedAt: 9_600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	own.Close()
+	opts.Replace = true
+
+	_, err = Import(ctx, opts)
+
+	if !errors.Is(err, ErrOwnRecordings) {
+		t.Fatalf("err = %v, want ErrOwnRecordings", err)
+	}
+	if !strings.Contains(err.Error(), "1 match (1 starred) and 2 clips") {
+		t.Errorf("the refusal doesn't say what would be lost: %v", err)
+	}
+	if backups, _ := filepath.Glob(filepath.Join(opts.DataDir, databaseName+".before-import.*")); len(backups) != 0 {
+		t.Fatalf("a refused import set the database aside: %v", backups)
+	}
+	check, err := store.OpenMigrated(ctx, filepath.Join(opts.DataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, findErr := check.FindMatch(ctx, recorded)
+	check.Close()
+	if findErr != nil {
+		t.Fatalf("this app's own recording left its library: %v", findErr)
+	}
+
+	opts.DiscardOwnRecordings = true
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatalf("with DiscardOwnRecordings: %v", err)
+	}
+}
+
 // A folder can't be both this app's to manage and off limits to it.
 func TestImportRefusesWhenThisAppRecordsIntoAFolder01xUses(t *testing.T) {
 	old := newOldInstall(t)
@@ -506,6 +565,9 @@ func TestADatabaseThatCannotBeSetAsideWholeIsPutBack(t *testing.T) {
 	old := newOldInstall(t)
 	opts := old.options(t)
 	opts.Replace = true
+	// The check for this app's own recordings opens the database, and SQLite would throw the made-up
+	// log away before the move this test is about is tried.
+	opts.DiscardOwnRecordings = true
 	target := ownLibrary(t, opts)
 	if err := os.WriteFile(target+"-wal", []byte("the old database's log"), 0o644); err != nil {
 		t.Fatal(err)

@@ -4,6 +4,8 @@
 //	go run ./tools/import-legacy              import from %APPDATA%\dota-recorder
 //	go run ./tools/import-legacy -from DIR    import from another 0.1.x data folder
 //	go run ./tools/import-legacy -replace     replace a library that already has recordings
+//	go run ./tools/import-legacy -replace -discard-go-library
+//	                                          the same, over recordings this app made itself
 //
 // It only reads the 0.1.x folder, and 0.1.x can keep running. This app must be closed, because its
 // database is replaced. The recordings stay where they are: their folders become read-only to this
@@ -41,8 +43,13 @@ func run(args []string) error {
 	flags := flag.NewFlagSet("import-legacy", flag.ContinueOnError)
 	from := flags.String("from", "", `the 0.1.x data folder (default %APPDATA%\dota-recorder)`)
 	replace := flags.Bool("replace", false, "replace this app's library even if it already has recordings")
+	discard := flags.Bool("discard-go-library", false,
+		"with -replace, go ahead even though the library has recordings this app made, which then leave it")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *discard && !*replace {
+		return errors.New("-discard-go-library only means something together with -replace")
 	}
 
 	source := *from
@@ -76,15 +83,25 @@ func run(args []string) error {
 	}
 
 	result, err := legacy.Import(context.Background(), legacy.Options{
-		LegacyDataDir:   source,
-		DataDir:         dataDir,
-		DatabaseName:    filepath.Base(database),
-		DefaultVideoDir: videoDir,
-		Replace:         *replace,
-		Logger:          slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
+		LegacyDataDir:        source,
+		DataDir:              dataDir,
+		DatabaseName:         filepath.Base(database),
+		DefaultVideoDir:      videoDir,
+		Replace:              *replace,
+		DiscardOwnRecordings: *discard,
+		Logger:               slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 	})
 	if errors.Is(err, legacy.ErrLibraryNotEmpty) {
-		return fmt.Errorf("%w. Run again with -replace to replace it; the current database is kept beside the new one", err)
+		return fmt.Errorf("%w. If they all came from an earlier import, run again with -replace: the current "+
+			"database is kept beside the new one. -replace refuses while the library has recordings this app made itself", err)
+	}
+	if errors.Is(err, legacy.ErrOwnRecordings) {
+		return fmt.Errorf("%w.\n"+
+			"-replace swaps this app's database for a new copy of 0.1.x's, and these recordings would leave the library. "+
+			"Their files stay on disk, but their stars, markers, pauses, OpenDota results and clips are only in the old "+
+			"database, kept beside the new one as %s.before-import.<date>-<time>, and they come back only if that file is "+
+			"put back in place.\n"+
+			"Run with -replace -discard-go-library to go ahead anyway", err, filepath.Base(database))
 	}
 	if err != nil {
 		return err
