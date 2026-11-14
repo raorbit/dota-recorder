@@ -15,8 +15,8 @@ type session struct {
 	recordConfirmedWallMs int64
 	recordConfirmedNanos  int64
 	recordStartedWallMs   int64
-	// obsEpoch is the OBS connection the start was confirmed on, so supervision can tell an output that
-	// died with its OBS from one that OBS stopped while still running.
+	// obsEpoch is the last OBS connection the output was seen active on, from the confirmed start on, so
+	// supervision can tell an output that died with its OBS from one that OBS stopped while running.
 	obsEpoch uint64
 
 	lastFrame *gsi.Frame
