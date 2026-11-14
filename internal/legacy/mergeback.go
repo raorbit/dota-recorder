@@ -1,0 +1,863 @@
+package legacy
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/store"
+)
+
+// The merge-back is the import run the other way, once, at cut-over. The soak leaves recordings,
+// clips and stars that exist only in this app's library, and the cut-over build opens 0.1.x's library
+// in place, so without it a week of matches would drop out of the app and their files would sit
+// outside every folder it plays, deletes or budgets.
+//
+// It adds to 0.1.x's library and never takes anything out of it: no row, no file, no folder. This
+// app's folder is only read. 0.1.x's database and settings.json are kept beside the new ones first,
+// and a failure puts both back as they were.
+
+// mergeBackupSuffix names the copies kept of 0.1.x's database and settings. The name is fixed, so a
+// second run finds the first one's backup and refuses rather than overwrite it.
+const mergeBackupSuffix = ".before-merge"
+
+var (
+	// ErrAlreadyMerged means a merge-back's backup is already beside 0.1.x's database.
+	ErrAlreadyMerged = errors.New("the merge-back already ran")
+
+	// ErrUnfinishedWork means this app stopped in the middle of a recording or a clip, which only it
+	// can finish.
+	ErrUnfinishedWork = errors.New("this app has unfinished work in its library")
+
+	// ErrUnknownSchema means one of the two databases isn't at the schema version this build knows.
+	ErrUnknownSchema = errors.New("a database is at a schema version this merge doesn't know")
+
+	// ErrUnreadableSettings means 0.1.x's settings.json has a key 0.1.x doesn't declare. Its JSON
+	// reader refuses such a file, so 0.1.x is already running on its backup or its defaults.
+	ErrUnreadableSettings = errors.New("0.1.x can't read its settings.json")
+)
+
+// legacySettingsKeys are the fields of 0.1.x's SettingsStore.Settings. Jackson fails on any other
+// key, and 0.1.x then replaces the whole file with its backup or the defaults, so the merge writes
+// none but these.
+var legacySettingsKeys = map[string]bool{
+	"resolution": true, "encoder": true, "fps": true, "quality": true, "format": true,
+	"retentionCapGb": true, "storageLocations": true, "obsHost": true, "obsPort": true,
+	"obsPassword": true, "videoDir": true, "previousVideoDirs": true, "previousArchiveDirs": true,
+	"accountId": true, "opendotaApiKey": true, "gsiAuthToken": true, "audioSources": true,
+	"autoClipOnRampage": true, "clipPaddingSeconds": true, "recordDemoMatches": true,
+}
+
+// The columns copied for a row, every one but the id, which 0.1.x's database hands out afresh.
+// mergeInto checks the tables have exactly these, so a later migration can't be half copied.
+var (
+	matchCopyColumns = []string{"dota_match_id", "record_kind", "enrichment_state", "hero",
+		"kills", "deaths", "assists", "gpm", "xpm", "net_worth", "last_hits",
+		"result", "lobby_type", "game_mode", "rank_tier", "mmr_delta", "duration_s",
+		"record_started_wall_ms", "played_at", "video_path", "thumb_path", "file_size_bytes",
+		"starred", "created_at", "enrich_attempts", "enrich_next_after_ms"}
+	markerCopyColumns = []string{"type", "video_offset_s", "game_clock", "label", "source"}
+	pauseCopyColumns  = []string{"start_wall", "end_wall"}
+	clipCopyColumns   = []string{"kind", "trigger_reason", "start_offset_s", "end_offset_s", "label",
+		"video_path", "thumb_path", "file_size_bytes", "status", "error", "created_at", "starred",
+		"generation_started_at"}
+)
+
+// MergeOptions says which library goes back into which. Neither app may be running.
+type MergeOptions struct {
+	// LegacyDataDir is 0.1.x's data folder. Its database and settings.json are changed.
+	LegacyDataDir string
+	// DataDir is this app's data folder. It is only read.
+	DataDir string
+	// DatabaseName is the database file's name, the same in both folders.
+	DatabaseName string
+	// DefaultVideoDir is this app's video folder when its settings don't name one.
+	DefaultVideoDir string
+	Logger          *slog.Logger
+}
+
+// MergeResult is what a merge-back did.
+type MergeResult struct {
+	// Matches counts the recordings this app made that are now in 0.1.x's library, with their
+	// markers, pauses and enrichment, under new ids.
+	Matches int
+	// Clips counts the clips this app cut that are now in 0.1.x's library, on those recordings or on
+	// matches 0.1.x already had.
+	Clips int
+	// Stars and ClipStars count matches and clips 0.1.x already had that were starred in this app and
+	// are now starred there too. A star taken off in this app is not carried: that would only expose
+	// a recording to deletion.
+	Stars, ClipStars int
+	// AlreadyThere counts recordings and clips an earlier merge carried.
+	AlreadyThere int
+	// WithoutVideo counts rows with no recording that 0.1.x doesn't have: dry-run journals, and
+	// recordings that failed or that retention deleted, with no clip to keep them for. They are left
+	// out.
+	WithoutVideo int
+	// UnplacedClips are this app's clip files whose match 0.1.x no longer has. They are left out and
+	// stay on disk.
+	UnplacedClips []string
+	// Bytes is the size of the recordings and clips added.
+	Bytes int64
+	// VideoDirs and ArchiveDirs are this app's folders, now among 0.1.x's previous video and archive
+	// folders, so the files in them play, delete and count against its budget there.
+	VideoDirs, ArchiveDirs []string
+	// LegacyCapGB is 0.1.x's whole budget: its recording drive's cap and every archive drive's.
+	LegacyCapGB int
+	// BackupPath and SettingsBackupPath are 0.1.x's database and settings from before, blank when
+	// there was nothing to bring back and nothing was changed.
+	BackupPath, SettingsBackupPath string
+}
+
+// changesSomething reports whether the merge has anything to write.
+func (r MergeResult) changesSomething() bool {
+	return r.Matches > 0 || r.Clips > 0 || r.Stars > 0 || r.ClipStars > 0
+}
+
+// MergeBack brings what this app recorded during the soak into 0.1.x's library. It works on copies
+// of both databases, checks the result, and only then swaps 0.1.x's settings and database, keeping
+// the old ones beside them.
+func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
+	if opts.Logger == nil {
+		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if settings.NormalizePath(opts.LegacyDataDir) == settings.NormalizePath(opts.DataDir) {
+		return MergeResult{}, errors.New("the 0.1.x folder and this app's folder are the same folder")
+	}
+	target := filepath.Join(opts.LegacyDataDir, opts.DatabaseName)
+	source := filepath.Join(opts.DataDir, opts.DatabaseName)
+	settingsPath := filepath.Join(opts.LegacyDataDir, settingsFileName)
+	backup := target + mergeBackupSuffix
+	settingsBackup := settingsPath + mergeBackupSuffix
+
+	for _, path := range []string{backup, backup + "-wal", settingsBackup} {
+		if _, err := os.Stat(path); err == nil {
+			return MergeResult{}, fmt.Errorf("%w: %s is there from before it", ErrAlreadyMerged, path)
+		}
+	}
+	if _, err := os.Stat(target); err != nil {
+		return MergeResult{}, fmt.Errorf("%w: %s", ErrNoLegacyLibrary, target)
+	}
+	if _, err := os.Stat(source); err != nil {
+		return MergeResult{}, fmt.Errorf("this app has no library to bring back: %s", source)
+	}
+	original, err := os.ReadFile(settingsPath)
+	if err != nil {
+		return MergeResult{}, fmt.Errorf("%w: %s has no %s", ErrNoLegacyLibrary, opts.LegacyDataDir, settingsFileName)
+	}
+	fields, old, err := parseLegacySettingsFile(original)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	own, err := readOwnSettings(opts.DataDir, opts.DefaultVideoDir)
+	if err != nil {
+		return MergeResult{}, err
+	}
+
+	// This app's database is copied out of its folder, which stays exactly as it was. 0.1.x's is
+	// copied beside itself, so the finished copy can be renamed into place.
+	work, err := os.MkdirTemp("", "dotarec-merge-")
+	if err != nil {
+		return MergeResult{}, fmt.Errorf("make a folder for the copy of this app's database: %w", err)
+	}
+	defer os.RemoveAll(work)
+	sourceCopy := filepath.Join(work, opts.DatabaseName)
+	if err := copyStable(source, sourceCopy, "this app's database"); err != nil {
+		return MergeResult{}, err
+	}
+	if err := checkIntegrity(ctx, sourceCopy); err != nil {
+		return MergeResult{}, fmt.Errorf("this app's database: %w", err)
+	}
+	staged := target + ".merging"
+	removeDatabase(staged)
+	defer removeDatabase(staged)
+	if err := copyStable(target, staged, "the 0.1.x database"); err != nil {
+		return MergeResult{}, err
+	}
+	if err := checkIntegrity(ctx, staged); err != nil {
+		return MergeResult{}, err
+	}
+
+	result, err := mergeInto(ctx, staged, sourceCopy, own)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	result.LegacyCapGB = old.RetentionCapGB
+	for _, location := range old.StorageLocations {
+		result.LegacyCapGB += location.CapGB
+	}
+	if !result.changesSomething() {
+		return result, nil
+	}
+	updated, err := addOwnFolders(fields, old, own, &result)
+	if err != nil {
+		return MergeResult{}, err
+	}
+
+	// The settings go first. 0.1.x's database without them would hold rows whose files lie outside
+	// every folder it knows: it could neither play nor delete them, and its sweeper would count bytes
+	// it can't free and delete other recordings to make up for them.
+	if err := copyNew(settingsPath, settingsBackup); err != nil {
+		return MergeResult{}, fmt.Errorf("keep a copy of 0.1.x's settings: %w", err)
+	}
+	if err := writeAtomically(settingsPath, updated); err != nil {
+		os.Remove(settingsBackup)
+		return MergeResult{}, fmt.Errorf("save 0.1.x's settings: %w", err)
+	}
+	if err := moveAside(target, backup); err != nil {
+		return MergeResult{}, errors.Join(
+			fmt.Errorf("set 0.1.x's database aside (is 0.1.x still running?): %w", err),
+			putSettingsBack(settingsPath, settingsBackup, original))
+	}
+	if err := rename(staged, target); err != nil {
+		restore(backup, target)
+		failure := fmt.Errorf("put the merged database in place: %w", err)
+		if _, statErr := os.Stat(target); statErr != nil {
+			failure = fmt.Errorf("%w. 0.1.x's database is still at %s: rename it back to %s", failure, backup, filepath.Base(target))
+		}
+		return MergeResult{}, errors.Join(failure, putSettingsBack(settingsPath, settingsBackup, original))
+	}
+
+	result.BackupPath = backup
+	result.SettingsBackupPath = settingsBackup
+	opts.Logger.Info("legacy: merged this app's library into 0.1.x's", "matches", result.Matches,
+		"clips", result.Clips, "stars", result.Stars, "backup", backup)
+	return result, nil
+}
+
+// mergeRow is what the merge needs to know about a matches row.
+type mergeRow struct {
+	id        int64
+	kind      string
+	createdAt int64
+	started   sql.NullInt64
+	videoPath string
+	size      sql.NullInt64
+	starred   bool
+}
+
+// mergeClip is what the merge needs to know about a clips row.
+type mergeClip struct {
+	id        int64
+	parent    int64
+	status    string
+	createdAt int64
+	videoPath string
+	size      sql.NullInt64
+	starred   bool
+}
+
+// mergeInto writes this app's part of its library into the staged copy of 0.1.x's, in one
+// transaction, and checks the copy afterwards.
+func mergeInto(ctx context.Context, staged, sourceCopy string, own *settings.Settings) (MergeResult, error) {
+	db, err := sql.Open("sqlite", staged+"?_busy_timeout=5000&_foreign_keys=1")
+	if err != nil {
+		return MergeResult{}, fmt.Errorf("open the copy of 0.1.x's database: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return MergeResult{}, fmt.Errorf("open the copy of 0.1.x's database: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS soak`, sourceCopy); err != nil {
+		return MergeResult{}, fmt.Errorf("open the copy of this app's database: %w", err)
+	}
+	if err := checkMergeable(ctx, conn); err != nil {
+		return MergeResult{}, err
+	}
+	orphansBefore, err := countOrphans(ctx, conn)
+	if err != nil {
+		return MergeResult{}, err
+	}
+
+	legacyRows, err := readMergeRows(ctx, conn, "main")
+	if err != nil {
+		return MergeResult{}, err
+	}
+	ownRows, err := readMergeRows(ctx, conn, "soak")
+	if err != nil {
+		return MergeResult{}, err
+	}
+	legacyClips, err := readMergeClips(ctx, conn, "main")
+	if err != nil {
+		return MergeResult{}, err
+	}
+	ownClips, err := readMergeClips(ctx, conn, "soak")
+	if err != nil {
+		return MergeResult{}, err
+	}
+	plan := planMerge(legacyRows, ownRows, legacyClips, ownClips, own)
+	result := plan.result
+	if !plan.changesSomething() {
+		return result, nil
+	}
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return MergeResult{}, fmt.Errorf("begin the merge: %w", err)
+	}
+	defer tx.Rollback()
+	newIDs := map[int64]int64{}
+	for _, row := range plan.carry {
+		id, err := copyMatch(ctx, tx, row.id)
+		if err != nil {
+			return MergeResult{}, err
+		}
+		newIDs[row.id] = id
+		result.Matches++
+		result.Bytes += row.size.Int64
+	}
+	for _, id := range plan.stars {
+		if _, err := tx.ExecContext(ctx, `UPDATE main.matches SET starred = 1 WHERE id = ?`, id); err != nil {
+			return MergeResult{}, fmt.Errorf("star match %d: %w", id, err)
+		}
+	}
+	for _, id := range plan.clipStars {
+		if _, err := tx.ExecContext(ctx, `UPDATE main.clips SET starred = 1 WHERE id = ?`, id); err != nil {
+			return MergeResult{}, fmt.Errorf("star clip %d: %w", id, err)
+		}
+	}
+	for _, clip := range plan.clips {
+		parent, ok := plan.placed[clip.parent]
+		if !ok {
+			parent = newIDs[clip.parent]
+		}
+		columns := strings.Join(clipCopyColumns, ", ")
+		inserted, err := tx.ExecContext(ctx, `INSERT INTO main.clips (parent_match_id, `+columns+`)
+			SELECT ?, `+columns+` FROM soak.clips WHERE id = ?`, parent, clip.id)
+		if err != nil {
+			return MergeResult{}, fmt.Errorf("copy clip %d: %w", clip.id, err)
+		}
+		if count, err := inserted.RowsAffected(); err != nil || count != 1 {
+			return MergeResult{}, fmt.Errorf("copy clip %d: %d rows copied (%v)", clip.id, count, err)
+		}
+		result.Clips++
+		result.Bytes += clip.size.Int64
+	}
+	if err := tx.Commit(); err != nil {
+		return MergeResult{}, fmt.Errorf("commit the merge: %w", err)
+	}
+
+	if _, err := conn.ExecContext(ctx, `DETACH DATABASE soak`); err != nil {
+		return MergeResult{}, fmt.Errorf("close the copy of this app's database: %w", err)
+	}
+	if err := verifyMerged(ctx, conn, orphansBefore); err != nil {
+		return MergeResult{}, err
+	}
+	if err := conn.Close(); err != nil {
+		return MergeResult{}, fmt.Errorf("close the merged database: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return MergeResult{}, fmt.Errorf("close the merged database: %w", err)
+	}
+	// Everything was folded into the file before it closed. A log with anything still in it would
+	// hold part of the merge, and a log doesn't follow its database when that is renamed into place.
+	if info, err := os.Stat(staged + "-wal"); err == nil && info.Size() > 0 {
+		return MergeResult{}, errors.New("the merged database still has an unfolded log")
+	}
+	removeSidecars(staged)
+	return result, nil
+}
+
+// checkMergeable refuses two databases the merge can't safely combine: one at a schema it doesn't
+// know, or this app's with work only it can finish.
+func checkMergeable(ctx context.Context, conn *sql.Conn) error {
+	for _, schema := range []string{"main", "soak"} {
+		var version int
+		if err := conn.QueryRowContext(ctx, `PRAGMA `+schema+`.user_version`).Scan(&version); err != nil {
+			return fmt.Errorf("read a schema version: %w", err)
+		}
+		if version != store.LatestVersion {
+			which, fix := "0.1.x's database", "Update 0.1.x to 0.1.20 and start it once, then quit it and run this again"
+			if schema == "soak" {
+				which, fix = "this app's database", "Start this app once, then quit it and run this again"
+			}
+			if version > store.LatestVersion {
+				fix = "Run this from a newer build of this app"
+			}
+			return fmt.Errorf("%w: %s is at version %d and this build knows %d. %s",
+				ErrUnknownSchema, which, version, store.LatestVersion, fix)
+		}
+		tables := map[string][]string{
+			"matches": matchCopyColumns,
+			"markers": append([]string{"match_id"}, markerCopyColumns...),
+			"pauses":  append([]string{"match_id"}, pauseCopyColumns...),
+			"clips":   append([]string{"parent_match_id"}, clipCopyColumns...),
+		}
+		for table, columns := range tables {
+			if err := checkColumns(ctx, conn, schema, table, columns); err != nil {
+				return err
+			}
+		}
+	}
+	var sessions, clips int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM soak.recording_session`).Scan(&sessions); err != nil {
+		return fmt.Errorf("read this app's journal: %w", err)
+	}
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM soak.clips WHERE status IN ('pending', 'generating')`).Scan(&clips); err != nil {
+		return fmt.Errorf("read this app's clips: %w", err)
+	}
+	if sessions > 0 {
+		return fmt.Errorf("%w: it stopped in the middle of %s. Start it once so its crash recovery finishes "+
+			"them, quit it from the tray and run this again", ErrUnfinishedWork, plural(sessions, "recording", "recordings"))
+	}
+	if clips > 0 {
+		return fmt.Errorf("%w: %s not cut yet. Start it and let them finish, or delete them, then quit it "+
+			"from the tray and run this again", ErrUnfinishedWork, plural(clips, "clip is", "clips are"))
+	}
+	return nil
+}
+
+// checkColumns makes sure a table has the id and exactly the columns the merge copies.
+func checkColumns(ctx context.Context, conn *sql.Conn, schema, table string, want []string) error {
+	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_info(?, ?)`, table, schema)
+	if err != nil {
+		return fmt.Errorf("read the columns of %s.%s: %w", schema, table, err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		if name != "id" {
+			got = append(got, name)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	sort.Strings(got)
+	sorted := slices.Clone(want)
+	sort.Strings(sorted)
+	if !slices.Equal(got, sorted) {
+		return fmt.Errorf("%w: %s.%s has the columns %v", ErrUnknownSchema, schema, table, got)
+	}
+	return nil
+}
+
+func readMergeRows(ctx context.Context, conn *sql.Conn, schema string) ([]mergeRow, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT id, record_kind, created_at, record_started_wall_ms,
+		video_path, file_size_bytes, starred FROM `+schema+`.matches ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("read the matches: %w", err)
+	}
+	defer rows.Close()
+	var out []mergeRow
+	for rows.Next() {
+		var (
+			row       mergeRow
+			videoPath sql.NullString
+			starred   int
+		)
+		if err := rows.Scan(&row.id, &row.kind, &row.createdAt, &row.started, &videoPath, &row.size, &starred); err != nil {
+			return nil, fmt.Errorf("read a match: %w", err)
+		}
+		row.videoPath = videoPath.String
+		row.starred = starred != 0
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+func readMergeClips(ctx context.Context, conn *sql.Conn, schema string) ([]mergeClip, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT id, parent_match_id, status, created_at, video_path,
+		file_size_bytes, starred FROM `+schema+`.clips ORDER BY id`)
+	if err != nil {
+		return nil, fmt.Errorf("read the clips: %w", err)
+	}
+	defer rows.Close()
+	var out []mergeClip
+	for rows.Next() {
+		var (
+			clip      mergeClip
+			videoPath sql.NullString
+			starred   int
+		)
+		if err := rows.Scan(&clip.id, &clip.parent, &clip.status, &clip.createdAt, &videoPath, &clip.size, &starred); err != nil {
+			return nil, fmt.Errorf("read a clip: %w", err)
+		}
+		clip.videoPath = videoPath.String
+		clip.starred = starred != 0
+		out = append(out, clip)
+	}
+	return out, rows.Err()
+}
+
+// mergePlan is what the merge will write.
+type mergePlan struct {
+	// carry are this app's recordings to copy under new ids.
+	carry []mergeRow
+	// placed maps a row of this app's to the 0.1.x row that already holds that recording.
+	placed map[int64]int64
+	// stars and clipStars are 0.1.x ids to star.
+	stars, clipStars []int64
+	// clips are this app's clips to copy, onto a placed or a carried match.
+	clips  []mergeClip
+	result MergeResult
+}
+
+func (p mergePlan) changesSomething() bool {
+	return len(p.carry) > 0 || len(p.stars) > 0 || len(p.clipStars) > 0 || len(p.clips) > 0
+}
+
+// planMerge decides, row by row, what of this app's library 0.1.x is missing.
+//
+// A row 0.1.x already has keeps its id: the import copied the database file, ids and all. It is the
+// same recording when 0.1.x's row with that id was created and started recording at the same moments,
+// and its file is the one this app knew of. The two stamps never change once written. The path may:
+// 0.1.x's archiver moves the file under a new name and its sweeper clears the path, and a star must
+// still reach those rows, so the file is compared by name, archive prefix aside. An id 0.1.x has
+// handed to a newer recording since fails the test, so a star or a clip can't land on the wrong match.
+//
+// Everything else is this app's own when its file is in one of this app's folders, or when it has no
+// file left but has clips there. Those are copied under new ids, unless an earlier merge already
+// carried them, which shows as a row or clip with the same file.
+func planMerge(legacyRows, ownRows []mergeRow, legacyClips, ownClips []mergeClip, own *settings.Settings) mergePlan {
+	plan := mergePlan{placed: map[int64]int64{}}
+	legacyByID := map[int64]mergeRow{}
+	legacyByPath := map[string]int64{}
+	for _, row := range legacyRows {
+		legacyByID[row.id] = row
+		if row.videoPath != "" {
+			legacyByPath[settings.NormalizePath(row.videoPath)] = row.id
+		}
+	}
+	legacyClipByID := map[int64]mergeClip{}
+	legacyClipParent := map[string]int64{}
+	for _, clip := range legacyClips {
+		legacyClipByID[clip.id] = clip
+		if clip.videoPath != "" {
+			legacyClipParent[settings.NormalizePath(clip.videoPath)] = clip.parent
+		}
+	}
+	// This app's clips that it cut itself and that have their file. A failed clip has none, and a
+	// clip of 0.1.x's that came with the import lives in 0.1.x's folders.
+	cutHere := map[int64][]mergeClip{}
+	for _, clip := range ownClips {
+		if clip.status == "ready" && isOwnFile(own, clip.videoPath) {
+			cutHere[clip.parent] = append(cutHere[clip.parent], clip)
+		}
+	}
+
+	starring := map[int64]bool{}
+	star := func(row mergeRow, legacyID int64) {
+		if row.starred && !legacyByID[legacyID].starred && !starring[legacyID] {
+			starring[legacyID] = true
+			plan.stars = append(plan.stars, legacyID)
+		}
+	}
+	for _, row := range ownRows {
+		if legacy, ok := legacyByID[row.id]; ok && sameRecording(legacy, row) &&
+			samePlace(legacy.videoPath, row.videoPath, fmt.Sprintf("%d-", row.id)) {
+			plan.placed[row.id] = row.id
+			star(row, row.id)
+			continue
+		}
+		ownFile := isOwnFile(own, row.videoPath)
+		if !ownFile && !(row.videoPath == "" && len(cutHere[row.id]) > 0) {
+			if row.videoPath == "" {
+				plan.result.WithoutVideo++
+			}
+			// Otherwise it is a recording that came with the import and that 0.1.x has since deleted.
+			continue
+		}
+		if id, ok := mergedBefore(row, ownFile, cutHere[row.id], legacyByPath, legacyClipParent); ok {
+			plan.placed[row.id] = id
+			plan.result.AlreadyThere++
+			star(row, id)
+			continue
+		}
+		plan.carry = append(plan.carry, row)
+	}
+
+	carried := map[int64]bool{}
+	for _, row := range plan.carry {
+		carried[row.id] = true
+	}
+	for _, clip := range ownClips {
+		if legacy, ok := legacyClipByID[clip.id]; ok && legacy.parent == clip.parent && legacy.createdAt == clip.createdAt &&
+			samePlace(legacy.videoPath, clip.videoPath, fmt.Sprintf("clip-%d-", clip.id)) {
+			// A clip that came with the import. 0.1.x's row is the one kept, whoever cut it.
+			if clip.starred && !legacy.starred {
+				plan.clipStars = append(plan.clipStars, clip.id)
+			}
+			continue
+		}
+		if clip.status != "ready" || !isOwnFile(own, clip.videoPath) {
+			continue
+		}
+		if _, ok := legacyClipParent[settings.NormalizePath(clip.videoPath)]; ok {
+			plan.result.AlreadyThere++
+			continue
+		}
+		if _, ok := plan.placed[clip.parent]; !ok && !carried[clip.parent] {
+			plan.result.UnplacedClips = append(plan.result.UnplacedClips, clip.videoPath)
+			continue
+		}
+		plan.clips = append(plan.clips, clip)
+	}
+	plan.result.Stars = len(plan.stars)
+	plan.result.ClipStars = len(plan.clipStars)
+	return plan
+}
+
+// sameRecording reports whether two rows with the same id are one recording, by the two stamps no
+// write ever changes.
+func sameRecording(a, b mergeRow) bool {
+	return a.kind == b.kind && a.createdAt == b.createdAt && a.started == b.started
+}
+
+// samePlace reports whether 0.1.x's path for a row can hold the file this app knew of under its own
+// path for it: the same name, or that name behind the prefix 0.1.x's archiver gives a file it moves,
+// once per move. A cleared path on either side can't tell, and passes.
+func samePlace(legacyPath, ownPath, archivePrefix string) bool {
+	if legacyPath == "" || ownPath == "" {
+		return true
+	}
+	name, want := strings.ToLower(filepath.Base(legacyPath)), strings.ToLower(filepath.Base(ownPath))
+	for {
+		if name == want {
+			return true
+		}
+		if !strings.HasPrefix(name, archivePrefix) {
+			return false
+		}
+		name = name[len(archivePrefix):]
+	}
+}
+
+// mergedBefore finds the 0.1.x row an earlier merge copied this one to, by its file or by a clip's.
+func mergedBefore(row mergeRow, ownFile bool, clips []mergeClip, legacyByPath, legacyClipParent map[string]int64) (int64, bool) {
+	if ownFile {
+		id, ok := legacyByPath[settings.NormalizePath(row.videoPath)]
+		return id, ok
+	}
+	for _, clip := range clips {
+		if parent, ok := legacyClipParent[settings.NormalizePath(clip.videoPath)]; ok {
+			return parent, true
+		}
+	}
+	return 0, false
+}
+
+// copyMatch copies one of this app's matches, with its markers and pauses, and returns its new id.
+func copyMatch(ctx context.Context, tx *sql.Tx, id int64) (int64, error) {
+	columns := strings.Join(matchCopyColumns, ", ")
+	inserted, err := tx.ExecContext(ctx, `INSERT INTO main.matches (`+columns+`)
+		SELECT `+columns+` FROM soak.matches WHERE id = ?`, id)
+	if err != nil {
+		return 0, fmt.Errorf("copy match %d: %w", id, err)
+	}
+	if count, err := inserted.RowsAffected(); err != nil || count != 1 {
+		return 0, fmt.Errorf("copy match %d: %d rows copied (%v)", id, count, err)
+	}
+	newID, err := inserted.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("copy match %d: %w", id, err)
+	}
+	markers := strings.Join(markerCopyColumns, ", ")
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.markers (match_id, `+markers+`)
+		SELECT ?, `+markers+` FROM soak.markers WHERE match_id = ? ORDER BY id`, newID, id); err != nil {
+		return 0, fmt.Errorf("copy the markers of match %d: %w", id, err)
+	}
+	pauses := strings.Join(pauseCopyColumns, ", ")
+	if _, err := tx.ExecContext(ctx, `INSERT INTO main.pauses (match_id, `+pauses+`)
+		SELECT ?, `+pauses+` FROM soak.pauses WHERE match_id = ? ORDER BY id`, newID, id); err != nil {
+		return 0, fmt.Errorf("copy the pauses of match %d: %w", id, err)
+	}
+	return newID, nil
+}
+
+// countOrphans counts the rows of 0.1.x's database that point at a match it doesn't have. It should
+// be none, but the merge only has to add none.
+func countOrphans(ctx context.Context, conn *sql.Conn) (int, error) {
+	rows, err := conn.QueryContext(ctx, `PRAGMA main.foreign_key_check`)
+	if err != nil {
+		return 0, fmt.Errorf("check 0.1.x's database: %w", err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	return count, rows.Err()
+}
+
+// verifyMerged has SQLite check the merged copy and folds its log into the file.
+func verifyMerged(ctx context.Context, conn *sql.Conn, orphansBefore int) error {
+	orphans, err := countOrphans(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if orphans > orphansBefore {
+		return errors.New("the merged database has a row whose match is missing")
+	}
+	var verdict string
+	if err := conn.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&verdict); err != nil {
+		return fmt.Errorf("check the merged database: %w", err)
+	}
+	if verdict != "ok" {
+		return fmt.Errorf("the merged database failed its integrity check (%s)", verdict)
+	}
+	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return fmt.Errorf("fold the merged database's log into it: %w", err)
+	}
+	return nil
+}
+
+// parseLegacySettingsFile reads 0.1.x's settings.json both as its raw fields, which are written back
+// untouched but for the two folder lists, and as settings.
+func parseLegacySettingsFile(content []byte) (map[string]json.RawMessage, *settings.Settings, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(content, &fields); err != nil {
+		return nil, nil, fmt.Errorf("read the 0.1.x settings: %w", err)
+	}
+	for key := range fields {
+		if !legacySettingsKeys[key] {
+			return nil, nil, fmt.Errorf("%w: it has %q, which 0.1.x doesn't know, so 0.1.x is running on its "+
+				"backup or its defaults. Take the key out of the file by hand and run this again", ErrUnreadableSettings, key)
+		}
+	}
+	var old settings.Settings
+	if err := json.Unmarshal(content, &old); err != nil {
+		return nil, nil, fmt.Errorf("read the 0.1.x settings: %w", err)
+	}
+	return fields, &old, nil
+}
+
+// readOwnSettings reads this app's settings as a plain file. Loading them the way the app does could
+// rewrite them, and this app's folder is only read.
+func readOwnSettings(dir, defaultVideoDir string) (*settings.Settings, error) {
+	path := filepath.Join(dir, settingsFileName)
+	var own settings.Settings
+	content, err := os.ReadFile(path)
+	if err == nil {
+		err = json.Unmarshal(content, &own)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// The app falls back to its backup in the same case.
+		own = settings.Settings{}
+		content, bakErr := os.ReadFile(path + ".bak")
+		if bakErr != nil || json.Unmarshal(content, &own) != nil {
+			return nil, fmt.Errorf("read this app's settings: %w", err)
+		}
+	}
+	if strings.TrimSpace(own.VideoDir) == "" {
+		own.VideoDir = defaultVideoDir
+	}
+	return &own, nil
+}
+
+// addOwnFolders returns 0.1.x's settings with this app's folders added to its previous video and
+// archive folders, which it reads, deletes from and budgets but never records or archives into, and
+// never scans for files to adopt. A folder 0.1.x already covers is left out.
+func addOwnFolders(fields map[string]json.RawMessage, old, own *settings.Settings, result *MergeResult) ([]byte, error) {
+	known := old.Roots()
+	add := func(dir string, into *[]string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" || covered(dir, known) {
+			return
+		}
+		*into = append(*into, dir)
+		known = append(known, dir)
+	}
+	add(own.VideoDir, &result.VideoDirs)
+	for _, dir := range own.PreviousVideoDirs {
+		add(dir, &result.VideoDirs)
+	}
+	for _, location := range own.StorageLocations {
+		add(location.Path, &result.ArchiveDirs)
+	}
+	for _, dir := range own.PreviousArchiveDirs {
+		add(dir, &result.ArchiveDirs)
+	}
+
+	set := func(key string, existing, added []string) error {
+		if len(added) == 0 {
+			return nil
+		}
+		value, err := json.Marshal(append(slices.Clone(existing), added...))
+		if err != nil {
+			return err
+		}
+		fields[key] = value
+		return nil
+	}
+	if err := set("previousVideoDirs", old.PreviousVideoDirs, result.VideoDirs); err != nil {
+		return nil, err
+	}
+	if err := set("previousArchiveDirs", old.PreviousArchiveDirs, result.ArchiveDirs); err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(fields, "", "  ")
+}
+
+// covered reports whether dir is one of roots or inside one.
+func covered(dir string, roots []string) bool {
+	for _, root := range roots {
+		if strings.TrimSpace(root) != "" && settings.NormalizePath(root) == settings.NormalizePath(dir) {
+			return true
+		}
+	}
+	return settings.IsUnder(dir, roots)
+}
+
+// copyNew copies a file to a path that must not exist yet, so a backup is never overwritten.
+func copyNew(source, destination string) error {
+	content, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := out.Write(content); err != nil {
+		out.Close()
+		os.Remove(destination)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(destination)
+		return err
+	}
+	return nil
+}
+
+// writeAtomically replaces a file through a temporary one beside it, so a crash leaves either the old
+// file or the new one whole.
+func writeAtomically(path string, content []byte) error {
+	tmp := path + ".merging"
+	if err := os.WriteFile(tmp, content, 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// putSettingsBack undoes the settings half of a merge that couldn't finish.
+func putSettingsBack(path, backup string, original []byte) error {
+	if err := writeAtomically(path, original); err != nil {
+		return fmt.Errorf("put 0.1.x's settings back (they are at %s): %w", backup, err)
+	}
+	os.Remove(backup)
+	return nil
+}

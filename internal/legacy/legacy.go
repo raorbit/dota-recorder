@@ -1,9 +1,11 @@
 // Package legacy brings a 0.1.x install's library into this app, for running the two side by side
-// before cut-over. It copies: the two apps never open the same database, and nothing in the 0.1.x
-// folder is written, renamed or deleted, not even by SQLite.
+// before cut-over. It copies: the two apps never open the same database, and the import writes,
+// renames or deletes nothing in the 0.1.x folder, not even through SQLite.
 //
 // The recordings stay where they are and stay 0.1.x's. Their folders are added to this app's settings
 // as read-only, so it can play them and never deletes, moves or budgets them.
+//
+// MergeBack, in mergeback.go, is the one way back, run once at cut-over with both apps closed.
 package legacy
 
 import (
@@ -44,8 +46,9 @@ var (
 	// can't be made read-only.
 	ErrSharedFolder = errors.New("this app and 0.1.x use the same folder")
 
-	// ErrSourceBusy means the 0.1.x database kept changing while it was being copied.
-	ErrSourceBusy = errors.New("the 0.1.x database kept changing during the copy")
+	// ErrSourceBusy means a database kept changing while it was being copied: the app it belongs to
+	// was writing it.
+	ErrSourceBusy = errors.New("a database kept changing while it was being copied")
 
 	// ErrOwnRecordings means Replace would set aside a library holding recordings this app made, and
 	// DiscardOwnRecordings wasn't set.
@@ -133,7 +136,7 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	staged := target + ".importing"
 	removeDatabase(staged)
 	defer removeDatabase(staged)
-	if err := copyStable(source, staged); err != nil {
+	if err := copyStable(source, staged, "the 0.1.x database"); err != nil {
 		return Result{}, err
 	}
 	result, err := prepare(ctx, staged, opts.Logger)
@@ -368,10 +371,11 @@ func plural(n int, one, many string) string {
 	return fmt.Sprintf("%d %s", n, many)
 }
 
-// copyStable copies the database and its write-ahead log. 0.1.x may be running, so the copy only
-// counts when neither file changed while it was being made; SQLite then replays the log in the copy
-// exactly as it would after a crash. The shared-memory file isn't copied: SQLite rebuilds it.
-func copyStable(source, staged string) error {
+// copyStable copies a database and its write-ahead log; what names it in errors. The app it belongs
+// to may be running, so the copy only counts when neither file changed while it was being made;
+// SQLite then replays the log in the copy exactly as it would after a crash. The shared-memory file
+// isn't copied: SQLite rebuilds it.
+func copyStable(source, staged, what string) error {
 	for attempt := 0; attempt < copyAttempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(copyRetryGap)
@@ -379,16 +383,16 @@ func copyStable(source, staged string) error {
 		removeDatabase(staged)
 		before := fingerprint(source)
 		if err := copyFile(source, staged); err != nil {
-			return fmt.Errorf("copy the 0.1.x database: %w", err)
+			return fmt.Errorf("copy %s: %w", what, err)
 		}
 		if err := copyFile(source+"-wal", staged+"-wal"); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("copy the 0.1.x database's log: %w", err)
+			return fmt.Errorf("copy the log of %s: %w", what, err)
 		}
 		if fingerprint(source) == before {
 			return nil
 		}
 	}
-	return fmt.Errorf("%w. Wait until 0.1.x is idle, or close it, and try again", ErrSourceBusy)
+	return fmt.Errorf("%w: %s. Wait until the app that writes it is idle, or close it, and try again", ErrSourceBusy, what)
 }
 
 // fingerprint is the size and modification time of the database and its log.
@@ -490,18 +494,26 @@ func setAside(target string, now time.Time) (string, error) {
 		return "", nil
 	}
 	backup := target + ".before-import." + now.Format("20060102-150405")
-	if err := rename(target, backup); err != nil {
+	if err := moveAside(target, backup); err != nil {
 		return "", fmt.Errorf("set this app's database aside (is the app still running?): %w", err)
+	}
+	return backup, nil
+}
+
+// moveAside renames a database to backup together with its log and shared-memory files, all or
+// nothing: a database moved without its log would leave that log to be replayed into whatever
+// database comes next.
+func moveAside(target, backup string) error {
+	if err := rename(target, backup); err != nil {
+		return err
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if err := rename(target+suffix, backup+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-			// All or nothing: a database set aside without its log would leave that log to be
-			// replayed into whatever database comes next.
 			restore(backup, target)
-			return "", fmt.Errorf("set this app's database aside: %w", err)
+			return err
 		}
 	}
-	return backup, nil
+	return nil
 }
 
 // rename is os.Rename, as a seam for the test of a move that fails part way.
