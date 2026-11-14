@@ -31,9 +31,12 @@ const (
 	defaultAutoInstallGrace      = 10 * time.Minute
 	defaultAutoInstallIdleChecks = 2
 
-	// feedTimeout bounds one check. The download has no timeout of its own: a slow line is fine, and
-	// shutdown cancels it.
+	// feedTimeout bounds one check. The download has no overall limit, because a slow line is fine
+	// and shutdown cancels it, but one that stops delivering bytes is given up (download.go).
 	feedTimeout = 30 * time.Second
+
+	// responseHeaderTimeout bounds the wait for a response's headers, for the feed and the download.
+	responseHeaderTimeout = 30 * time.Second
 )
 
 // Status is where the update lifecycle is.
@@ -121,7 +124,7 @@ type Options struct {
 	Owner, Repo string
 	// FeedBaseURL defaults to DefaultFeedBaseURL. Tests point it at an httptest server.
 	FeedBaseURL string
-	// HTTPClient defaults to a plain client.
+	// HTTPClient defaults to a client that gives up on a server that never answers.
 	HTTPClient *http.Client
 	// DownloadDir holds downloaded installers.
 	DownloadDir string
@@ -292,7 +295,10 @@ func NewController(opts Options) (*Controller, error) {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{}
+		// A server that takes the request and never answers is given up on rather than waited for.
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ResponseHeaderTimeout = responseHeaderTimeout
+		client = &http.Client{Transport: transport}
 	}
 	base := opts.FeedBaseURL
 	if base == "" {

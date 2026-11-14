@@ -180,6 +180,81 @@ func TestACancelledDownloadLeavesNoFile(t *testing.T) {
 	}
 }
 
+// A connection that stays open and sends nothing more, as a proxy or an antivirus web shield can
+// leave one, has to end the download, or the updater would wait on it until the app restarts.
+func TestAStalledDownloadIsGivenUp(t *testing.T) {
+	cases := map[string]bool{"after some of the file": true, "before any headers": false}
+	for name, sendSome := range cases {
+		t.Run(name, func(t *testing.T) {
+			released := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if sendSome {
+					w.Header().Set("Content-Length", "1000000")
+					_, _ = w.Write(make([]byte, 1000))
+					w.(http.Flusher).Flush()
+				}
+				select {
+				case <-r.Context().Done():
+				case <-released:
+				}
+			}))
+			defer srv.Close()
+			defer close(released)
+			dir := t.TempDir()
+			d := &downloader{client: srv.Client(), dir: dir, stallTimeout: 300 * time.Millisecond}
+			rel := &release{Version: "1.3.0", InstallerName: InstallerName("1.3.0"), InstallerURL: srv.URL, SHA256: digestOf(nil)}
+
+			result := make(chan error, 1)
+			go func() {
+				_, err := d.fetch(context.Background(), rel, func(int) {})
+				result <- err
+			}()
+			select {
+			case err := <-result:
+				if !errors.Is(err, errStalled) {
+					t.Fatalf("err = %v, want a stall", err)
+				}
+				// The controller reads a cancellation as its own shutdown and reports nothing.
+				if errors.Is(err, context.Canceled) {
+					t.Fatalf("err = %v reads as a cancellation", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the download still waits on a connection that sends nothing")
+			}
+			entries, _ := os.ReadDir(dir)
+			if len(entries) != 0 {
+				t.Fatalf("left %d files behind", len(entries))
+			}
+		})
+	}
+}
+
+// The watchdog times the gaps between bytes, not the whole download.
+func TestASlowDownloadThatKeepsMovingFinishes(t *testing.T) {
+	body := bytes.Repeat([]byte("slow"), 3000)
+	const chunks = 12
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		step := len(body) / chunks
+		for i := 0; i < len(body); i += step {
+			_, _ = w.Write(body[i:min(i+step, len(body))])
+			w.(http.Flusher).Flush()
+			time.Sleep(100 * time.Millisecond)
+		}
+	}))
+	defer srv.Close()
+	d := &downloader{client: srv.Client(), dir: t.TempDir(), stallTimeout: 800 * time.Millisecond}
+	rel := &release{Version: "1.3.0", InstallerName: InstallerName("1.3.0"), InstallerURL: srv.URL, SHA256: digestOf(body)}
+
+	start := time.Now()
+	if _, err := d.fetch(context.Background(), rel, func(int) {}); err != nil {
+		t.Fatalf("a download slower than the stall timeout but never quiet for that long failed: %v", err)
+	}
+	if took := time.Since(start); took < d.stallTimeout {
+		t.Fatalf("the download took %s, too quick to show the watchdog only times the gaps", took)
+	}
+}
+
 func TestAnInstallerNameWithAPathIsRefused(t *testing.T) {
 	d := &downloader{client: http.DefaultClient, dir: t.TempDir()}
 	for _, name := range []string{"", `..\evil.exe`, "../evil.exe", `C:\evil.exe`, "sub/evil.exe"} {
