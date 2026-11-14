@@ -1,0 +1,60 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/raorbit/dota-recorder-go/internal/appinfo"
+)
+
+// listenError is a port the app couldn't open, kept apart so the startup dialog can name the port.
+type listenError struct {
+	name string
+	port int
+	err  error
+}
+
+func (e *listenError) Error() string { return fmt.Sprintf("listen for %s: %v", e.name, e.err) }
+func (e *listenError) Unwrap() error { return e.err }
+
+// showStartupFailure tells the user the app couldn't start. A launch at sign-in has no window, so
+// without this the process would vanish while the user believes it is recording.
+func showStartupFailure(err error, logDir string) {
+	// A NUL would end the text early, and UTF16PtrFromString refuses one.
+	text, _ := windows.UTF16PtrFromString(strings.ReplaceAll(startupFailureMessage(err, logDir), "\x00", ""))
+	caption, _ := windows.UTF16PtrFromString(appinfo.ProductName)
+	_, _ = windows.MessageBox(0, text, caption, windows.MB_OK|windows.MB_ICONERROR|windows.MB_TOPMOST|windows.MB_SETFOREGROUND)
+}
+
+// startupFailureMessage is what the startup dialog says: the cause in plain words where it is known,
+// the error itself, and where the log is.
+func startupFailureMessage(err error, logDir string) string {
+	var b strings.Builder
+	b.WriteString(appinfo.ProductName + " couldn't start, so it isn't recording.\n\n")
+	if cause := plainCause(err); cause != "" {
+		b.WriteString(cause + "\n\n")
+	}
+	b.WriteString("What went wrong: " + err.Error())
+	if logDir != "" {
+		b.WriteString("\n\nThe log in " + logDir + " has the details.")
+	}
+	return b.String()
+}
+
+func plainCause(err error) string {
+	var listen *listenError
+	switch {
+	case errors.As(err, &listen) && errors.Is(err, windows.WSAEADDRINUSE):
+		return fmt.Sprintf("Port %d is in use. Another program has it, or the app is already running under another Windows account.", listen.port)
+	case errors.As(err, &listen) && errors.Is(err, windows.WSAEACCES):
+		return fmt.Sprintf("Windows won't let it use port %d. The port may sit in a range Windows keeps for itself (Hyper-V and WSL reserve some), or another program may hold it.", listen.port)
+	case errors.As(err, &listen):
+		return fmt.Sprintf("It couldn't open port %d.", listen.port)
+	case strings.Contains(err.Error(), "database"):
+		return "Its database couldn't be opened or brought up to date. The disk may be full, or another program may have the database open."
+	}
+	return ""
+}

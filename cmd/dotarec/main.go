@@ -12,6 +12,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/raorbit/dota-recorder-go/build"
@@ -37,6 +38,7 @@ func run() int {
 	logDir, err := appinfo.LogDir()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "dotarec:", err)
+		showStartupFailure(err, "")
 		return 1
 	}
 	logger, wailsLogger, logFile := logging.New(logDir)
@@ -44,6 +46,8 @@ func run() int {
 
 	if err := serve(logger, wailsLogger); err != nil {
 		logger.Error("dotarec: exiting", "err", err)
+		// On a hidden launch too: that is the one nobody would otherwise notice.
+		showStartupFailure(err, logDir)
 		return 1
 	}
 	return 0
@@ -78,6 +82,16 @@ func serve(logger, wailsLogger *slog.Logger) error {
 	}
 	updates, stopUpdates := context.WithCancel(context.Background())
 	defer stopUpdates()
+	// Once, whichever way the app goes: its own quit, or a failure after the recorder has started,
+	// which would otherwise leave OBS and the recorder's loops running until the process exits.
+	shutdown := sync.OnceFunc(func() {
+		stopUpdates()
+		// The listeners first, so no frame reaches a recorder that's closing.
+		servers.shutdown()
+		if recorder != nil {
+			recorder.Shutdown()
+		}
+	})
 	app := shell.New(shell.Config{
 		Hidden:         slices.Contains(os.Args[1:], shell.HiddenFlag),
 		BridgeToken:    token,
@@ -86,16 +100,9 @@ func serve(logger, wailsLogger *slog.Logger) error {
 		WebviewDataDir: webviewData,
 		Logger:         logger,
 		WailsLogger:    wailsLogger,
-		OnShutdown: func() {
-			stopUpdates()
-			// The listeners first, so no frame reaches a recorder that's closing.
-			servers.shutdown()
-			if recorder != nil {
-				recorder.Shutdown()
-			}
-		},
-		Status: status,
-		Prefs:  prefs,
+		OnShutdown:     shutdown,
+		Status:         status,
+		Prefs:          prefs,
 	})
 	// After an unattended update the new version comes back the way the old one was: in the tray.
 	// Read only now, so a second launch that exits inside shell.New can't use the marker up.
@@ -109,6 +116,7 @@ func serve(logger, wailsLogger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	defer shutdown()
 	if err := servers.start("bridge", appinfo.BridgePort, recorder.BridgeHandler()); err != nil {
 		return err
 	}
@@ -175,7 +183,7 @@ func (l *loopbackServers) start(name string, port int, handler http.Handler) err
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		return fmt.Errorf("listen for %s: %w", name, err)
+		return &listenError{name: name, port: port, err: err}
 	}
 	server := &http.Server{
 		Handler:           handler,
