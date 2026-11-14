@@ -80,14 +80,20 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 ; An update skips this (update-args.nsh says how the installer knows it is one). The rule is keyed
 ; to the port rather than the install path, so it stays valid across updates, and the "runas" verb
 ; would raise a UAC prompt even under /S.
+;
+; Every program the installer starts is named by its full path, here and in StopRunningApp. Windows
+; looks for a bare name in the installer's own folder first, and a downloaded installer sits in
+; Downloads, where any web page can leave a cmd.exe or a taskkill.exe (installer_windows_test.go
+; holds the line). After /c, cmd drops the first and last quote of the line it is given, which is why
+; each such line is wrapped in one more pair.
 !macro AddFirewallRule
   DetailPrint "Scoping the OBS control port (${OBS_WS_PORT}) to loopback (may prompt for administrator)..."
-  ExecShellWait "runas" "cmd.exe" '/c netsh advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT} & netsh advfirewall firewall add rule name="${FIREWALL_RULE}" dir=in action=block protocol=TCP localport=${OBS_WS_PORT}' SW_HIDE
+  ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c ""$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT} & "$SYSDIR\netsh.exe" advfirewall firewall add rule name="${FIREWALL_RULE}" dir=in action=block protocol=TCP localport=${OBS_WS_PORT}"' SW_HIDE
 !macroend
 
 !macro RemoveFirewallRule
   DetailPrint "Removing the OBS control port firewall rule..."
-  ExecShellWait "runas" "cmd.exe" '/c netsh advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT}' SW_HIDE
+  ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c ""$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT}"' SW_HIDE
 !macroend
 
 ; Windows 11 ships the WebView2 runtime. An older Windows 10 may not have it, and without it the
@@ -115,7 +121,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 !macro StopRunningApp
   StrCpy $1 0
   ${Do}
-    nsExec::Exec 'cmd /c tasklist /FI "IMAGENAME eq ${PRODUCT_EXE}" /NH | find /I "${PRODUCT_EXE}" >nul'
+    nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${PRODUCT_EXE}" /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXE}" >nul"'
     Pop $0
     ${If} $0 != 0
       ${ExitDo}
@@ -123,7 +129,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
     Sleep 500
     IntOp $1 $1 + 1
   ${LoopUntil} $1 >= 30
-  nsExec::Exec 'taskkill /F /IM ${PRODUCT_EXE}'
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${PRODUCT_EXE}'
   Pop $0
   Sleep 500
 !macroend
