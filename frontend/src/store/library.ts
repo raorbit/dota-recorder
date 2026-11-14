@@ -22,6 +22,7 @@ import {
   retryEnrichment as apiRetryEnrichment,
   toStatus,
   StatusSocket,
+  type MatchDeleteOutcome,
   type MatchSummary,
   type Clip,
   type BucketCounts,
@@ -31,6 +32,7 @@ import {
 import type { Bucket } from './buckets';
 import type { UpdateState } from '../api/bridge-contract';
 import { mergeLibraryLoad } from '../lib/library-load';
+import { deleteFailureMessage } from '../lib/delete-labels';
 import {
   applyMatchesDeleted,
   applyMatchVideosDeleted,
@@ -69,6 +71,9 @@ export interface LibraryState {
   // in-app banner only; the OS notification is the Electron main process's (it outlives the window).
   // Cleared via setDiskWarning(null) when the banner is dismissed.
   readonly diskWarning: DiskWarning | null;
+  // Why the last recording or clip delete failed, or null. Backs the delete-failure banner; cleared
+  // when the banner is dismissed or another delete starts.
+  readonly deleteError: string | null;
   // Latest app-update snapshot pushed by the Electron main process (electron-updater), or null
   // outside Electron / before the first push. Drives the Settings update row + the Sidebar
   // "update ready" dot. Fed by startLibrary's onUpdateState subscription.
@@ -106,6 +111,7 @@ export interface LibraryState {
   readonly toggleClipStar: (id: number, starred: boolean) => Promise<void>;
   // Delete a recording — never its clips (they have their own delete). A recording with clips
   // survives as a videoless stub row (the clips need their parent); a clipless one drops entirely.
+  // The four delete actions never reject: a failure lands in deleteError and reloads the list.
   readonly deleteMatch: (id: number) => Promise<void>;
   // Bulk-delete several recordings at once (the table's multi-select). Deletes each server-side,
   // then applies the same rule to all survivors and refreshes counts in one shot.
@@ -115,6 +121,7 @@ export interface LibraryState {
   // Bulk-delete several clips at once (the Clips bucket's multi-select), mirroring deleteMatches:
   // each deletes server-side, then one state update + one counts refresh for all of them.
   readonly deleteClips: (ids: readonly number[]) => Promise<void>;
+  readonly setDeleteError: (message: string | null) => void;
   readonly setDiskWarning: (warning: DiskWarning | null) => void;
   readonly setUpdate: (update: UpdateState | null) => void;
   // A `silent` reload (reconnect reconciliation) refreshes in the background without flipping the
@@ -140,6 +147,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     if (get().loadState === 'loading') set({ loadState: 'ready' });
   };
 
+  // A delete that failed: say why in the banner, and reload in the background so the list shows what
+  // the core actually holds rather than what this window last believed. Silent, so an open player
+  // isn't torn down by the spinner. The reload refreshes the counts too.
+  const reportDeleteFailure = (message: string): void => {
+    set({ deleteError: message });
+    void get().load({ silent: true });
+  };
+
   return {
     matches: [],
     clips: [],
@@ -147,6 +162,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     status: null,
     loadState: 'idle',
     diskWarning: null,
+    deleteError: null,
     update: null,
 
     bucket: 'ranked',
@@ -172,6 +188,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
         clipPlayToken: s.clipPlayToken + 1,
       })),
     setStatus: (status) => set({ status }),
+    setDeleteError: (deleteError) => set({ deleteError }),
     setDiskWarning: (diskWarning) => set({ diskWarning }),
     setUpdate: (update) => set({ update }),
 
@@ -231,9 +248,16 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     // SERVER reports it took (its decision is made from the clip table under its maintenance lock;
     // our own clips list can lag it by the ~200ms clip.created reload window, so guessing locally can
     // drop a row the server stubbed). Only a missing outcome (older core) falls back to the local
-    // guess. Rethrows so the caller can surface a failure.
+    // guess. A failure is reported here (banner + reload) rather than rethrown.
     deleteMatch: async (id) => {
-      const outcome = await apiDeleteMatch(id);
+      set({ deleteError: null });
+      let outcome: MatchDeleteOutcome | null;
+      try {
+        outcome = await apiDeleteMatch(id);
+      } catch (err) {
+        reportDeleteFailure(deleteFailureMessage('recording', 1, 1, err));
+        return;
+      }
       // A coalesced match.* frame fires load() every ~200ms, so a load() that fetched the list BEFORE
       // this delete committed server-side may still be in flight; invalidate it so it can't resurrect
       // the just-deleted row (and so it doesn't leave the table wedged on the spinner).
@@ -256,26 +280,37 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     // Bulk-delete (table multi-select). Deletes each server-side first — sequentially, bounded by the
     // small selection size — then applies the server-reported branches for all survivors in ONE state
     // update and refreshes counts once (rather than the per-row count fetch deleteMatch does). A
-    // single failed delete is skipped so the rest still go; the next load() reconciles any straggler.
+    // single failed delete is skipped so the rest still go, then reported once (banner + reload).
     deleteMatches: async (ids) => {
+      set({ deleteError: null });
       const removed = new Set<number>();
       const stubbed = new Set<number>();
       const unknown = new Set<number>(); // no outcome in the response (older core) -> local guess
+      let failed = 0;
+      let firstFailure: unknown = null;
       for (const id of ids) {
         try {
           const outcome = await apiDeleteMatch(id);
           (outcome === 'deleted' ? removed : outcome === 'stubbed' ? stubbed : unknown).add(id);
-        } catch {
-          /* skip this one; the rest still delete and the next load() reconciles */
+        } catch (err) {
+          if (failed === 0) firstFailure = err;
+          failed++;
         }
       }
-      if (removed.size === 0 && stubbed.size === 0 && unknown.size === 0) return;
-      invalidatePendingLoad();
-      set((s) => {
-        let next: DeleteSlice = applyMatchVideosDeleted(s, stubbed);
-        next = applyMatchesDeleted(next, removed);
-        return applyRecordingsDeleted(next, unknown);
-      });
+      const succeeded = removed.size + stubbed.size + unknown.size;
+      if (succeeded > 0) {
+        invalidatePendingLoad();
+        set((s) => {
+          let next: DeleteSlice = applyMatchVideosDeleted(s, stubbed);
+          next = applyMatchesDeleted(next, removed);
+          return applyRecordingsDeleted(next, unknown);
+        });
+      }
+      if (failed > 0) {
+        reportDeleteFailure(deleteFailureMessage('recording', failed, ids.length, firstFailure));
+        return;
+      }
+      if (succeeded === 0) return;
       try {
         set({ counts: await fetchBucketCounts() });
       } catch {
@@ -286,9 +321,15 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     // Permanently delete one clip (the Clips bucket's right-click delete). Pessimistic like
     // deleteMatch: server-side first, then drop the row locally (clearing a clip auto-play that
     // pointed at it) and refresh the Clips badge. The player's own strip follows the clip.deleted
-    // frame the core publishes. Rethrows so the caller can surface a failure.
+    // frame the core publishes. A failure is reported here (banner + reload) rather than rethrown.
     deleteClip: async (id) => {
-      await apiDeleteClip(id);
+      set({ deleteError: null });
+      try {
+        await apiDeleteClip(id);
+      } catch (err) {
+        reportDeleteFailure(deleteFailureMessage('clip', 1, 1, err));
+        return;
+      }
       invalidatePendingLoad();
       set((s) => applyClipDeleted(s, id));
       try {
@@ -301,20 +342,30 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     // Bulk clip delete (the Clips bucket's multi-select). Mirrors deleteMatches: each delete runs
     // server-side first — sequentially, bounded by the small selection size — then all removals land
     // in ONE state update with a single counts refresh. A failed delete is skipped so the rest still
-    // go; the next load() reconciles any straggler.
+    // go, then reported once (banner + reload).
     deleteClips: async (ids) => {
+      set({ deleteError: null });
       const removed = new Set<number>();
+      let failed = 0;
+      let firstFailure: unknown = null;
       for (const id of ids) {
         try {
           await apiDeleteClip(id);
           removed.add(id);
-        } catch {
-          /* skip this one; the rest still delete and the next load() reconciles */
+        } catch (err) {
+          if (failed === 0) firstFailure = err;
+          failed++;
         }
       }
+      if (removed.size > 0) {
+        invalidatePendingLoad();
+        set((s) => applyClipsDeleted(s, removed));
+      }
+      if (failed > 0) {
+        reportDeleteFailure(deleteFailureMessage('clip', failed, ids.length, firstFailure));
+        return;
+      }
       if (removed.size === 0) return;
-      invalidatePendingLoad();
-      set((s) => applyClipsDeleted(s, removed));
       try {
         set({ counts: await fetchBucketCounts() });
       } catch {
@@ -351,8 +402,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
  * Wires the library store to live data: kicks off the initial load, primes the
  * status from a one-shot GET /status, and subscribes to the StatusSocket. The
  * socket drives the live status card and triggers a list refresh when the core
- * pushes a `match.recorded` / `match.enriched` / `retention.swept` frame; a
- * low-disk `error` frame surfaces the banner.
+ * pushes a `match.recorded` / `match.enriched` / `match.deleted` / `retention.swept`
+ * frame; a low-disk `error` frame surfaces the banner.
  *
  * On reconnect it reconciles (a silent library refetch + status re-prime) so
  * events missed while the socket was down are picked up.
@@ -418,9 +469,11 @@ export function startLibrary(): () => void {
   });
 
   // Beyond `status` frames, the socket forwards library-mutating events (match.recorded /
-  // match.enriched / match.enrichFailed AND retention.swept) via onEvent. Any of them re-loads the
-  // list + counts so an enriched row jumps Unsorted -> its real bucket, a swept row drops, and the
-  // sidebar badges refresh together.
+  // match.enriched / match.enrichFailed / match.deleted AND retention.swept) via onEvent. Any of them
+  // re-loads the list + counts so an enriched row jumps Unsorted -> its real bucket, a swept or
+  // deleted row drops, and the sidebar badges refresh together. match.deleted matters most for a
+  // delete that waited behind an archive pass: it arrives whenever the core gets to it, even when the
+  // window that asked was closed and reopened in the meantime.
   //
   // Coalesce bursts: a backlog enriching can fire several frames in quick succession. The store's
   // loadToken already prevents stale results from clobbering, but without coalescing each frame still

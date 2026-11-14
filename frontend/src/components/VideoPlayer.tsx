@@ -16,9 +16,10 @@ import {
 import { bucketLabelOf } from '../store/buckets';
 import { heroDisplayName } from '../data/heroes';
 import { clipLabel } from '../lib/clip-format';
+import { deleteFailureMessage } from '../lib/delete-labels';
 import { markerSeekTarget, shouldShowVodOverlay } from '../lib/marker-overlay';
 import { SPACE_OWNING_TARGETS, shouldSpaceTogglePlayback } from '../lib/playback-hotkeys';
-import { shouldShowNoVideoPlaceholder, retentionAffectsMatch } from '../lib/video-availability';
+import { shouldShowNoVideoPlaceholder, libraryEventRemovesVideo } from '../lib/video-availability';
 import { useLibraryStore } from '../store/library';
 import { PopupMenu } from './PopupMenu';
 import './video-player.css';
@@ -169,6 +170,7 @@ export function VideoPlayer({
   // Refresh the library list/counts after a clip delete so the "Clips" bucket + badge stay in sync
   // immediately (the clip.deleted frame also lands, but the local reload is instant).
   const reloadLibrary = useLibraryStore((s) => s.load);
+  const setDeleteError = useLibraryStore((s) => s.setDeleteError);
 
   const matchId = match?.id ?? null;
 
@@ -293,12 +295,13 @@ export function VideoPlayer({
         });
     };
 
-    // A retention pass may prune THIS match's VOD while it's open. On retention.swept, if the payload
-    // pruned this match, refresh full-VOD availability from the server rather than trusting the
-    // videoPath cached at selection time — the file may now be gone, so the stale videoUrl would 404.
+    // A retention pass, or a recording delete from any window, may remove THIS match's VOD while it's
+    // open. On a retention.swept that pruned it or a match.deleted for it, refresh full-VOD
+    // availability from the server rather than trusting the videoPath cached at selection time — the
+    // file may now be gone, so the stale videoUrl would 404.
     const offEvents = socket.onEvent((evt) => {
       if (cancelled) return;
-      if (evt.type !== 'retention.swept' || !retentionAffectsMatch(evt.payload, id)) return;
+      if (!libraryEventRemovesVideo(evt, id)) return;
       refreshVideoUrl();
     });
 
@@ -638,6 +641,7 @@ export function VideoPlayer({
   // through the right-click menu's armed confirm. If the deleted clip was playing, fall
   // back to the full VOD.
   async function onDeleteClip(clip: Clip): Promise<void> {
+    setDeleteError(null); // as the store's deletes do: the banner speaks for the latest attempt
     try {
       await deleteClip(clip.id);
       if (activeClipId === clip.id) {
@@ -655,8 +659,11 @@ export function VideoPlayer({
       // sidebar badge drop the deleted clip immediately (the core also publishes a clip.deleted frame,
       // which the store follows too, but this local reload doesn't wait for the round-trip).
       void reloadLibrary();
-    } catch {
-      /* leave the row; the next clip.* frame / re-select reconciles */
+    } catch (err) {
+      // Leave the row, which the core still has, and say why in the delete-failure banner. The silent
+      // reload refreshes the Clips bucket in case the clip went some other way meanwhile.
+      setDeleteError(deleteFailureMessage('clip', 1, 1, err));
+      void reloadLibrary({ silent: true });
     }
   }
 
@@ -1070,7 +1077,7 @@ export function VideoPlayer({
             role="menuitem"
             onClick={() => {
               if (clipMenuDeleteArmed) {
-                // onDeleteClip swallows its own failure (the strip row stays for a retry).
+                // onDeleteClip reports its own failure (the banner; the strip row stays for a retry).
                 void onDeleteClip(clipMenu.clip);
                 closeClipMenu();
               } else {

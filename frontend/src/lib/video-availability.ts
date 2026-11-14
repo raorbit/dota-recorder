@@ -22,3 +22,18 @@ export function retentionAffectsMatch(payload: unknown, matchId: number): boolea
   const ids = (payload as { deletedIds?: unknown }).deletedIds;
   return Array.isArray(ids) && ids.includes(matchId);
 }
+
+// Whether a library frame may have taken the given match's VOD away: a retention.swept that pruned it,
+// or a match.deleted for it, whichever window asked for the delete. The open player then re-derives
+// full-VOD availability from the server. A fully deleted row also drops out of the selection, but a
+// recording with clips survives as a videoless stub that can stay selected, and the stream cached for
+// it would otherwise point at the unlinked file.
+export function libraryEventRemovesVideo(
+  evt: { readonly type: string; readonly payload: unknown },
+  matchId: number,
+): boolean {
+  if (evt.type === 'retention.swept') return retentionAffectsMatch(evt.payload, matchId);
+  if (evt.type !== 'match.deleted') return false;
+  if (typeof evt.payload !== 'object' || evt.payload === null) return false;
+  return (evt.payload as { id?: unknown }).id === matchId;
+}

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { shouldShowNoVideoPlaceholder, retentionAffectsMatch } from './video-availability';
+import {
+  shouldShowNoVideoPlaceholder,
+  retentionAffectsMatch,
+  libraryEventRemovesVideo,
+} from './video-availability';
 
 describe('shouldShowNoVideoPlaceholder', () => {
   it('shows the placeholder for a no-VOD row over the full VOD (no clip playing)', () => {
@@ -35,5 +39,45 @@ describe('retentionAffectsMatch', () => {
     expect(retentionAffectsMatch(null, 2)).toBe(false);
     expect(retentionAffectsMatch('nope', 2)).toBe(false);
     expect(retentionAffectsMatch({ deletedIds: 'x' }, 2)).toBe(false);
+  });
+});
+
+describe('libraryEventRemovesVideo', () => {
+  it('follows retentionAffectsMatch for a retention.swept frame', () => {
+    expect(
+      libraryEventRemovesVideo({ type: 'retention.swept', payload: { deletedIds: [2] } }, 2),
+    ).toBe(true);
+    expect(
+      libraryEventRemovesVideo({ type: 'retention.swept', payload: { deletedIds: [3] } }, 2),
+    ).toBe(false);
+  });
+
+  it('is true for a match.deleted frame naming the match, whichever branch the core took', () => {
+    // A stubbed delete keeps the row (and so the selection), but its video is gone all the same.
+    expect(
+      libraryEventRemovesVideo(
+        { type: 'match.deleted', payload: { id: 2, outcome: 'stubbed' } },
+        2,
+      ),
+    ).toBe(true);
+    expect(
+      libraryEventRemovesVideo(
+        { type: 'match.deleted', payload: { id: 2, outcome: 'deleted' } },
+        2,
+      ),
+    ).toBe(true);
+  });
+
+  it('is false for a match.deleted frame about another match, or a malformed one', () => {
+    expect(libraryEventRemovesVideo({ type: 'match.deleted', payload: { id: 3 } }, 2)).toBe(false);
+    expect(libraryEventRemovesVideo({ type: 'match.deleted', payload: null }, 2)).toBe(false);
+    expect(libraryEventRemovesVideo({ type: 'match.deleted', payload: { id: '2' } }, 2)).toBe(
+      false,
+    );
+  });
+
+  it('is false for the other library frames', () => {
+    expect(libraryEventRemovesVideo({ type: 'match.enriched', payload: { id: 2 } }, 2)).toBe(false);
+    expect(libraryEventRemovesVideo({ type: 'match.recorded', payload: { id: 2 } }, 2)).toBe(false);
   });
 });

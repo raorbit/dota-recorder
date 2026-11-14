@@ -50,6 +50,23 @@ function matchesCallCount(): number {
   return fetchMock.mock.calls.filter((c) => String(c[0]).includes('/matches')).length;
 }
 
+// The stubbed core: an empty library, an idle status, and every request succeeding.
+function answerAsCore(url: unknown): Promise<unknown> {
+  const u = String(url);
+  const json = u.includes('/buckets/counts')
+    ? EMPTY_COUNTS
+    : u.includes('/status')
+      ? IDLE_STATUS
+      : u.includes('/clips')
+        ? []
+        : []; // '/matches'
+  return Promise.resolve({
+    ok: true,
+    json: async () => json,
+    text: async () => JSON.stringify(json),
+  });
+}
+
 // Flush pending microtasks (fetch/allSettled resolutions) without advancing wall-clock timers.
 async function flush(): Promise<void> {
   await vi.advanceTimersByTimeAsync(0);
@@ -65,22 +82,9 @@ beforeEach(() => {
     status: null,
     loadState: 'idle',
     diskWarning: null,
+    deleteError: null,
   });
-  fetchMock = vi.fn((url: unknown) => {
-    const u = String(url);
-    const json = u.includes('/buckets/counts')
-      ? EMPTY_COUNTS
-      : u.includes('/status')
-        ? IDLE_STATUS
-        : u.includes('/clips')
-          ? []
-          : []; // '/matches'
-    return Promise.resolve({
-      ok: true,
-      json: async () => json,
-      text: async () => JSON.stringify(json),
-    });
-  });
+  fetchMock = vi.fn(answerAsCore);
   vi.stubGlobal('fetch', fetchMock);
   vi.stubGlobal('WebSocket', FakeWebSocket);
   vi.stubGlobal('window', {});
@@ -142,5 +146,100 @@ describe('startLibrary storage-events wiring', () => {
 
     expect(matchesCallCount()).toBeGreaterThan(before);
     teardown();
+  });
+});
+
+describe('startLibrary match.deleted wiring', () => {
+  it('refetches the library on a match.deleted frame', async () => {
+    // The frame a delete that waited behind an archive pass sends once it lands, whichever window
+    // asked for it and whether or not that window is still waiting on the response.
+    const teardown = startLibrary();
+    await flush();
+    const ws = FakeWebSocket.instances[0];
+    const before = matchesCallCount();
+
+    ws.emitMessage({ type: 'match.deleted', payload: { id: 7, outcome: 'deleted' } });
+    await vi.advanceTimersByTimeAsync(200); // scheduleReload's coalescing delay
+    await flush();
+
+    expect(matchesCallCount()).toBeGreaterThan(before);
+    teardown();
+  });
+});
+
+// A DELETE the core refuses with its JSON error body; every other request answers as answerAsCore.
+function failDeletes(failing: (url: string) => boolean): void {
+  fetchMock.mockImplementation((url: unknown, init?: { method?: string }) => {
+    if (init?.method === 'DELETE' && failing(String(url))) {
+      const body = { status: 404, error: 'Not Found', message: 'No match 7' };
+      return Promise.resolve({
+        ok: false,
+        status: 404,
+        statusText: 'Not Found',
+        json: async () => body,
+        text: async () => JSON.stringify(body),
+      });
+    }
+    return answerAsCore(url);
+  });
+}
+
+// GET /matches, the list a reload fetches (not DELETE /matches/{id}).
+function listCallCount(): number {
+  return fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/matches')).length;
+}
+
+describe('a failed delete', () => {
+  it('reports the reason and reloads the list instead of rejecting', async () => {
+    failDeletes(() => true);
+    const before = listCallCount();
+
+    await expect(useLibraryStore.getState().deleteMatch(7)).resolves.toBeUndefined();
+    await flush();
+
+    expect(useLibraryStore.getState().deleteError).toBe(
+      'The recording was not deleted: No match 7',
+    );
+    expect(listCallCount()).toBeGreaterThan(before);
+  });
+
+  it('reports the failures of a bulk delete once, after the rest went', async () => {
+    failDeletes((url) => url.endsWith('/matches/2'));
+    useLibraryStore.setState({ deleteError: 'an older failure' });
+    const before = listCallCount();
+
+    await useLibraryStore.getState().deleteMatches([1, 2, 3]);
+    await flush();
+
+    const deletes = fetchMock.mock.calls.filter((c) => c[1]?.method === 'DELETE');
+    expect(deletes.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(/\/matches\/1$/),
+      expect.stringMatching(/\/matches\/2$/),
+      expect.stringMatching(/\/matches\/3$/),
+    ]);
+    expect(useLibraryStore.getState().deleteError).toBe(
+      '1 of 3 recordings was not deleted: No match 7',
+    );
+    expect(listCallCount()).toBeGreaterThan(before);
+  });
+
+  it('reports a failed clip delete the same way', async () => {
+    failDeletes((url) => url.includes('/clips/'));
+    const before = listCallCount();
+
+    await useLibraryStore.getState().deleteClip(4);
+    await flush();
+
+    expect(useLibraryStore.getState().deleteError).toBe('The clip was not deleted: No match 7');
+    expect(listCallCount()).toBeGreaterThan(before);
+  });
+
+  it('clears an earlier failure once a delete goes through', async () => {
+    useLibraryStore.setState({ deleteError: 'an older failure' });
+
+    await useLibraryStore.getState().deleteClips([4, 5]);
+    await flush();
+
+    expect(useLibraryStore.getState().deleteError).toBeNull();
   });
 });

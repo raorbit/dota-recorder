@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Sidebar, type SettingsTab } from './components/Sidebar';
 import { DiskWarningBanner } from './components/DiskWarningBanner';
+import { DeleteErrorBanner } from './components/DeleteErrorBanner';
 import { VideoPlayer } from './components/VideoPlayer';
 import { FilterRow } from './components/FilterRow';
 import { MatchTable } from './components/MatchTable';
@@ -54,6 +55,8 @@ export function App(): React.JSX.Element {
       <main className="app-main">
         {/* Sticky low-disk warning, above whichever view is active so it shows everywhere. */}
         <DiskWarningBanner />
+        {/* A failed recording or clip delete, which would otherwise change nothing and say nothing. */}
+        <DeleteErrorBanner />
         {view === 'library' ? (
           <>
             <VideoPlayer

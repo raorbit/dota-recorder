@@ -74,9 +74,9 @@ func outsideClipFile(t *testing.T, f *clipFixture, name string) string {
 	return path
 }
 
-// tapClipEvents registers a session on the Hub directly, so a test sees what a window would be sent
+// tapEvents registers a session on the Hub directly, so a test sees what a window would be sent
 // without opening a socket.
-func tapClipEvents(t *testing.T, hub *Hub) *session {
+func tapEvents(t *testing.T, hub *Hub) *session {
 	t.Helper()
 	s := newSession()
 	if !hub.add(s) {
@@ -116,7 +116,7 @@ func TestCuttingAClipForAnUnknownMatchIsNotFound(t *testing.T) {
 
 func TestCuttingAClipQueuesItAndAnswersWithThePendingRow(t *testing.T) {
 	f := newClipFixture(t)
-	events := tapClipEvents(t, f.hub)
+	events := tapEvents(t, f.hub)
 
 	rec := f.do(http.MethodPost, fmt.Sprintf("/matches/%d/clips", f.matchID),
 		map[string]any{"startOffsetS": 30, "endOffsetS": 45.5, "label": "triple kill"})
@@ -265,7 +265,7 @@ func TestDeletingAClipTellsEveryWindow(t *testing.T) {
 	// The player's clip strip and the Clips bucket both drop the row on this frame, and neither polls.
 	f := newClipFixture(t)
 	id := f.clipAt(filepath.Join(f.videoDir, "evt.mp4"), "")
-	tap := tapClipEvents(t, f.hub)
+	tap := tapEvents(t, f.hub)
 
 	f.deleteClipRoute(id)
 

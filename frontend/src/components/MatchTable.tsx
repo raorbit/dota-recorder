@@ -445,13 +445,11 @@ function ClipTable(): React.JSX.Element {
                   setMenuDeleteArmed(true);
                   return;
                 }
+                // Neither rejects: a failure shows in the delete-failure banner and reloads the list.
                 if (count === 1) {
-                  // deleteClip rethrows on a failed API call; swallow it here (a stale row is
-                  // reconciled by the next load) so it can't surface as an unhandled rejection.
-                  void deleteClip(rowMenu.clip.id).catch(() => {});
+                  void deleteClip(rowMenu.clip.id);
                 } else {
-                  // deleteClips skips any failed delete; the next load() reconciles a straggler.
-                  void deleteClips(ids).catch(() => {});
+                  void deleteClips(ids);
                   setSelectedIds(new Set<number>());
                 }
                 closeRowMenu();
@@ -971,13 +969,11 @@ export function MatchTable(): React.JSX.Element {
                   setMenuDeleteArmed(true);
                   return;
                 }
+                // Neither rejects: a failure shows in the delete-failure banner and reloads the list.
                 if (count === 1) {
-                  // deleteMatch rethrows on a failed API call; swallow it here (a stale row is
-                  // reconciled by the next load) so it can't surface as an unhandled rejection.
-                  void deleteMatch(rowMenu.match.id).catch(() => {});
+                  void deleteMatch(rowMenu.match.id);
                 } else {
-                  // deleteMatches skips any failed delete; the next load() reconciles a straggler.
-                  void deleteMatches(ids).catch(() => {});
+                  void deleteMatches(ids);
                   setSelectedIds(new Set<number>());
                 }
                 closeRowMenu();
