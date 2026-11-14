@@ -2,6 +2,7 @@ package retention
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -259,6 +260,81 @@ func TestACrossVolumeMoveCopiesRepointsThenDeletesTheSource(t *testing.T) {
 	if row.VideoPath != dst || row.ThumbPath != filepath.Join(archive, "thumbs", prefixed(oldest, "old.jpg")) ||
 		row.FileSizeBytes == nil || *row.FileSizeBytes != 2*gib {
 		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestACopyCutShortNeverCarriesTheArchivedName(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 2*gib, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", 4*1024, 2_000, false)
+	dst := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+	// CopyFileW sizes its destination to the full length at once, so a copy the process exit cut short
+	// is full-size with a zero tail. This one stops there.
+	cutShort := func(o *ArchiverOptions) {
+		o.CopyFile = func(src, to string) error {
+			if to == dst {
+				t.Error("the copy should never be written under the archived name")
+			}
+			if err := os.WriteFile(to, nil, 0o644); err != nil {
+				return err
+			}
+			if err := os.Truncate(to, sizeOn(t, src)); err != nil {
+				return err
+			}
+			return errors.New("the process is gone")
+		}
+	}
+
+	result := f.archive(f.archiver(f.sweeper(), crossVolume, cutShort))
+
+	if len(result.MovedIDs) != 0 || exists(dst) || exists(dst+partialSuffix) {
+		t.Fatalf("nothing should be left on the archive: %+v", result)
+	}
+	if !exists(f.at("old.mp4")) || f.match(oldest).VideoPath != f.at("old.mp4") {
+		t.Fatal("the source and its row should be untouched")
+	}
+}
+
+func TestUnfinishedCopiesLeftByAnEarlierRunAreDeleted(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(50)
+	thumbs := filepath.Join(archive, "thumbs")
+	if err := os.MkdirAll(thumbs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plant := func(path string) string {
+		if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	stale := []string{
+		plant(filepath.Join(archive, "7-2026-01-01 10-00-00.mp4.partial")),
+		plant(filepath.Join(archive, "clip-3-7-clip-1.mp4.partial")),
+		plant(filepath.Join(thumbs, "7-2026-01-01 10-00-00.jpg.partial")),
+	}
+	kept := []string{
+		plant(filepath.Join(archive, "7-2026-01-01 10-00-00.mp4")),
+		plant(filepath.Join(archive, "holiday.mp4.partial")), // not a name the archiver writes
+	}
+	// A row boot recovery linked to a partial thumbnail keeps it.
+	referencedThumb := plant(filepath.Join(thumbs, "9-2026-01-02 10-00-00.jpg.partial"))
+	f.insertMatch(plant(filepath.Join(archive, "9-2026-01-02 10-00-00.mp4")), referencedThumb, ptr(1), false, 1_000)
+
+	f.archive(f.archiver(f.sweeper()))
+
+	for _, path := range stale {
+		if exists(path) {
+			t.Errorf("%s should be deleted", path)
+		}
+	}
+	for _, path := range append(kept, referencedThumb) {
+		if !exists(path) {
+			t.Errorf("%s should be kept", path)
+		}
 	}
 }
 
