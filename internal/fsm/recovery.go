@@ -29,7 +29,8 @@ const (
 // recorderBasename matches what this recorder writes, the only names the orphan scan may adopt. OBS's
 // default %CCYY-%MM-%DD %hh-%mm-%ss, with " (N)" on a collision; the archiver's "<matchId>-" prefix;
 // and the clip renderer's names. Anything else is the user's own file, and adopting it would hand it
-// to retention's oldest-first delete.
+// to retention's oldest-first delete. The OBS name is also what the user's own OBS writes, so a name
+// alone isn't provenance: adoption is also held to its folder's floor (adoption_floors.go).
 var recorderBasename = regexp.MustCompile(
 	`^(?:(?:\d+-)?\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}(?: \(\d+\))?\.(?:mp4|mkv|mov)|(?:clip-\d+-)?\d+-clip-\d+\.mp4)$`)
 
@@ -58,6 +59,8 @@ type RecoveryOptions struct {
 	Lock     sync.Locker // the storage maintenance lock shared with the retention passes
 	Now      func() int64
 	Logger   *slog.Logger
+	// DataDir holds the orphan adoption floors. Blank adopts and links no orphan recordings.
+	DataDir string
 }
 
 // Recovery reconciles what a crash left behind, at startup: every journaled recording becomes a match
@@ -68,6 +71,7 @@ type Recovery struct {
 	lock     sync.Locker
 	now      func() int64
 	log      *slog.Logger
+	dataDir  string
 
 	// bootWallMs is taken before GSI ingest or OBS can arm a recording. A file last modified at or
 	// after it was written by this boot, so it can't belong to a pre-crash journal row.
@@ -82,6 +86,7 @@ func NewRecovery(opts RecoveryOptions) *Recovery {
 		lock:       opts.Lock,
 		now:        opts.Now,
 		log:        opts.Logger,
+		dataDir:    opts.DataDir,
 		bootWallMs: opts.Now(),
 	}
 }
@@ -274,16 +279,25 @@ func (r *Recovery) reconcileOrphanVods(ctx context.Context) {
 		r.log.Warn("fsm: could not list referenced recordings, skipping the orphan scan", "err", err)
 		return
 	}
+	config := r.settings.Get()
+	roots := []string{config.VideoDir}
+	for _, location := range config.StorageLocations {
+		roots = append(roots, location.Path)
+	}
+	// Before anything is adopted, so a root new to this scan adopts nothing it already held.
+	floors := r.adoptionFloors(roots)
 	// Active drive: an unreferenced recording is a crash that lost its journaled path. Its OBS name
 	// carries no match id, so it's adopted as a standalone row.
-	r.scanOrphans(r.settings.Get().VideoDir, referenced, func(path string) { r.importOrphanVod(ctx, path) })
+	videoFloor := floors.of(config.VideoDir)
+	r.scanOrphans(config.VideoDir, referenced, func(path string) { r.importOrphanVod(ctx, path, videoFloor) })
 	// Archive drives: an unreferenced recording is the residue of an interrupted move, and its
 	// "<matchId>-" name recovers the original row rather than splitting off a duplicate.
-	for _, location := range r.settings.Get().StorageLocations {
+	for _, location := range config.StorageLocations {
 		if strings.TrimSpace(location.Path) == "" {
 			continue
 		}
-		r.scanOrphans(location.Path, referenced, func(path string) { r.recoverArchiveLeftover(ctx, path) })
+		archiveFloor := floors.of(location.Path)
+		r.scanOrphans(location.Path, referenced, func(path string) { r.recoverArchiveLeftover(ctx, path, archiveFloor) })
 	}
 }
 
@@ -352,8 +366,10 @@ func (r *Recovery) referencedVideoPaths(ctx context.Context) (map[string]struct{
 
 // recoverArchiveLeftover handles an unreferenced file on an archive drive: re-link it if its row lost
 // its file, delete it if the row is intact and this is provably the same bytes, and otherwise fall
-// back to the provenance-gated import.
-func (r *Recovery) recoverArchiveLeftover(ctx context.Context, path string) {
+// back to the provenance-gated import. Only that import is held to the floor: the re-link and the
+// delete need the file to carry its row's id and basename and match its size, which a user's file
+// doesn't, and a renamed file keeps its recording's modification time, which can predate the floor.
+func (r *Recovery) recoverArchiveLeftover(ctx context.Context, path string, floor adoptionFloor) {
 	name := filepath.Base(path)
 	if clipID, ok := leadingClipID(name); ok && r.recoverArchivedClipLeftover(ctx, path, clipID) {
 		return
@@ -369,7 +385,7 @@ func (r *Recovery) recoverArchiveLeftover(ctx context.Context, path string) {
 			return
 		}
 	}
-	r.importOrphanVod(ctx, path)
+	r.importOrphanVod(ctx, path, floor)
 }
 
 // settleMatchLeftover reports whether it fully handled the file.
@@ -544,9 +560,11 @@ func (r *Recovery) deleteQuietly(path string) {
 
 // linkOrphanVideo finds the leftover for a session that crashed before its path was journaled: the
 // newest unreferenced recording modified within the session's window. Only one file is ever in flight,
-// so the match is unambiguous.
+// so the match is unambiguous. A link makes the file a match's video as surely as an import does, so
+// it takes the same name gate and floor: a window of minutes can still hold the user's own recording.
 func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) string {
 	videoDir := r.settings.Get().VideoDir
+	floor := r.adoptionFloors([]string{videoDir}).of(videoDir)
 	entries, err := os.ReadDir(videoDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -566,7 +584,7 @@ func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) s
 	var bestModified int64
 	for _, entry := range entries {
 		path := filepath.Join(videoDir, entry.Name())
-		if !isRecordingFile(entry.Name()) {
+		if !isRecordingFile(entry.Name()) || !hasRecorderProvenance(entry.Name()) {
 			continue
 		}
 		info, err := os.Stat(path)
@@ -577,7 +595,7 @@ func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) s
 			continue
 		}
 		modified := info.ModTime().UnixMilli()
-		if modified < from || modified > to || modified >= r.bootWallMs {
+		if modified < from || modified > to || modified >= r.bootWallMs || !floor.admits(modified) {
 			continue
 		}
 		if best == "" || modified > bestModified {
@@ -587,7 +605,7 @@ func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) s
 	return best
 }
 
-func (r *Recovery) importOrphanVod(ctx context.Context, path string) {
+func (r *Recovery) importOrphanVod(ctx context.Context, path string, floor adoptionFloor) {
 	if !hasRecorderProvenance(filepath.Base(path)) {
 		r.log.Debug("fsm: leaving an unreferenced file untouched (not a recorder-produced name)", "path", path)
 		return
@@ -601,6 +619,10 @@ func (r *Recovery) importOrphanVod(ctx context.Context, path string) {
 		return
 	}
 	playedAt := info.ModTime().UnixMilli()
+	if !floor.admits(playedAt) {
+		r.log.Debug("fsm: leaving an unreferenced file untouched (older than its folder's adoption floor)", "path", path)
+		return
+	}
 	if r.now()-playedAt < quiescenceMS {
 		r.log.Warn("fsm: skipping an orphan recording as too recent, it may be live", "path", path)
 		return

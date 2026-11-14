@@ -17,18 +17,36 @@ import (
 )
 
 func (f *fixture) newRecovery() *Recovery {
+	return f.newRecoveryAt(func() int64 { return time.Now().UnixMilli() })
+}
+
+func (f *fixture) newRecoveryAt(now func() int64) *Recovery {
 	return NewRecovery(RecoveryOptions{
 		Store:    f.store,
 		Settings: f.settings,
 		Lock:     &sync.Mutex{},
-		Now:      func() int64 { return time.Now().UnixMilli() },
+		Now:      now,
 		Logger:   slog.New(slog.NewTextHandler(f.logs, nil)),
+		DataDir:  f.dataDir(),
 	})
 }
 
+// dataDir is the folder settings.json is in, and so the one the adoption floors are kept in.
+func (f *fixture) dataDir() string { return filepath.Join(f.dir, "data") }
+
+// videoDir is a recording folder the recorder has had since before any file in it, so its floor
+// admits every file and a test sees only the other gates.
 func (f *fixture) videoDir() string {
 	f.t.Helper()
-	dir := filepath.Join(f.dir, "video")
+	dir := f.chooseVideoDir("video")
+	f.seedAdoptionFloor(dir, 0)
+	return dir
+}
+
+// chooseVideoDir points recording at a folder no scan has read, so it has no floor yet.
+func (f *fixture) chooseVideoDir(name string) string {
+	f.t.Helper()
+	dir := filepath.Join(f.dir, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		f.t.Fatal(err)
 	}
@@ -38,7 +56,16 @@ func (f *fixture) videoDir() string {
 	return dir
 }
 
+// configureArchive adds an archive drive the recorder has had since before any file on it.
 func (f *fixture) configureArchive(name string) string {
+	f.t.Helper()
+	dir := f.chooseArchive(name)
+	f.seedAdoptionFloor(dir, 0)
+	return dir
+}
+
+// chooseArchive adds an archive drive no scan has read.
+func (f *fixture) chooseArchive(name string) string {
 	f.t.Helper()
 	dir := filepath.Join(f.dir, name)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -51,6 +78,20 @@ func (f *fixture) configureArchive(name string) string {
 		f.t.Fatal(err)
 	}
 	return dir
+}
+
+// seedAdoptionFloor records root's floor as an earlier scan would have.
+func (f *fixture) seedAdoptionFloor(root string, fromMs int64) {
+	f.t.Helper()
+	path := filepath.Join(f.dataDir(), adoptionFloorsFile)
+	floors, err := readAdoptionFloors(path)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	floors[adoptionFloorKey(root)] = fromMs
+	if err := writeAdoptionFloors(path, floors); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 func writeFile(t *testing.T, path, content string) string {
@@ -448,7 +489,7 @@ func TestAMalformedVideoPathInTheDatabaseDoesNotCrashTheOrphanScan(t *testing.T)
 // file must attach to the recovered row rather than import as a separate, detached one.
 func TestRecoveryLinksAnOrphanVideoInsteadOfSplittingIntoTwoRows(t *testing.T) {
 	f := newFixture(t)
-	video := writeFile(t, filepath.Join(f.videoDir(), "crashed.mp4"), "partial recording bytes")
+	video := writeFile(t, filepath.Join(f.videoDir(), "2026-06-28 14-30-15.mp4"), "partial recording bytes")
 	setModified(t, video, time.UnixMilli(5_000))
 	row := sessionRow("session-crash", int64Ptr(1234))
 	row.State = "recording"
@@ -891,6 +932,7 @@ func TestReconciliationWaitsForTheStorageMaintenanceLock(t *testing.T) {
 		Lock:     lock,
 		Now:      func() int64 { return time.Now().UnixMilli() },
 		Logger:   quietLog(),
+		DataDir:  f.dataDir(),
 	})
 
 	lock.Lock()
