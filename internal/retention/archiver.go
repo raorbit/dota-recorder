@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,7 +23,15 @@ const (
 
 	archiveInitialDelay = 30 * time.Second
 	archiveInterval     = 2 * time.Minute
+
+	// partialSuffix marks a copy across volumes that isn't finished. Boot recovery only adopts files
+	// with a recording's extension, so it never takes one for an interrupted move's leftover.
+	partialSuffix = ".partial"
 )
+
+// archiverPartial matches the unfinished copies the archiver writes and nothing a user is likely to
+// keep in an archive folder: the archiver's own "<id>-" or "clip-<id>-" name with partialSuffix.
+var archiverPartial = regexp.MustCompile(`^(?:clip-)?\d+-.+\.partial$`)
 
 // ArchiverOptions wires an Archiver. It works through the sweeper's store, settings and lock, so the
 // two passes can never disagree about any of them.
@@ -177,6 +186,8 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 		})
 	}
 
+	a.removeStalePartials(locations[1:], all)
+
 	const active = 0
 	used := make([]int64, len(locations))
 	var queue []movable
@@ -329,8 +340,14 @@ func (a *Archiver) moveToLocation(ctx context.Context, mv movable, targetDir str
 }
 
 // stage puts a file at dst. A rename within the volume is tried first and reports true: the source is
-// gone and the caller must not delete it. Across volumes it copies and verifies the size, leaving the
-// source for the caller to delete after the repoint, and reports false.
+// gone and the caller must not delete it. Across volumes it copies to a partial name beside dst,
+// verifies the size and only then renames the copy to dst, leaving the source for the caller to
+// delete after the repoint, and reports false.
+//
+// The partial name is there because CopyFileW sizes its destination to the full length up front and
+// can't be cancelled. A copy cut short by the process exiting would otherwise sit under the
+// attributable "<id>-" name at the source's size, and boot recovery would re-link the row to it
+// whenever the original's drive came back late.
 func (a *Archiver) stage(src, dst string) (bool, error) {
 	err := a.rename(src, dst)
 	if err == nil {
@@ -339,21 +356,73 @@ func (a *Archiver) stage(src, dst string) (bool, error) {
 	if !isCrossDevice(err) {
 		return false, err
 	}
-	if err := a.copyFile(src, dst); err != nil {
+	partial := dst + partialSuffix
+	if err := a.copyVerified(src, partial); err != nil {
+		os.Remove(partial)
 		return false, err
+	}
+	// The partial sits beside dst, so this is always a rename within one volume.
+	if err := os.Rename(partial, dst); err != nil {
+		os.Remove(partial)
+		return false, err
+	}
+	return false, nil
+}
+
+// copyVerified copies src over dst and checks the copy has the source's size.
+func (a *Archiver) copyVerified(src, dst string) error {
+	if err := a.copyFile(src, dst); err != nil {
+		return err
 	}
 	dstSize, err := statSize(dst)
 	if err != nil {
-		return false, err
+		return err
 	}
 	srcSize, err := statSize(src)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if dstSize != srcSize {
-		return false, fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
+		return fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
 	}
-	return false, nil
+	return nil
+}
+
+// removeStalePartials deletes the unfinished copies a run that exited mid-copy left in the archive
+// folders. The pass holds the maintenance lock, so none of them is a copy still in flight. A file a
+// row points at is kept even so: boot recovery's thumbnail lookup matches by the id prefix alone, so
+// it can link a row to a partial thumbnail.
+func (a *Archiver) removeStalePartials(archives []location, rows []movable) {
+	referenced := map[string]struct{}{}
+	for _, mv := range rows {
+		for _, path := range []string{mv.videoPath, mv.thumbPath} {
+			if parsablePath(path) {
+				referenced[settings.NormalizePath(path)] = struct{}{}
+			}
+		}
+	}
+	for _, archive := range archives {
+		for _, dir := range []string{archive.dir, filepath.Join(archive.dir, "thumbs")} {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				continue // unplugged, or nothing archived here yet
+			}
+			for _, entry := range entries {
+				path := filepath.Join(dir, entry.Name())
+				if !entry.Type().IsRegular() || !archiverPartial.MatchString(entry.Name()) {
+					continue
+				}
+				if _, isReferenced := referenced[settings.NormalizePath(path)]; isReferenced {
+					continue
+				}
+				if err := os.Remove(path); err != nil {
+					a.log.Warn("retention: could not delete an unfinished archive copy", "path", path, "err", err)
+					continue
+				}
+				a.log.Info("retention: deleted an unfinished archive copy left by an interrupted move", "path", path)
+			}
+		}
+	}
 }
 
 func (a *Archiver) renameBack(from, to string) {

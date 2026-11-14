@@ -79,3 +79,22 @@ func TestBootRecoveryRelinksARecordingRenamedJustBeforeACrash(t *testing.T) {
 		t.Fatalf("recovery should re-link the moved files: %+v", row)
 	}
 }
+
+func TestBootRecoveryNeverRelinksAMatchToAnUnfinishedCopy(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	// The row's video is gone, as when its drive isn't back yet at sign-in, and a copy cut short sits
+	// on the archive at the source's size.
+	id := f.insertMatch(f.at("2026-01-01 10-00-00.mp4"), "", ptr(4*1024), false, 1_000)
+	partial := filepath.Join(archive, prefixed(id, "2026-01-01 10-00-00.mp4")+partialSuffix)
+	sparseFile(t, partial, 4*1024)
+
+	f.recoverFolders()
+
+	if got := f.match(id).VideoPath; got != f.at("2026-01-01 10-00-00.mp4") {
+		t.Fatalf("row = %q, it must not be re-linked to the unfinished copy", got)
+	}
+	if !exists(partial) {
+		t.Fatal("recovery should leave the unfinished copy to the archiver")
+	}
+}
