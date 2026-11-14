@@ -19,7 +19,11 @@ import { clipLabel } from '../lib/clip-format';
 import { deleteFailureMessage } from '../lib/delete-labels';
 import { markerSeekTarget, shouldShowVodOverlay } from '../lib/marker-overlay';
 import { SPACE_OWNING_TARGETS, shouldSpaceTogglePlayback } from '../lib/playback-hotkeys';
-import { shouldShowNoVideoPlaceholder, libraryEventRemovesVideo } from '../lib/video-availability';
+import {
+  shouldShowNoVideoPlaceholder,
+  libraryEventRemovesVideo,
+  releaseVideo,
+} from '../lib/video-availability';
 import { useLibraryStore } from '../store/library';
 import { PopupMenu } from './PopupMenu';
 import './video-player.css';
@@ -717,6 +721,19 @@ export function VideoPlayer({
   // The src the media element loads: a playing clip's stream when one is selected,
   // else the full match VOD (or nothing on a no-file row).
   const playSrc = activeClipId !== null ? clipStreamUrl(activeClipId) : (videoUrl ?? undefined);
+
+  // With nothing to play, make the <video> let go of whatever it was playing (see releaseVideo). Keyed
+  // on playSrc so every route there is covered: selecting a row whose video is gone, a sweep or delete
+  // of the open recording, or deleting the playing clip of a recording that has no video left.
+  useEffect(() => {
+    if (playSrc !== undefined) return;
+    const v = videoRef.current;
+    if (v === null || !releaseVideo(v)) return;
+    setPlaying(false);
+    setProgress(0);
+    setCurrentTimeS(0);
+    setMediaDurationS(null);
+  }, [playSrc]);
 
   return (
     <div className="vp-stage" ref={stageRef}>
