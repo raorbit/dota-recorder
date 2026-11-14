@@ -2,6 +2,7 @@ package retention
 
 import (
 	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows"
 
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 )
@@ -191,6 +194,55 @@ func TestAnUndeletableClipKeepsItsRowAndOtherClipsAreStillSwept(t *testing.T) {
 	}
 	if result.FreedBytes != unit {
 		t.Fatalf("freed = %d, want %d", result.FreedBytes, unit)
+	}
+}
+
+// pendingDeletes stands in for exFAT, where a file deleted while another handle has it open stays
+// listed until that handle closes, and fails to stat with access denied meanwhile.
+func pendingDeletes(o *SweeperOptions) {
+	o.FileSize = func(path string) (int64, error) {
+		size, err := statSize(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, &fs.PathError{Op: "GetFileAttributesEx", Path: path, Err: windows.ERROR_ACCESS_DENIED}
+		}
+		return size, err
+	}
+}
+
+func TestARecordingWhoseDeleteIsPendingCountsAsGone(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	oldest := f.seed("old.mp4", "old.jpg", gib, 1_000, false)
+	newer := f.seed("new.mp4", "new.jpg", gib, 2_000, false)
+
+	result := f.sweep(f.sweeper(pendingDeletes))
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{oldest}) || result.TotalAfterBytes != gib {
+		t.Fatalf("result = %+v, only the oldest should go", result)
+	}
+	if f.match(oldest).VideoPath != "" {
+		t.Fatal("the swept row should stay pruned")
+	}
+	if !exists(f.at("new.mp4")) || f.match(newer).VideoPath == "" {
+		t.Fatal("the newer recording should survive, the budget was met")
+	}
+}
+
+func TestAClipWhoseDeleteIsPendingCountsAsGone(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	unit := 6 * gib / 10
+	parent := f.parentMatch()
+	oldest := f.seedClipHere(parent, "c-old.mp4", "c-old.jpg", unit, 100, false)
+	newer := f.seedClipHere(parent, "c-new.mp4", "c-new.jpg", unit, 200, false)
+
+	f.sweep(f.sweeper(pendingDeletes))
+
+	if f.clipExists(oldest) {
+		t.Fatal("the swept clip's row should be deleted")
+	}
+	if !exists(f.at("c-new.mp4")) || !f.clipExists(newer) {
+		t.Fatal("the newer clip should survive, the budget was met")
 	}
 }
 
