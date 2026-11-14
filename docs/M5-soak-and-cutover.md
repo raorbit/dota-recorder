@@ -46,7 +46,8 @@ and the import goes through without `-replace`.
    as a user who has never had either app. Pass: it installs without the firewall prompt failing
    the install, the app starts, OBS is copied on first run, a match records, launch at sign-in
    brings it back in the tray after signing out and in, and the uninstaller leaves the library and
-   removes the rest.
+   removes the rest. Run the installer once more while the app is in the tray: it should ask before
+   closing it, and the app should be gone within a few seconds of OK, not after a 20-second force.
 4. **An update from a staged release.** Publish a real release, install it, then publish a newer
    one. That reaches nobody else: the only copies of this app are the ones installed for these
    checks, and 0.1.x reads the other repository's releases. It does need this repository public
@@ -102,7 +103,11 @@ Only one app can capture a match. Two ways to run the week:
 - **0.1.x records, Go watches** (`dotarec.exe --dry-run`). The Go app ingests the same GSI feed,
   runs its state machine and journals each match with no video, and never starts OBS. Useful for a
   few days first, to compare what each app thought happened in the same match: start and end
-  times, markers, splits. A dry run never sweeps or archives.
+  times, markers, splits. A dry run never sweeps, archives or updates itself. Two things drop the
+  mode without asking, so watch for them: launch at sign-in starts `dotarec.exe --hidden` with no
+  `--dry-run`, so turn it off for the dry-run days, or the first sign-in brings the app back
+  recording; and a `--dry-run` launch while a normal copy is running is turned away with a toast,
+  so quit that copy from the tray first.
 
 Dota posts to both apps at once because each has its own cfg file (`gamestate_integration_dotarec.cfg`
 and `gamestate_integration_dotarec_go.cfg`).
@@ -241,7 +246,16 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    - the settings carry 0.1.x's OBS password and port: rewrite the OBS config for the Go app's OBS;
    - the settings may carry `readOnlyDirs` from a soak import in the *other* data folder: they
      don't, because that folder is abandoned, but a user who soaked should not have their real
-     library read-only. Clear the key at cut-over.
+     library read-only. Clear the key at cut-over. An empty list is enough: it is no longer
+     written to `settings.json`, so the next save leaves a file 0.1.x can read again. That
+     matters for a rollback, because 0.1.x refuses a settings file with a key it doesn't know and
+     falls back to its defaults, a 50 GB cap among them;
+   - `orphan-adoption-floors.json` sits in the data folder: keep it as it is, never clear it and
+     never fold it into `settings.json`. 0.1.x writes the same file once it has the adoption-floor
+     fix, so the final 0.1.x release in step 7 should carry that fix. Its boots then set the floors
+     before the hand-over, and the Go app can still adopt a leftover from a recording 0.1.x was
+     killed in. Without it the Go app's first launch sets every floor to now, and such a leftover
+     stays on disk, unlisted, while its recovered row has no video;
    - 0.1.x's journal may hold a recording that was live when it was last killed: crash recovery
      handles that already, and it is the same code path as any crash.
 6. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
@@ -258,6 +272,8 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 7. **Point existing installs at the new releases.** Ship a final 0.1.x release whose update feed is
    this repository: `publish.repo` in its `electron-builder.yml`, which becomes `app-update.yml` in
    the install. From then on the electron-updater inside it reads this repository's latest release.
+   Build it from a 0.1.x tree that has the 2026-11 review fixes (the adoption floors, settings that
+   tolerate unknown keys), so a user who rolls back can read what this app wrote.
    What that takes, read from the source of electron-updater 6.8.9, the version 0.1.20's lockfile
    pins:
    - **The repository public.** It reads `releases.atom`, `releases/latest` and

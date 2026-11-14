@@ -130,11 +130,14 @@ renderer's client code is unchanged apart from the port.
 | `GET`, `PUT /settings`                                 | M2    | partial update; storage paths probed before the settings lock      |
 | `GET /storage/usage`                                   | M2    | per-drive used, free and total                                     |
 | `GET /obs/preview`, `GET /audio/inputs`                | M4    | a null frame and an empty list while OBS is down; asking wants OBS |
+| `GET /setup/gsi`                                       | M4    | the listener address the cfg points at; saves no token             |
 | `POST /setup/gsi/install`, `/setup/gsi/install-manual` | M4    | Dota not found is an answer, not an error                          |
 
-The frames on `/ws` are `status`, `match.recorded`, `match.enriched`, `match.enrichFailed`,
-`clip.created`, `clip.progress`, `clip.ready`, `clip.deleted`, `retention.swept` and `error` (the
-low-disk warning). A client that stops reading is dropped rather than waited on, because events are
+The frames on `/ws` are `status`, `match.recorded`, `match.deleted`, `match.enriched`,
+`match.enrichFailed`, `clip.created`, `clip.progress`, `clip.ready`, `clip.deleted`,
+`retention.swept` and `error` (the low-disk warning). A delete can wait minutes behind an archive
+pass that holds the maintenance lock, so the window doesn't time it out; `match.deleted` tells
+every open view when it lands. A client that stops reading is dropped rather than waited on, because events are
 published from inside the state machine.
 
 ## Background work
@@ -161,6 +164,21 @@ to make up for them, every hour.
 The archiver and the sweeper do not run in a dry run. A dry run watches matches another app is
 recording and may be shown that app's library, and it must never delete or move a recording on its
 own.
+
+Caps are capped too: a storage cap above 2,147,483,647 GB (0.1.x's limit) is refused, and the
+conversion to bytes saturates instead of wrapping. A wrapped cap used to read as a negative budget,
+and the sweeper then deleted every unstarred recording.
+
+Crash recovery adopts a recording no row points at, as a match with no metadata, only when there is
+some sign it is this app's. It must have a name the recorder writes, be quiet for two minutes, and
+be modified at or after its folder's adoption floor: the time a boot scan first read that folder,
+kept in `orphan-adoption-floors.json` in the data folder. So an upgrade never adopts older files,
+and a folder newly chosen in Settings never adopts what it already held. Without the floor, a
+recording folder pointed at `Videos` adopted the user's own OBS recordings, which carry the same
+default names, and retention then deleted them. The asymmetry is the reason: a real leftover that
+isn't adopted only stays on disk. One gap is left: a personal OBS recording saved into the folder
+after its floor can still be adopted. 0.1.x writes the same file in the same format, so the floors
+carry over at cut-over.
 
 ## What the window can't do for itself
 
@@ -204,6 +222,12 @@ exe.
 - Installing means starting the NSIS installer with `/S /UPDATE` and quitting. The installer waits
   for the app to go, replaces it, skips the firewall step (which would raise a UAC prompt), and
   starts the new version.
+- A dry run never updates itself, unattended or by hand, since the installer would start the new
+  version without `--dry-run`.
+- An installer or uninstaller the user starts by hand asks before it closes a running copy, then
+  closes it as a window close would (so a recording in progress is finalized), and forces it only
+  after about 20 seconds. It looks only at the current user's copy, and calls every helper program
+  by its full System32 path, so a `taskkill.exe` saved beside it in Downloads never runs.
 
 `tools/release` checks a release before it is published, using the updater's own checksum parser,
 so a release the updater would choke on can't be uploaded by mistake.
@@ -254,7 +278,7 @@ because 0.1.x is still managing those files. At cut-over nothing is imported:
 `tools/import-legacy -merge-back` first adds what the Go app recorded, cut and starred during the
 soak to the 0.1.x library, and the Go app then takes over the 0.1.x data folder and opens its
 database in place. [M5-soak-and-cutover.md](M5-soak-and-cutover.md) has both procedures. The
-videos folders differ because the orphan scan adopts any recording it finds in its own folders.
+videos folders differ because the orphan scan adopts recordings it finds in its own folders.
 
 Two Game Capture hooks on one Dota conflict, so only one app may record a match. `dotarec.exe
 --dry-run` ingests GSI, runs the state machine and writes the journal without ever starting OBS, so
@@ -276,7 +300,10 @@ code (the milestone that owns it in brackets). The 0.1.x document explains each 
   unwanted, never while recording; audio captures attached only while recording. [M1]
 - Self-healing OBS: the render probe before recording, written-bytes supervision while recording,
   the healer's 3-minute spacing and 3-per-hour cap, relaunch budget refilled after 2 stable
-  minutes, `--multi` so no click is needed. [M1]
+  minutes, `--multi` so no click is needed. [M1] New in the remake: when OBS crashes mid-match the
+  part already written is kept on the match's row, named by the path `OUTPUT_STARTED` reported, and
+  the next in-match frame starts recording on the relaunched OBS; the recording flag clears when the
+  OBS process exits, so a dead OBS no longer counts as busy and its relaunch budget can refill.
 - Durability: the recording journal, crash recovery with the mtime quiescence rule, finalize as one
   transaction on the writer handle, `BEGIN IMMEDIATE` so `busy_timeout` engages. [M1]
 - Forward-only migrations keyed on `PRAGMA user_version`, each preceded by a WAL checkpoint and a
