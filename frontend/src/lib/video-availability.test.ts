@@ -3,6 +3,8 @@ import {
   shouldShowNoVideoPlaceholder,
   retentionAffectsMatch,
   libraryEventRemovesVideo,
+  releaseVideo,
+  type ReleasableVideo,
 } from './video-availability';
 
 describe('shouldShowNoVideoPlaceholder', () => {
@@ -79,5 +81,32 @@ describe('libraryEventRemovesVideo', () => {
   it('is false for the other library frames', () => {
     expect(libraryEventRemovesVideo({ type: 'match.enriched', payload: { id: 2 } }, 2)).toBe(false);
     expect(libraryEventRemovesVideo({ type: 'match.recorded', payload: { id: 2 } }, 2)).toBe(false);
+  });
+});
+
+// A stand-in <video> that records what was done to it, in order.
+function fakeVideo(currentSrc: string): ReleasableVideo & { readonly calls: string[] } {
+  const calls: string[] = [];
+  return {
+    currentSrc,
+    calls,
+    pause: () => calls.push('pause'),
+    removeAttribute: (name) => calls.push(`removeAttribute:${name}`),
+    load: () => calls.push('load'),
+  };
+}
+
+describe('releaseVideo', () => {
+  it('pauses a loaded element, drops its src and reloads it empty', () => {
+    // Removing the attribute alone keeps the old resource playing; the load() is what lets it go.
+    const v = fakeVideo('http://127.0.0.1:3324/matches/1/video/stream?token=t');
+    expect(releaseVideo(v)).toBe(true);
+    expect(v.calls).toEqual(['pause', 'removeAttribute:src', 'load']);
+  });
+
+  it('leaves an element that holds nothing alone', () => {
+    const v = fakeVideo('');
+    expect(releaseVideo(v)).toBe(false);
+    expect(v.calls).toEqual([]);
   });
 });
