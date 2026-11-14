@@ -64,5 +64,8 @@ func (d *DryRun) RecordConfirmedWallMillis() (int64, bool) {
 // being written.
 func (d *DryRun) ProbeRecordStatus() *fsm.RecordOutputStatus { return nil }
 
+// ConnectionEpoch never moves, because there is no connection to replace.
+func (d *DryRun) ConnectionEpoch() uint64 { return 0 }
+
 // CaptureCurrentScene takes no thumbnail.
 func (d *DryRun) CaptureCurrentScene(string) (string, error) { return "", nil }

@@ -16,9 +16,10 @@ const (
 )
 
 // Events turns OBS's RecordStateChanged events into the confirmed facts the state machine anchors on.
-// The STARTED event's path is null in obs-websocket v5, so the path comes from the StopRecord
-// response, with the STOPPED event as the fallback. HandleRecordState runs on the socket reader and
-// must not block.
+// A stopped recording's path comes from the StopRecord response, with the STOPPED event as the
+// fallback. The STARTED event names the file too in the obs-websocket OBS ships now, although its
+// protocol docs still say STOPPED only and older versions sent null. HandleRecordState runs on the
+// socket reader and must not block.
 type Events struct {
 	health *Health
 	clock  clock.Source
@@ -32,6 +33,11 @@ type Events struct {
 	confirmedAt  int64
 	lastStopped  string
 	confirm      chan struct{}
+
+	// startedPath is the file the latest confirmed output writes. Unlike the rest it outlives Reset: a
+	// reconnect to a relaunched OBS resets the events, and an output that died with the old OBS never
+	// gets a STOPPED to name its file. Only the next start clears it.
+	startedPath string
 }
 
 // NewEvents returns Events with nothing recorded.
@@ -59,6 +65,7 @@ func (e *Events) HandleRecordState(outputState, outputPath string) {
 		// before its corrective stop of the previous recording, whose STOPPED would otherwise leave that
 		// file's path looking like this one's.
 		e.lastStopped = ""
+		e.startedPath = strings.TrimSpace(outputPath)
 		e.health.SetRecording(true)
 		if e.confirm != nil {
 			close(e.confirm)
@@ -88,13 +95,15 @@ func (e *Events) RecordConfirmedWallMillis() (int64, bool) {
 	return e.confirmedAt, e.hasConfirmed
 }
 
-// ClearRecordConfirmation arms a fresh wait and drops the previous instant. Call it just before
-// StartRecord, or a back-to-back recording could anchor every marker on the previous match's start.
+// ClearRecordConfirmation arms a fresh wait and drops the previous instant and file. Call it just
+// before StartRecord, or a back-to-back recording could anchor every marker on the previous match's
+// start.
 func (e *Events) ClearRecordConfirmation() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.hasConfirmed = false
 	e.confirmedAt = 0
+	e.startedPath = ""
 	e.confirm = make(chan struct{})
 }
 
@@ -126,7 +135,15 @@ func (e *Events) LastStoppedOutputPath() string {
 	return e.lastStopped
 }
 
-// Reset clears the per-recording state, so a fresh recording can't read a stale start or path.
+// StartedOutputPath is the file the latest confirmed output writes, blank if OBS didn't name it.
+func (e *Events) StartedOutputPath() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.startedPath
+}
+
+// Reset clears the per-recording state, so a fresh recording can't read a stale start or path. The
+// started file is kept, for the reason on startedPath.
 func (e *Events) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()

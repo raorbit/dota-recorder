@@ -128,6 +128,10 @@ type Recorder interface {
 	RecordConfirmedWallMillis() (int64, bool)
 	// ProbeRecordStatus asks OBS about the record output, or returns nil if it can't be asked.
 	ProbeRecordStatus() *RecordOutputStatus
+	// ConnectionEpoch counts the connections made to OBS. A recording confirmed under one epoch whose
+	// output is inactive under a later one ended while nothing could hear it stop: most often its OBS
+	// crashed and the app has since connected to the relaunch.
+	ConnectionEpoch() uint64
 }
 
 // Thumbnailer grabs a match thumbnail. It has to run before the stop: after the scene goes idle the
@@ -313,6 +317,13 @@ func (m *Machine) ForceFinalize() {
 // encoder a mid-match GPU reset makes OBS stop the output with an encode error rather than leave it
 // flat. An output that stopped while OBS still renders is left for POST_GAME: the user did that, or
 // the disk filled, and a restart can't fix either.
+//
+// An output found inactive on a later connection than the one its start was confirmed on is the
+// exception. Nothing heard it stop: most often its OBS crashed and was relaunched, so the OBS answering
+// now is fresh and idle, and more rarely OBS ended it while the socket was down. Either way the part
+// written is kept and the next in-match frame records the rest, with no restart. A socket blip
+// reconnects too, but OBS keeps recording through one, so its output is still active and the match
+// isn't split.
 func (m *Machine) SuperviseRecording() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -331,6 +342,13 @@ func (m *Machine) SuperviseRecording() {
 		return
 	}
 	if !status.Active {
+		if m.recorder.ConnectionEpoch() != s.obsEpoch {
+			// finalize's stop fails against the new OBS, which never had this output, and falls back to
+			// the file the old one was writing.
+			m.log.Warn("fsm: the OBS that was recording is gone and its relaunch isn't recording; keeping what it recorded")
+			m.finalizeRecording()
+			return
+		}
 		if !m.recorder.IsRenderBroken() {
 			return
 		}
@@ -547,6 +565,7 @@ func (m *Machine) startRecording(frame gsi.Frame) {
 	s.recordConfirmedWallMs = anchor
 	s.recordConfirmedNanos = confirmedNanos
 	s.recordStartedWallMs = anchor
+	s.obsEpoch = m.recorder.ConnectionEpoch()
 	s.observe(&frame)
 	s.lastFrame = &frame
 	if frame.GameState == stateGameInProgress {

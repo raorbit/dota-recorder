@@ -421,6 +421,73 @@ func TestAReturnedStopPathIsPreferredAndTheEventIsTheFallback(t *testing.T) {
 	}
 }
 
+// recordAndReconnect confirms a recording of path, then has the connection replaced by next, the way
+// the scheduler reconnects after OBS goes away.
+func recordAndReconnect(t *testing.T, f *controllerFixture, path string, next *fakeClient) {
+	t.Helper()
+	f.client.onStart = func() error {
+		f.events.HandleRecordState(OutputStarted, path)
+		return nil
+	}
+	if err := f.controller.StartRecording(); err != nil {
+		t.Fatalf("StartRecording: %v", err)
+	}
+	f.health.SetConnected(false)
+	f.controller.dial = func(connectConfig) (client, error) { return next, nil }
+	if !f.controller.EnsureConnected() {
+		t.Fatal("expected the reconnect")
+	}
+}
+
+// A crashed OBS sends no STOPPED, and the reconnect to its relaunch resets the events, so the file its
+// output was writing is only known from OUTPUT_STARTED.
+func TestARecordingWhoseOBSCrashedStillNamesItsFile(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	relaunched := newFakeClient()
+	relaunched.stopErr = &rejectedError{message: "request StopRecord: OutputNotRunning (501)"}
+	epoch := f.controller.ConnectionEpoch()
+
+	recordAndReconnect(t, f, `C:/videos/match.mp4`, relaunched)
+
+	if f.controller.ConnectionEpoch() == epoch {
+		t.Fatal("a reconnect must move the epoch on")
+	}
+	if _, err := f.controller.StopRecording(); err == nil {
+		t.Fatal("the relaunched OBS has no output to stop")
+	}
+	if got := f.controller.LastStoppedOutputPath(); got != `C:/videos/match.mp4` {
+		t.Fatalf("path = %q", got)
+	}
+}
+
+// After a blip OBS is still writing the file, so nothing may claim it has stopped.
+func TestAReconnectToAnOBSStillRecordingNamesNoStoppedFile(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	same := newFakeClient()
+	same.status = recordStatus{Active: true}
+
+	recordAndReconnect(t, f, `C:/videos/match.mp4`, same)
+
+	if got := f.controller.LastStoppedOutputPath(); got != "" {
+		t.Fatalf("path = %q", got)
+	}
+}
+
+func TestANewStartForgetsThePreviousRecordingsFile(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.controller.startConfirmWait = 20 * time.Millisecond
+	f.events.HandleRecordState(OutputStarted, `C:/videos/previous.mp4`)
+	f.health.SetRecording(false)
+
+	if err := f.controller.StartRecording(); !errors.Is(err, fsm.ErrStartNotConfirmed) {
+		t.Fatalf("err = %v", err)
+	}
+
+	if got := f.controller.LastStoppedOutputPath(); got != "" {
+		t.Fatalf("path = %q", got)
+	}
+}
+
 func TestStopFailureSurfacesAndLeavesTheFlag(t *testing.T) {
 	f := newControllerFixture(t, nil)
 	f.client.stopErr = errTimeout
