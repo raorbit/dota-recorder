@@ -29,6 +29,7 @@ type fakeClient struct {
 	scenes       []string
 	inputs       []inputInfo
 	inputsErr    error
+	createErr    error
 	muted        map[string]bool
 	itemID       int
 	itemErr      error
@@ -137,7 +138,7 @@ func (f *fakeClient) GetInputList(d time.Duration) ([]inputInfo, error) {
 
 func (f *fakeClient) CreateInput(scene, name, kind string, settings map[string]any, d time.Duration) error {
 	f.record("CreateInput", d, ":", scene, ":", name, ":", kind)
-	return nil
+	return f.createErr
 }
 
 func (f *fakeClient) CreateHiddenInput(scene, name, kind string, d time.Duration) error {
@@ -235,23 +236,25 @@ func (f *fakeClient) SaveSourceScreenshot(source, format, path string, width, he
 func (f *fakeClient) Close() { f.closed.Add(1) }
 
 type fakeScene struct {
-	mu     sync.Mutex
-	ensure []bool
-	reconc []bool
-	ensErr error
+	mu       sync.Mutex
+	ensure   []bool
+	reconc   []bool
+	ensErr   error
+	audioErr error
 }
 
-func (f *fakeScene) EnsureSceneReady(_ client, attach bool) error {
+func (f *fakeScene) EnsureSceneReady(_ client, attach bool) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ensure = append(f.ensure, attach)
-	return f.ensErr
+	return f.audioErr == nil, f.ensErr
 }
 
-func (f *fakeScene) ReconcileAudioInputs(_ client, attach bool) {
+func (f *fakeScene) ReconcileAudioInputs(_ client, attach bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reconc = append(f.reconc, attach)
+	return f.audioErr
 }
 
 func (f *fakeScene) reconciled() []bool {
@@ -798,6 +801,32 @@ func TestAttachAudioReconcilesOnceThenNoOpsOnStartRetries(t *testing.T) {
 	}
 }
 
+// OBS stalled on the attach's input list while Dota loaded. Taking that as attached left every later
+// start waiting on audio that never came, and the match went unrecorded.
+func TestAFailedAudioAttachIsRetriedOnALaterFrame(t *testing.T) {
+	f := newControllerFixture(t, audioSources(dotaAudio))
+	f.controller.scene = NewSceneConfigurer(f.controller.settings, quietLog())
+	f.client.inputsErr = errTimeout
+
+	f.controller.AttachAudio()
+	f.client.inputsErr = nil
+	f.controller.AttachAudio()
+	if got := f.client.count("GetInputList"); got != 1 {
+		t.Fatalf("input lists = %d, want the retry spaced out", got)
+	}
+
+	f.nanos.Add(int64(audioAttachRetry))
+	f.controller.AttachAudio()
+	if !f.client.called("CreateInput:" + SceneName + ":" + ownedPrefix + dotaAudio.ID + ":" + kindApplication) {
+		t.Fatalf("calls = %v, want the capture attached on the retry", f.client.order())
+	}
+
+	f.controller.AttachAudio()
+	if got := f.client.count("GetInputList"); got != 2 {
+		t.Fatalf("input lists = %d, want no reconcile once attached", got)
+	}
+}
+
 func TestDetachIdleAudioWaitsOutTheReleaseDelayThenRemovesTheCaptures(t *testing.T) {
 	f := newControllerFixture(t, nil)
 
@@ -844,6 +873,24 @@ func TestConfigureSceneCarriesTheAudioState(t *testing.T) {
 
 	if len(f.scene.ensure) != 2 || f.scene.ensure[0] || !f.scene.ensure[1] {
 		t.Fatalf("ensure = %v", f.scene.ensure)
+	}
+}
+
+// OBS connected while a match was arming and the scene setup couldn't add the captures. Counting that
+// as attached would have left the start waiting on audio for the rest of the match.
+func TestASceneSetupWhoseAudioFailedLeavesTheAttachToTheNextFrame(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.controller.audioWanted.Store(true)
+	f.scene.audioErr = errTimeout
+	if err := f.controller.ConfigureScene(); err != nil {
+		t.Fatalf("a scene without audio still records video: %v", err)
+	}
+
+	f.scene.audioErr = nil
+	f.controller.AttachAudio()
+
+	if got := f.scene.reconciled(); len(got) != 1 || !got[0] {
+		t.Fatalf("reconciles = %v", got)
 	}
 }
 

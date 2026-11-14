@@ -146,23 +146,25 @@ func NewSceneConfigurer(store *settings.Store, logger *slog.Logger) *SceneConfig
 
 // EnsureSceneReady makes the Dota scene, its Game Capture and the audio captures ready and activates
 // the scene. Scene failures are fatal, while audio only degrades: video without audio is still useful.
-func (s *SceneConfigurer) EnsureSceneReady(c client, attachAudio bool) error {
+// audioApplied reports whether the audio captures were brought in line, so a failure there is retried
+// rather than taken as done.
+func (s *SceneConfigurer) EnsureSceneReady(c client, attachAudio bool) (audioApplied bool, err error) {
 	if c == nil {
-		return errors.New("no OBS client")
+		return false, errors.New("no OBS client")
 	}
 	if err := s.ensureScene(c); err != nil {
-		return err
+		return false, err
 	}
 	if err := s.ensureGameCaptureInput(c); err != nil {
-		return err
+		return false, err
 	}
 	s.fitGameCaptureToCanvas(c)
-	s.ReconcileAudioInputs(c, attachAudio)
+	audioApplied = s.ReconcileAudioInputs(c, attachAudio) == nil
 	if err := c.SetCurrentProgramScene(SceneName, requestTimeout); err != nil {
-		return fmt.Errorf("set the program scene to %s: %w", SceneName, err)
+		return false, fmt.Errorf("set the program scene to %s: %w", SceneName, err)
 	}
 	s.log.Info("obs: scene configured and active", "scene", SceneName)
-	return nil
+	return audioApplied, nil
 }
 
 func (s *SceneConfigurer) ensureScene(c client) error {
@@ -238,10 +240,12 @@ func (s *SceneConfigurer) fitGameCaptureToCanvas(c client) {
 // ReconcileAudioInputs brings OBS's dotarec: inputs in line with the user's source list, or with attach
 // false removes them all. Removing rather than muting is what releases the device: a muted WASAPI
 // input still captures, and an idle OBS holding the output device was enough to stutter browser video.
-// Failures are per-source and non-fatal.
-func (s *SceneConfigurer) ReconcileAudioInputs(c client, attach bool) {
+// Failures are per-source and don't stop the rest, but the ones that leave a wanted capture missing
+// are reported, so the caller tries again rather than wait on audio that never comes: the input list
+// failing, or a capture failing to be created.
+func (s *SceneConfigurer) ReconcileAudioInputs(c client, attach bool) error {
 	if c == nil {
-		return
+		return errors.New("no OBS client")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -253,12 +257,15 @@ func (s *SceneConfigurer) ReconcileAudioInputs(c client, attach bool) {
 	inputs, err := c.GetInputList(requestTimeout)
 	if err != nil {
 		s.log.Warn("obs: could not fetch the input list, skipping the audio reconcile", "err", err)
-		return
+		return fmt.Errorf("fetch the input list: %w", err)
 	}
 	existing := ownedInputKinds(inputs)
 
+	var missing error
 	for _, source := range desired {
-		s.reconcileSource(c, source, existing)
+		if err := s.reconcileSource(c, source, existing); err != nil {
+			missing = err
+		}
 	}
 	for _, orphan := range inputsToRemove(desired, existing) {
 		if err := c.RemoveInput(orphan, requestTimeout); err != nil {
@@ -281,14 +288,17 @@ func (s *SceneConfigurer) ReconcileAudioInputs(c client, attach bool) {
 			s.log.Warn("obs: could not mute a non-managed audio input", "input", foreign, "err", err)
 		}
 	}
+	return missing
 }
 
-func (s *SceneConfigurer) reconcileSource(c client, source settings.AudioSource, existing map[string]string) {
+// reconcileSource brings one source's input in line, and fails only when the input it should have
+// couldn't be created.
+func (s *SceneConfigurer) reconcileSource(c client, source settings.AudioSource, existing map[string]string) error {
 	name := ownedInputName(source)
 	kind := kindToOBSKind(source.Kind)
 	if kind == "" {
 		s.log.Warn("obs: audio source has an unknown kind, skipping", "input", name, "kind", source.Kind)
-		return
+		return nil
 	}
 	if !isEffectiveSource(source) {
 		// Creating it would make an input that captures nothing but still counts toward readiness.
@@ -297,7 +307,7 @@ func (s *SceneConfigurer) reconcileSource(c client, source settings.AudioSource,
 				s.log.Info("obs: removed an audio input whose source has no target", "input", name)
 			}
 		}
-		return
+		return nil
 	}
 
 	existingKind, exists := existing[name]
@@ -315,7 +325,7 @@ func (s *SceneConfigurer) reconcileSource(c client, source settings.AudioSource,
 	} else {
 		if err := c.CreateInput(SceneName, name, kind, buildInputSettings(source), requestTimeout); err != nil {
 			s.log.Warn("obs: could not create an audio input", "input", name, "err", err)
-			return
+			return fmt.Errorf("create the audio input %s: %w", name, err)
 		}
 		s.log.Info("obs: created an audio input", "input", name, "kind", kind)
 	}
@@ -327,6 +337,7 @@ func (s *SceneConfigurer) reconcileSource(c client, source settings.AudioSource,
 	if err := c.SetInputMute(name, source.Muted, requestTimeout); err != nil {
 		s.log.Warn("obs: could not set an audio input's mute", "input", name, "err", err)
 	}
+	return nil
 }
 
 func inputExists(inputs []inputInfo, name string) bool {

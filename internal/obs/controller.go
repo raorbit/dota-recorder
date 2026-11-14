@@ -32,6 +32,11 @@ const (
 	// start that isn't ready re-attaches on every frame, so this only runs out once no match is arming.
 	audioIdleReleaseMS = 30_000
 
+	// audioAttachRetry spaces the attaches after one that failed. Starts retry on every frame at 10 Hz,
+	// and a reconcile OBS rejects fails within milliseconds, so without it each frame would log the
+	// failure again and hold the state machine's lock for another round of requests.
+	audioAttachRetry = 5 * time.Second
+
 	// supportedRPCVersion is the obs-websocket protocol this app speaks.
 	supportedRPCVersion = 1
 
@@ -42,8 +47,8 @@ const (
 
 // sceneSetup is what the Controller needs from the scene configurer.
 type sceneSetup interface {
-	EnsureSceneReady(c client, attachAudio bool) error
-	ReconcileAudioInputs(c client, attach bool)
+	EnsureSceneReady(c client, attachAudio bool) (audioApplied bool, err error)
+	ReconcileAudioInputs(c client, attach bool) error
 }
 
 type clientRef struct {
@@ -68,6 +73,8 @@ type Controller struct {
 	mu           sync.Mutex
 	current      atomic.Pointer[clientRef]
 	audioApplied *bool // guarded by mu: the audio state on this connection, nil when unknown
+	// audioRetryAtNanos is guarded by mu: before it, an attach that failed isn't tried again.
+	audioRetryAtNanos int64
 
 	// epoch counts the connections made. It's read without mu, because the state machine compares it
 	// under its own lock and must not wait behind a start.
@@ -139,7 +146,16 @@ func (c *Controller) ReconcileAudioOnDemand() {
 		return
 	}
 	attach := c.audioWanted.Load()
-	c.scene.ReconcileAudioInputs(cl, attach)
+	c.setAudioApplied(attach, c.scene.ReconcileAudioInputs(cl, attach) == nil)
+}
+
+// setAudioApplied records what a reconcile left. One that failed leaves the state unknown, so the next
+// attach reconciles again instead of taking the captures as there. mu is held.
+func (c *Controller) setAudioApplied(attach, ok bool) {
+	if !ok {
+		c.audioApplied = nil
+		return
+	}
 	c.audioApplied = &attach
 }
 
@@ -152,28 +168,38 @@ func (c *Controller) ConfigureScene() error {
 		return nil
 	}
 	attach := c.audioWanted.Load()
-	if err := c.scene.EnsureSceneReady(cl, attach); err != nil {
+	audioOK, err := c.scene.EnsureSceneReady(cl, attach)
+	if err != nil {
 		return err
 	}
-	c.audioApplied = &attach
+	c.setAudioApplied(attach, audioOK)
 	return nil
 }
 
 // AttachAudio adds the audio captures ahead of a recording. It's a no-op on the start retries that
-// come at 10 Hz.
+// come at 10 Hz, and one that failed is tried again on a later frame.
 func (c *Controller) AttachAudio() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.audioWantedAtNanos.Store(c.clock.Nanos())
+	now := c.clock.Nanos()
+	c.audioWantedAtNanos.Store(now)
 	c.audioWanted.Store(true)
 	if c.audioApplied != nil && *c.audioApplied {
+		return
+	}
+	if now < c.audioRetryAtNanos {
 		return
 	}
 	cl := c.connectedClient()
 	if cl == nil {
 		return // the next connect's scene setup attaches it
 	}
-	c.scene.ReconcileAudioInputs(cl, true)
+	if err := c.scene.ReconcileAudioInputs(cl, true); err != nil {
+		c.audioApplied = nil
+		c.audioRetryAtNanos = now + int64(audioAttachRetry)
+		c.log.Warn("obs: could not attach the audio captures, trying again shortly", "err", err)
+		return
+	}
 	applied := true
 	c.audioApplied = &applied
 	c.log.Info("obs: attached the audio captures for recording")
@@ -192,7 +218,10 @@ func (c *Controller) DetachIdleAudio() {
 		c.audioApplied = nil // the next connect's scene setup leaves it detached
 		return
 	}
-	c.scene.ReconcileAudioInputs(cl, false)
+	if err := c.scene.ReconcileAudioInputs(cl, false); err != nil {
+		c.audioApplied = nil
+		return
+	}
 	applied := false
 	c.audioApplied = &applied
 	c.log.Info("obs: released the audio captures, no match is recording")
@@ -222,6 +251,7 @@ func (c *Controller) connect() error {
 	c.setClient(cl)
 	c.epoch.Add(1)
 	c.audioApplied = nil // a new connection, maybe a new OBS, has nothing applied yet
+	c.audioRetryAtNanos = 0
 	c.events.Reset()
 	return nil
 }
