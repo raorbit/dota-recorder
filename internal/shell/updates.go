@@ -158,7 +158,7 @@ func (s *Shell) applyLaunchAtLogin() {
 		s.log.Warn("shell: could not find the app's own path for the sign-in entry", "err", err)
 		return
 	}
-	if err := applyLoginItem(userRunKey{}, appinfo.ProductName, exe, s.prefs.LaunchAtLogin()); err != nil {
+	if err := applyLoginItem(userRunKey{}, appinfo.ProductName, s.loginCommand(exe), s.prefs.LaunchAtLogin()); err != nil {
 		s.log.Warn("shell: could not update the sign-in entry", "err", err)
 	}
 }

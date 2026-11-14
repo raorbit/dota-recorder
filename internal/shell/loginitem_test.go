@@ -34,10 +34,15 @@ func (k *fakeRunKey) Delete(name string) error {
 	return nil
 }
 
+var (
+	normalShell = &Shell{}
+	dryRunShell = &Shell{dryRun: true}
+)
+
 func TestTheLoginItemStartsTheAppHiddenFromAQuotedPath(t *testing.T) {
 	key := &fakeRunKey{}
 
-	if err := applyLoginItem(key, "Recorder", `C:\Program Files\Dota 2 Recorder\dotarec.exe`, true); err != nil {
+	if err := applyLoginItem(key, "Recorder", normalShell.loginCommand(`C:\Program Files\Dota 2 Recorder\dotarec.exe`), true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -51,7 +56,7 @@ func TestTheLoginItemStartsTheAppHiddenFromAQuotedPath(t *testing.T) {
 func TestEnablingAgainReplacesAStaleEntry(t *testing.T) {
 	key := &fakeRunKey{values: map[string]string{"Recorder": `"D:\old\dotarec.exe" --hidden`}}
 
-	if err := applyLoginItem(key, "Recorder", `C:\new\dotarec.exe`, true); err != nil {
+	if err := applyLoginItem(key, "Recorder", normalShell.loginCommand(`C:\new\dotarec.exe`), true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -60,10 +65,31 @@ func TestEnablingAgainReplacesAStaleEntry(t *testing.T) {
 	}
 }
 
+// The entry is rewritten at every launch, so it starts the app in the mode it last ran in: a dry run
+// must not come back at the next sign-in as a run that records.
+func TestADryRunSignsInAsADryRunAndANormalRunPutsItBack(t *testing.T) {
+	const exe = `C:\Users\someone\AppData\Local\Programs\dota-recorder-go\dotarec.exe`
+	key := &fakeRunKey{}
+
+	if err := applyLoginItem(key, "Recorder", dryRunShell.loginCommand(exe), true); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := key.values["Recorder"], `"`+exe+`" --hidden --dry-run`; got != want {
+		t.Fatalf("after a dry run, command = %q, want %q", got, want)
+	}
+
+	if err := applyLoginItem(key, "Recorder", normalShell.loginCommand(exe), true); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := key.values["Recorder"], `"`+exe+`" --hidden`; got != want {
+		t.Fatalf("after a normal run, command = %q, want %q", got, want)
+	}
+}
+
 func TestDisablingRemovesOnlyTheAppsOwnEntry(t *testing.T) {
 	key := &fakeRunKey{values: map[string]string{"Recorder": "x", "Something else": "y"}}
 
-	if err := applyLoginItem(key, "Recorder", `C:\app\dotarec.exe`, false); err != nil {
+	if err := applyLoginItem(key, "Recorder", normalShell.loginCommand(`C:\app\dotarec.exe`), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -78,10 +104,11 @@ func TestDisablingRemovesOnlyTheAppsOwnEntry(t *testing.T) {
 func TestARegistryFailureIsReported(t *testing.T) {
 	denied := errors.New("access is denied")
 
-	if err := applyLoginItem(&fakeRunKey{setErr: denied}, "Recorder", `C:\app\dotarec.exe`, true); !errors.Is(err, denied) {
+	command := normalShell.loginCommand(`C:\app\dotarec.exe`)
+	if err := applyLoginItem(&fakeRunKey{setErr: denied}, "Recorder", command, true); !errors.Is(err, denied) {
 		t.Fatalf("enable: err = %v", err)
 	}
-	if err := applyLoginItem(&fakeRunKey{deleteErr: denied}, "Recorder", `C:\app\dotarec.exe`, false); !errors.Is(err, denied) {
+	if err := applyLoginItem(&fakeRunKey{deleteErr: denied}, "Recorder", command, false); !errors.Is(err, denied) {
 		t.Fatalf("disable: err = %v", err)
 	}
 }
