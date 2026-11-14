@@ -32,6 +32,20 @@ func copyFile(src, dst string) error {
 	return nil
 }
 
+// syncFile flushes a file's data and metadata from the cache to the disk: FlushFileBuffers, which
+// needs a handle opened for writing.
+func syncFile(path string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
+}
+
 // isCrossDevice reports whether a rename failed only because the two paths are on different volumes,
 // the one failure that falls back to copying.
 func isCrossDevice(err error) bool {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -35,8 +36,10 @@ func (f *archiveFixture) freeSpace(path string) (uint64, uint64, error) {
 	return uint64(free), uint64(hugeFree), nil
 }
 
+// archiver skips the flush to the disk, which waits out the whole drive's write cache and takes
+// seconds on a busy machine. The tests about flushing put their own back.
 func (f *archiveFixture) archiver(sweeper *Sweeper, adjust ...func(*ArchiverOptions)) *Archiver {
-	opts := ArchiverOptions{Sweeper: sweeper, Logger: quietLog(), DiskSpace: f.freeSpace}
+	opts := ArchiverOptions{Sweeper: sweeper, Logger: quietLog(), DiskSpace: f.freeSpace, SyncFile: func(string) error { return nil }}
 	for _, a := range adjust {
 		a(&opts)
 	}
@@ -260,6 +263,72 @@ func TestACrossVolumeMoveCopiesRepointsThenDeletesTheSource(t *testing.T) {
 	if row.VideoPath != dst || row.ThumbPath != filepath.Join(archive, "thumbs", prefixed(oldest, "old.jpg")) ||
 		row.FileSizeBytes == nil || *row.FileSizeBytes != 2*gib {
 		t.Fatalf("row = %+v", row)
+	}
+}
+
+func TestACrossVolumeCopyIsFlushedBeforeTheRepointAndTheDelete(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	// Sparse, so the copy is cheap. Moving it alone brings the active drive under its cap.
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 2*gib, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", 4*1024, 2_000, false)
+	srcVideo, srcThumb := f.at("old.mp4"), filepath.Join(f.videoDir, "thumbs", "old.jpg")
+	dstVideo := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+	dstThumb := filepath.Join(archive, "thumbs", prefixed(oldest, "old.jpg"))
+	var synced []string
+	recordSyncs := func(o *ArchiverOptions) {
+		o.SyncFile = func(path string) error {
+			if !exists(srcVideo) || !exists(srcThumb) || f.match(oldest).VideoPath != srcVideo {
+				t.Errorf("%s was flushed after the repoint or a source delete", path)
+			}
+			synced = append(synced, path)
+			return syncFile(path)
+		}
+	}
+
+	result := f.archive(f.archiver(f.sweeper(), crossVolume, recordSyncs))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) || f.match(oldest).VideoPath != dstVideo || exists(srcVideo) {
+		t.Fatalf("the move should complete: %+v", result)
+	}
+	// The data before the copy takes its name, then the name.
+	want := []string{dstVideo + partialSuffix, dstVideo, dstThumb + partialSuffix, dstThumb}
+	if !reflect.DeepEqual(synced, want) {
+		t.Fatalf("flushed %v, want %v", synced, want)
+	}
+}
+
+func TestAFailedFlushLeavesTheSourceAndTheRow(t *testing.T) {
+	cases := map[string]int{"the data": 1, "the name": 2}
+	for name, failingCall := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newArchiveFixture(t)
+			archive := f.addArchive("hdd", 10)
+			f.setCapGB(1)
+			oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 2*gib, 1_000, false)
+			f.seedIn(f.videoDir, "new.mp4", "new.jpg", 4*1024, 2_000, false)
+			dstVideo := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+			calls := 0
+			failingSync := func(o *ArchiverOptions) {
+				o.SyncFile = func(string) error {
+					calls++
+					if calls == failingCall {
+						return errors.New("simulated flush failure")
+					}
+					return nil
+				}
+			}
+
+			result := f.archive(f.archiver(f.sweeper(), crossVolume, failingSync))
+
+			if slices.Contains(result.MovedIDs, oldest) || exists(dstVideo) || exists(dstVideo+partialSuffix) {
+				t.Fatalf("nothing of the oldest should be left on the archive: %+v", result)
+			}
+			if !exists(f.at("old.mp4")) || f.match(oldest).VideoPath != f.at("old.mp4") {
+				t.Fatal("the source and its row should be untouched")
+			}
+		})
 	}
 }
 

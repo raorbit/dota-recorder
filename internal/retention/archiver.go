@@ -44,6 +44,8 @@ type ArchiverOptions struct {
 	Rename func(oldPath, newPath string) error
 	// CopyFile copies a file over another, for a move across volumes. Defaults to CopyFileW.
 	CopyFile func(src, dst string) error
+	// SyncFile flushes a copied file from the cache to the disk. Defaults to syncFile.
+	SyncFile func(path string) error
 }
 
 // Archiver keeps recent recordings on the fast active drive and moves the oldest onto the archive
@@ -57,6 +59,7 @@ type Archiver struct {
 	diskSpace func(string) (uint64, uint64, error)
 	rename    func(string, string) error
 	copyFile  func(string, string) error
+	syncFile  func(string) error
 }
 
 // ArchiveResult is the outcome of a pass: the matches whose recordings moved. Clips that moved aren't
@@ -75,6 +78,7 @@ func NewArchiver(opts ArchiverOptions) *Archiver {
 		diskSpace: opts.DiskSpace,
 		rename:    opts.Rename,
 		copyFile:  opts.CopyFile,
+		syncFile:  opts.SyncFile,
 	}
 	if a.log == nil {
 		a.log = opts.Sweeper.log
@@ -87,6 +91,9 @@ func NewArchiver(opts ArchiverOptions) *Archiver {
 	}
 	if a.copyFile == nil {
 		a.copyFile = copyFile
+	}
+	if a.syncFile == nil {
+		a.syncFile = syncFile
 	}
 	return a
 }
@@ -348,6 +355,16 @@ func (a *Archiver) moveToLocation(ctx context.Context, mv movable, targetDir str
 // can't be cancelled. A copy cut short by the process exiting would otherwise sit under the
 // attributable "<id>-" name at the source's size, and boot recovery would re-link the row to it
 // whenever the original's drive came back late.
+//
+// Both flushes to the disk happen before stage returns, so before the repoint and before the source is
+// deleted, and they are what makes that delete safe. CopyFileW returns once the data is in the cache,
+// and the repoint commits to the WAL without an fsync (synchronous=NORMAL), so a power cut soon after
+// the delete can lose the repoint along with whatever of the copy was still cached. The row then
+// points at the deleted source, and boot recovery re-links it to the copy by name and size, a check
+// that a copy with zeroed ranges still passes. So the data is flushed before the copy takes its
+// attributable name, and the file again after the rename, which has the file system write its
+// metadata, the new name included, so the delete on the source's volume can't outlive a rename lost
+// on this one. Whichever of the repoint and the delete survive, the row then reaches an intact file.
 func (a *Archiver) stage(src, dst string) (bool, error) {
 	err := a.rename(src, dst)
 	if err == nil {
@@ -366,12 +383,19 @@ func (a *Archiver) stage(src, dst string) (bool, error) {
 		os.Remove(partial)
 		return false, err
 	}
+	if err := a.syncFile(dst); err != nil {
+		os.Remove(dst)
+		return false, err
+	}
 	return false, nil
 }
 
-// copyVerified copies src over dst and checks the copy has the source's size.
+// copyVerified copies src over dst, flushes the copy to the disk and checks it has the source's size.
 func (a *Archiver) copyVerified(src, dst string) error {
 	if err := a.copyFile(src, dst); err != nil {
+		return err
+	}
+	if err := a.syncFile(dst); err != nil {
 		return err
 	}
 	dstSize, err := statSize(dst)
