@@ -73,6 +73,13 @@ func (i *Installer) ManualInstructions() (ManualInstructions, error) {
 	return instructions, nil
 }
 
+// ListenerURI is where the cfg tells Dota to post: this app's GSI receiver. The setup screen shows it
+// from here rather than from a constant of its own, so the address it names is the one the cfg
+// carries, through the cut-over that hands this app 0.1.x's port.
+func (i *Installer) ListenerURI() string {
+	return fmt.Sprintf("http://127.0.0.1:%d/gsi", i.port)
+}
+
 func cfgPath(dotaDir string) string {
 	return filepath.Join(dotaDir, cfgSubdir, CfgFileName)
 }
@@ -127,7 +134,7 @@ func generateToken() string {
 func (i *Installer) renderCfg(token string) string {
 	return "\"dota-recorder-go\"\n" +
 		"{\n" +
-		"    \"uri\"           \"" + fmt.Sprintf("http://127.0.0.1:%d/gsi", i.port) + "\"\n" +
+		"    \"uri\"           \"" + i.ListenerURI() + "\"\n" +
 		"    \"timeout\"       \"5.0\"\n" +
 		"    \"buffer\"        \"0.1\"\n" +
 		"    \"throttle\"      \"0.1\"\n" +

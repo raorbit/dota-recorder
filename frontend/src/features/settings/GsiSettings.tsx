@@ -1,6 +1,7 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   GSI_LAUNCH_OPTION,
+  fetchGsiInfo,
   fetchGsiManualInstructions,
   installGsi,
   type GsiInstallResult,
@@ -72,13 +73,33 @@ function ManualInstall({
   );
 }
 
-// Game State Integration settings. The core owns the GSI listener on localhost
-// :3223; this panel surfaces its live health and drives the one-time .cfg install
-// (auto into the discovered Dota tree, or a manual fallback) so Dota starts POSTing
-// state. The cfg the core writes also carries the auth token the listener checks.
+// Game State Integration settings. The core owns the GSI listener on localhost (its
+// address comes from GET /setup/gsi, never a port kept here); this panel surfaces its
+// live health and drives the one-time .cfg install (auto into the discovered Dota tree,
+// or a manual fallback) so Dota starts POSTing state. The cfg the core writes also
+// carries the auth token the listener checks.
 export function GsiSettings({ gsi }: GsiSettingsProps): React.JSX.Element {
   const status = gsiStatusLabel(gsi);
   const [setup, setSetup] = useState<SetupState>({ phase: 'idle' });
+
+  // The address the cfg points Dota at, as the core reports it. A port written into this panel
+  // once named 0.1.x's listener, which accepts the other app's token, so a user checking a cfg
+  // against it was sent to the wrong process. Null until the core answers (or while it's down);
+  // the intro then just leaves the address out.
+  const [listenerUri, setListenerUri] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    fetchGsiInfo()
+      .then((info) => {
+        if (!cancelled) setListenerUri(info.listenerUri);
+      })
+      .catch(() => {
+        /* core unreachable: the status dot already says so, and the intro reads fine without it */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const autoInstall = useCallback(async () => {
     setSetup({ phase: 'working' });
@@ -120,9 +141,15 @@ export function GsiSettings({ gsi }: GsiSettingsProps): React.JSX.Element {
 
       <p className="gsi-intro">
         Dota 2 broadcasts live match state (clock, your hero, K/D/A, game phase) to a local HTTP
-        listener this app runs at <code className="gsi-code">127.0.0.1:3223/gsi</code>. That feed
-        triggers recording and tags timeline moments; the dot above turns green once Dota is POSTing
-        frames.
+        listener this app runs
+        {listenerUri !== null && (
+          <>
+            {' '}
+            at <code className="gsi-code">{listenerUri}</code>
+          </>
+        )}
+        . That feed triggers recording and tags timeline moments; the dot above turns green once
+        Dota is POSTing frames.
       </p>
 
       <div className="gsi-doc" role="note">

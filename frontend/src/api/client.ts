@@ -488,8 +488,24 @@ export interface GsiManualInstructions {
   readonly targetDir: string | null;
 }
 
+// GET /setup/gsi — the address the GSI cfg points Dota at (e.g. "http://127.0.0.1:3323/gsi"),
+// exactly as the cfg carries it. Read-only: unlike the manual instructions it mints no token.
+export interface GsiInfo {
+  readonly listenerUri: string;
+}
+
 // The Steam launch option that activates GSI cfg loading (a constant, shown without a round-trip).
 export const GSI_LAUNCH_OPTION = '-gamestateintegration';
+
+// Reads the GSI listener address from the core, so the setup panel never keeps a port of its own:
+// the core's port differs from 0.1.x's while the two coexist and changes again at cut-over.
+export async function fetchGsiInfo(): Promise<GsiInfo> {
+  const raw = await getJson<unknown>('/setup/gsi');
+  if (!isRecord(raw) || typeof raw.listenerUri !== 'string' || raw.listenerUri.trim() === '') {
+    throw new Error('malformed /setup/gsi payload');
+  }
+  return { listenerUri: raw.listenerUri };
+}
 
 // Auto-installs the GSI cfg into the discovered Dota tree (mints the auth token on
 // first run). installed=false means Dota wasn't found — fall back to manual.

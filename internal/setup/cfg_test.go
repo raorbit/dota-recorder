@@ -211,3 +211,14 @@ func TestAnExistingTokenIsKeptByTheFirstInstall(t *testing.T) {
 		t.Fatal("cfg does not carry the existing token")
 	}
 }
+
+func TestTheListenerURIIsTheOneTheCfgCarries(t *testing.T) {
+	// The setup screen names this address; a user checking the cfg by hand must find the same one.
+	installer := newInstaller(t, noSteam(), "")
+	if got, want := installer.ListenerURI(), "http://127.0.0.1:3323/gsi"; got != want {
+		t.Fatalf("listener = %s, want %s", got, want)
+	}
+	if body := installer.renderCfg("abc"); !strings.Contains(body, `"uri"           "`+installer.ListenerURI()+`"`) {
+		t.Fatalf("cfg does not carry the listener %s:\n%s", installer.ListenerURI(), body)
+	}
+}
