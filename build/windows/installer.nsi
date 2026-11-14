@@ -114,24 +114,52 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
   ${EndIf}
 !macroend
 
-; The exe can't be replaced or removed while it runs. An update is started by the app itself, which
-; then quits, so it is given up to 15 seconds to finish closing its database before anything is
-; forced. The kill takes the app alone, not its process tree: during an update this installer is the
-; app's child, and OBS and ffmpeg sit in the app's Job Object, which ends them when the app goes.
-!macro StopRunningApp
-  StrCpy $1 0
-  ${Do}
-    nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\tasklist.exe" /FI "IMAGENAME eq ${PRODUCT_EXE}" /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXE}" >nul"'
-    Pop $0
-    ${If} $0 != 0
-      ${ExitDo}
-    ${EndIf}
-    Sleep 500
-    IntOp $1 $1 + 1
-  ${LoopUntil} $1 >= 30
-  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM ${PRODUCT_EXE}'
+; The app as this user runs it. Each Windows account has its own install, so an installer must never
+; wait for another account's copy, let alone end it. cmd fills in %USERNAME%.
+!define OWN_APP '/FI "IMAGENAME eq ${PRODUCT_EXE}" /FI "USERNAME eq %USERNAME%"'
+
+; Sets $0 to 0 while the app runs.
+!macro FindRunningApp
+  nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\tasklist.exe" ${OWN_APP} /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXE}" >nul"'
   Pop $0
-  Sleep 500
+!macroend
+
+; Without /F, taskkill asks the app's windows to close. Wails quits when its hidden one is closed, the
+; way the tray's Quit does, so a recording is finished and the database closed. /F ends it outright.
+!macro EndRunningApp FORCE
+  nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\taskkill.exe" ${FORCE} ${OWN_APP}"'
+  Pop $0
+!macroend
+
+; The exe can't be replaced or removed while it runs. Closing it ends a recording in progress, so with
+; the pages showing the user is asked first, as 0.1.x asked, and Cancel leaves everything as it was. A
+; silent run doesn't ask: it is an update the app started and has already quit for, or a script that
+; wants no questions. The app is asked to quit and given about 20 seconds before it is forced. The
+; kill takes the app alone, not its process tree: during an update this installer is the app's child,
+; and OBS and ffmpeg sit in the app's Job Object, which ends them when the app goes.
+!macro StopRunningApp
+  !insertmacro FindRunningApp
+  ${If} $0 == 0
+    ${If} ${Cmd} `MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "${PRODUCT_NAME} is running and has to close first. A recording in progress will stop.$\n$\nClose it and continue?" /SD IDOK IDCANCEL`
+      Quit
+    ${EndIf}
+    DetailPrint "Closing ${PRODUCT_NAME}..."
+    !insertmacro EndRunningApp ""
+    StrCpy $1 0
+    ${Do}
+      Sleep 500
+      !insertmacro FindRunningApp
+      ${If} $0 != 0
+        ${ExitDo}
+      ${EndIf}
+      IntOp $1 $1 + 1
+    ${LoopUntil} $1 >= 30
+    ${If} $0 == 0
+      DetailPrint "${PRODUCT_NAME} didn't close in time, so it is being ended."
+      !insertmacro EndRunningApp "/F"
+      Sleep 500
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 Section "Install"
