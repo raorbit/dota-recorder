@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -100,4 +101,177 @@ func TestTheInstallerReadsItsArgumentsThroughTheProbedMacro(t *testing.T) {
 			t.Errorf("installer.nsi calls %s itself, which the probe doesn't cover; read the command line in update-args.nsh", own)
 		}
 	}
+}
+
+// Windows looks for a program named without a path in the installer's own folder first. A downloaded
+// installer sits in Downloads, where any web page can leave a taskkill.exe, so everything the
+// installer starts, and everything a cmd line it starts runs, has to be named by its full path.
+func TestTheInstallerStartsNoProgramByABareName(t *testing.T) {
+	scripts, err := filepath.Glob("*.ns[ih]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := 0
+	for _, name := range scripts {
+		body, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n") {
+			for _, program := range programsStarted(line) {
+				started++
+				if !hasFullPath(program) {
+					t.Errorf("%s:%d starts %q without its full path", name, i+1, program)
+				}
+			}
+		}
+	}
+	// The installer stops the app and edits the firewall, so a check that found nothing is broken.
+	if started < 4 {
+		t.Fatalf("found only %d programs started across %v; is programsStarted still reading the scripts?", started, scripts)
+	}
+}
+
+func TestTheBareNameCheckReadsEveryWayOfStartingAProgram(t *testing.T) {
+	cases := []struct {
+		line string
+		want []string
+	}{
+		{`  nsExec::Exec 'cmd /c tasklist /FI "IMAGENAME eq x.exe" /NH | find /I "x.exe" >nul'`, []string{"cmd", "tasklist", "find"}},
+		{`nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\tasklist.exe" /NH | "$SYSDIR\find.exe" /I "x.exe" >nul"'`,
+			[]string{`$SYSDIR\cmd.exe`, `$SYSDIR\tasklist.exe`, `$SYSDIR\find.exe`}},
+		{`nsExec::ExecToStack /TIMEOUT=5000 'taskkill /F /IM x.exe'`, []string{"taskkill"}},
+		{`ExecShellWait "runas" "cmd.exe" '/c netsh a & netsh b' SW_HIDE`, []string{"cmd.exe", "netsh", "netsh"}},
+		{`ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c ""$SYSDIR\netsh.exe" a name="b c" && netsh d"' SW_HIDE`,
+			[]string{`$SYSDIR\cmd.exe`, `$SYSDIR\netsh.exe`, "netsh"}},
+		{`ExecShell /INVOKEIDLIST open "notepad.exe"`, []string{"notepad.exe"}},
+		{`ExecWait '"$PLUGINSDIR\setup.exe" /silent'`, []string{`$PLUGINSDIR\setup.exe`}},
+		{`Exec '"$INSTDIR\app.exe"'`, []string{`$INSTDIR\app.exe`}},
+		{`Exec powershell.exe`, []string{"powershell.exe"}},
+		{`; nsExec::Exec 'taskkill /F'`, nil},
+		{`DetailPrint "Exec cmd"`, nil},
+	}
+	for _, c := range cases {
+		if got := programsStarted(c.line); !slices.Equal(got, c.want) {
+			t.Errorf("%s\n got %q\nwant %q", c.line, got, c.want)
+		}
+	}
+	for _, bare := range []string{"cmd", "cmd.exe", `.\cmd.exe`, `$EXEDIR\cmd.exe`, `$CmdPath`} {
+		if hasFullPath(bare) {
+			t.Errorf("%q passed as a full path", bare)
+		}
+	}
+}
+
+// programsStarted returns the programs one line of NSIS script starts: the one an exec instruction
+// names and, when that is cmd, each one in the line cmd is given.
+func programsStarted(line string) []string {
+	args := nsisArgs(line)
+	if len(args) == 0 {
+		return nil
+	}
+	instruction := strings.ToLower(args[0])
+	args = withoutFlags(args[1:])
+	var program, cmdLine string
+	switch instruction {
+	case "exec", "execwait", "nsexec::exec", "nsexec::exectolog", "nsexec::exectostack":
+		if len(args) == 0 {
+			return nil
+		}
+		program, cmdLine = splitCommandLine(args[0])
+	case "execshell", "execshellwait":
+		// The verb, then the file, then its parameters.
+		if len(args) < 2 {
+			return nil
+		}
+		program = args[1]
+		if len(args) > 2 {
+			cmdLine = args[2]
+		}
+	default:
+		return nil
+	}
+	programs := []string{program}
+	if base := strings.ToLower(program[strings.LastIndexAny(program, `\/`)+1:]); base != "cmd" && base != "cmd.exe" {
+		return programs
+	}
+	rest := strings.TrimSpace(cmdLine)
+	if len(rest) < 2 || !strings.EqualFold(rest[:2], "/c") {
+		return programs
+	}
+	rest = strings.TrimSpace(rest[2:])
+	// cmd strips the first and last quote of a line that starts with one.
+	if strings.HasPrefix(rest, `"`) {
+		if last := strings.LastIndex(rest, `"`); last > 0 {
+			rest = rest[1:last] + rest[last+1:]
+		}
+	}
+	for _, command := range strings.FieldsFunc(rest, func(r rune) bool { return r == '&' || r == '|' }) {
+		if command = strings.TrimSpace(command); command != "" {
+			name, _ := splitCommandLine(command)
+			programs = append(programs, name)
+		}
+	}
+	return programs
+}
+
+// nsisArgs splits a line of script into the instruction and its arguments, unquoting each. NSIS
+// quotes with double quotes, single quotes or backticks. A comment line has none.
+func nsisArgs(line string) []string {
+	var args []string
+	for rest := strings.TrimSpace(line); rest != ""; rest = strings.TrimSpace(rest) {
+		if len(args) == 0 && (rest[0] == ';' || rest[0] == '#') {
+			return nil
+		}
+		if quote := rest[0]; quote == '"' || quote == '\'' || quote == '`' {
+			end := strings.IndexByte(rest[1:], quote)
+			if end < 0 {
+				return append(args, rest[1:])
+			}
+			args = append(args, rest[1:end+1])
+			rest = rest[end+2:]
+			continue
+		}
+		end := strings.IndexAny(rest, " \t")
+		if end < 0 {
+			return append(args, rest)
+		}
+		args = append(args, rest[:end])
+		rest = rest[end:]
+	}
+	return args
+}
+
+// withoutFlags drops the leading options an instruction takes, such as /TIMEOUT= or /INVOKEIDLIST.
+func withoutFlags(args []string) []string {
+	for len(args) > 0 && strings.HasPrefix(args[0], "/") {
+		args = args[1:]
+	}
+	return args
+}
+
+// splitCommandLine returns a Windows command line's program, unquoted, and the rest of the line.
+func splitCommandLine(line string) (program, rest string) {
+	line = strings.TrimSpace(line)
+	if strings.HasPrefix(line, `"`) {
+		if end := strings.IndexByte(line[1:], '"'); end >= 0 {
+			return line[1 : end+1], line[end+2:]
+		}
+		return line[1:], ""
+	}
+	if end := strings.IndexAny(line, " \t"); end >= 0 {
+		return line[:end], line[end:]
+	}
+	return line, ""
+}
+
+// hasFullPath reports whether a program is named from a folder only the user or the system can write
+// to. $EXEDIR is the folder the installer was started from, which is the problem.
+func hasFullPath(program string) bool {
+	for _, root := range []string{`$SYSDIR\`, `$WINDIR\`, `$INSTDIR\`, `$PLUGINSDIR\`} {
+		if len(program) > len(root) && strings.EqualFold(program[:len(root)], root) {
+			return true
+		}
+	}
+	return false
 }
