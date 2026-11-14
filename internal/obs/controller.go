@@ -491,7 +491,8 @@ func (c *Controller) requireClient() (client, error) {
 }
 
 // onConnectionLost leaves recording alone: OBS keeps recording across a socket blip, and clearing it
-// here would make a finalize skip its retry and store the match with no video.
+// here would make a finalize skip its retry and store the match with no video. The Manager clears it
+// when the process itself exits.
 func (c *Controller) onConnectionLost() {
 	c.health.SetConnected(false)
 	c.health.SetSceneActive(false)
