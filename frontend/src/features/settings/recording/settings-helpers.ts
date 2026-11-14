@@ -68,9 +68,13 @@ export const FORMAT_PRESETS: ReadonlyArray<{ readonly value: string; readonly la
   { value: 'fragmented_mp4', label: 'MP4 (fragmented)' },
 ];
 
-// Floor for any drive cap (GB). There is no ceiling anymore — caps are free-form numbers,
-// bounded only by the drive's real capacity (which the UI surfaces as a warning).
+// Floor for any drive cap (GB). Within the bounds caps are free-form numbers; a cap past the
+// drive's real capacity is allowed and only surfaces as a warning.
 export const CAP_MIN_GB = 10;
+
+// Ceiling for any drive cap (GB): 0.1.x's Java int limit, which the core enforces with a 400 so
+// the settings file stays readable by 0.1.x. A huge number typed to mean "unlimited" clamps here.
+export const CAP_MAX_GB = 2_147_483_647;
 
 // Bounds for the auto-clip padding (seconds). The core CLAMPS values outside this range
 // to [1,60] (it does not 400); we also clamp client-side on blur/save so the field shows
@@ -79,12 +83,13 @@ export const PADDING_MIN_S = 1;
 export const PADDING_MAX_S = 60;
 
 // Coerce a cap field's raw value into the positive integer the backend accepts. The core
-// now rejects <=0 (a cleared field yields Number('')===0), so we never send a non-positive
-// or fractional cap: blank/NaN/<=0 snaps up to CAP_MIN_GB and any fraction is rounded. Used
-// both to reflect a sane value back into the field (onBlur) and to sanitize what we PUT.
+// rejects <=0 (a cleared field yields Number('')===0) and anything past CAP_MAX_GB, so we never
+// send either or a fractional cap: blank/NaN/<=0 snaps up to CAP_MIN_GB, anything past the
+// ceiling clamps down to it, and any fraction is rounded. Used both to reflect a sane value back
+// into the field (onBlur) and to sanitize what we PUT.
 export function clampCapGb(value: number): number {
   if (!Number.isFinite(value) || value < CAP_MIN_GB) return CAP_MIN_GB;
-  return Math.round(value);
+  return Math.min(Math.round(value), CAP_MAX_GB);
 }
 
 // Coerce the padding field's raw value into the bounded integer the backend accepts:

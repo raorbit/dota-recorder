@@ -1,5 +1,5 @@
 import type { StorageLocation, StorageUsage } from '../../../api/client';
-import { CAP_MIN_GB, capExceedsDrive, clampCapGb, fmtSize } from './settings-helpers';
+import { CAP_MAX_GB, CAP_MIN_GB, capExceedsDrive, clampCapGb, fmtSize } from './settings-helpers';
 
 interface ArchiveDrivesSectionProps {
   readonly storageLocations: StorageLocation[];
@@ -98,6 +98,7 @@ export function ArchiveDrivesSection({
                   className="rec-input rec-capinput"
                   type="number"
                   min={CAP_MIN_GB}
+                  max={CAP_MAX_GB}
                   step={10}
                   aria-label={`Cap in GB for archive ${driveName}`}
                   value={loc.capGb}

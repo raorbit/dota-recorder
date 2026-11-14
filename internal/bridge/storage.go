@@ -9,8 +9,6 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
-const bytesPerGB = 1024 * 1024 * 1024
-
 // storageUsage is GET /storage/usage. Starred bytes are the ones retention never deletes.
 type storageUsage struct {
 	Drives       []driveUsage `json:"drives"`
@@ -99,7 +97,7 @@ func (s *Server) storedFiles(r *http.Request) ([]storedFile, error) {
 }
 
 func readDriveUsage(role, path string, capGB int, files []storedFile) driveUsage {
-	drive := driveUsage{Role: role, Path: path, CapBytes: int64(max(capGB, 0)) * bytesPerGB}
+	drive := driveUsage{Role: role, Path: path, CapBytes: settings.CapBytes(capGB)}
 	prefix := settings.DirPrefix(settings.NormalizePath(path))
 	for _, file := range files {
 		if strings.HasPrefix(settings.NormalizePath(file.path), prefix) {

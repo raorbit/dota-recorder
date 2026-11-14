@@ -3,6 +3,7 @@ package settings
 import (
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -392,5 +393,25 @@ func TestReadOnlyFoldersSurviveASaveAndStartEmpty(t *testing.T) {
 	}
 	if got := reloaded.Get().ReadOnlyDirs; len(got) != 1 || got[0] != `D:\old-library` {
 		t.Fatalf("read-only folders after a reload = %v", got)
+	}
+}
+
+func TestCapBytesSaturatesInsteadOfWrapping(t *testing.T) {
+	const gib = int64(1024 * 1024 * 1024)
+	cases := map[int]int64{
+		-5:            0,
+		0:             0,
+		50:            50 * gib,
+		MaxCapGB:      MaxCapGB * gib,
+		8_589_934_591: 8_589_934_591 * gib, // the largest that fits
+		8_589_934_592: math.MaxInt64,
+		// What a user types to mean unlimited. Multiplied out it wraps to about -7.7e18.
+		9_999_999_999: math.MaxInt64,
+		math.MaxInt:   math.MaxInt64,
+	}
+	for capGB, want := range cases {
+		if got := CapBytes(capGB); got != want {
+			t.Errorf("CapBytes(%d) = %d, want %d", capGB, got, want)
+		}
 	}
 }

@@ -147,6 +147,9 @@ func TestABadSimpleFieldIsRefusedAndNothingIsSaved(t *testing.T) {
 		"zero account id": {settingsBody{"accountId": 0}, "account id"},
 		// A cleared Max storage field arrives as 0, which would starve the sweeper.
 		"zero retention cap": {settingsBody{"retentionCapGb": 0}, "retention cap"},
+		// A huge cap typed to mean unlimited is past what 0.1.x can read, and in bytes it can wrap a
+		// budget negative.
+		"huge retention cap": {settingsBody{"retentionCapGb": 9_999_999_999}, "retention cap"},
 		// A blank folder would have OBS, thumbnails and the archiver each reading it differently.
 		"blank video dir": {settingsBody{"videoDir": "   "}, "video directory"},
 		// OBS runs in its own working directory, so a relative folder records to one place and plays
@@ -358,6 +361,9 @@ func TestABadArchiveListIsRefusedBeforeAnyFolderIsCreated(t *testing.T) {
 		"zero cap": {"", func(at func(string) string) []settings.StorageLocation {
 			return archiveSettings(at("archive"), 0)
 		}},
+		"huge cap": {"", func(at func(string) string) []settings.StorageLocation {
+			return archiveSettings(at("archive"), settings.MaxCapGB+1)
+		}},
 		"relative path": {"", func(func(string) string) []settings.StorageLocation {
 			return archiveSettings(`relative\archive`, 500)
 		}},
@@ -553,6 +559,20 @@ func TestDistinctArchivesWithPositiveCapsAreAccepted(t *testing.T) {
 	if stored.RetentionCapGB != 80 || len(stored.StorageLocations) != 2 ||
 		stored.StorageLocations[0].Path != archiveOne || stored.StorageLocations[1].CapGB != 4000 {
 		t.Fatalf("stored = %+v", stored)
+	}
+}
+
+func TestTheLargestCapsAreAccepted(t *testing.T) {
+	f := newFixture(t)
+	archive := filepath.Join(t.TempDir(), "archive")
+
+	view := f.saveSettings(settingsBody{
+		"retentionCapGb":   settings.MaxCapGB,
+		"storageLocations": archiveSettings(archive, settings.MaxCapGB),
+	})
+
+	if view.RetentionCapGB != settings.MaxCapGB || len(view.StorageLocations) != 1 || view.StorageLocations[0].CapGB != settings.MaxCapGB {
+		t.Fatalf("response = %+v", view)
 	}
 }
 

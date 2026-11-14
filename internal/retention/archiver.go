@@ -380,12 +380,12 @@ func (a *Archiver) locations() []location {
 	if capGB <= 0 {
 		capGB = defaultCapGB
 	}
-	out := []location{{dir: current.VideoDir, capBytes: int64(capGB) * bytesPerGB}}
+	out := []location{{dir: current.VideoDir, capBytes: settings.CapBytes(capGB)}}
 	for _, l := range current.StorageLocations {
 		if strings.TrimSpace(l.Path) == "" || l.CapGB <= 0 {
 			continue
 		}
-		out = append(out, location{dir: l.Path, capBytes: int64(l.CapGB) * bytesPerGB})
+		out = append(out, location{dir: l.Path, capBytes: settings.CapBytes(l.CapGB)})
 	}
 	return out
 }

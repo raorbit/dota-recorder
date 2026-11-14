@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -388,7 +389,8 @@ func (s *Sweeper) CheckFreeSpace(context.Context) string {
 
 // capBytes is the global budget: the active drive's cap plus every archive drive's. Each is clamped
 // to the drive's real size, or a cap bigger than the disk would put the budget out of reach and turn
-// eviction off.
+// eviction off. The sum saturates, because one that wrapped negative would put every recording over
+// budget.
 func (s *Sweeper) capBytes() int64 {
 	current := s.settings.Get()
 	activeCapGB := current.RetentionCapGB
@@ -398,17 +400,25 @@ func (s *Sweeper) capBytes() int64 {
 	sum := s.clampedCapBytes(current.VideoDir, activeCapGB, true)
 	for _, location := range current.StorageLocations {
 		if location.CapGB > 0 {
-			sum += s.clampedCapBytes(location.Path, location.CapGB, false)
+			sum = addSaturating(sum, s.clampedCapBytes(location.Path, location.CapGB, false))
 		}
 	}
 	return sum
+}
+
+// addSaturating adds two budgets that are never negative, stopping at math.MaxInt64.
+func addSaturating(a, b int64) int64 {
+	if a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	return a + b
 }
 
 // clampedCapBytes is one drive's budget, clamped to its size. A drive that can't be measured adds its
 // raw cap when it's the active one, so a video folder not yet created can't collapse the budget, and
 // nothing when it's an archive, so an unplugged one can't offer headroom that doesn't exist.
 func (s *Sweeper) clampedCapBytes(dir string, capGB int, active bool) int64 {
-	capBytes := int64(capGB) * bytesPerGB
+	capBytes := settings.CapBytes(capGB)
 	var unmeasured int64
 	if active {
 		unmeasured = capBytes
