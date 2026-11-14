@@ -1,11 +1,13 @@
 package settings
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -380,8 +382,8 @@ func TestReadOnlyFoldersSurviveASaveAndStartEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := store.Get().ReadOnlyDirs; got == nil || len(got) != 0 {
-		t.Fatalf("read-only folders = %#v on a fresh install, want an empty list", got)
+	if got := store.Get().ReadOnlyDirs; len(got) != 0 {
+		t.Fatalf("read-only folders = %#v on a fresh install, want none", got)
 	}
 
 	if err := store.Update(func(s *Settings) { s.ReadOnlyDirs = []string{`D:\old-library`} }); err != nil {
@@ -394,6 +396,70 @@ func TestReadOnlyFoldersSurviveASaveAndStartEmpty(t *testing.T) {
 	if got := reloaded.Get().ReadOnlyDirs; len(got) != 1 || got[0] != `D:\old-library` {
 		t.Fatalf("read-only folders after a reload = %v", got)
 	}
+}
+
+// legacyKeys are the keys 0.1.x declares: its SettingsStore.Settings fields, and the components of
+// its AudioSource and StorageLocation records. Its plain ObjectMapper fails on any other key, and a
+// settings.json it can't read has it start over from its defaults, so a rollback after cut-over must
+// find nothing else in the file.
+var legacyKeys = map[string][]string{
+	"settings": {
+		"resolution", "encoder", "fps", "quality", "format", "retentionCapGb", "storageLocations",
+		"obsHost", "obsPort", "obsPassword", "videoDir", "previousVideoDirs", "previousArchiveDirs",
+		"accountId", "opendotaApiKey", "gsiAuthToken", "audioSources", "autoClipOnRampage",
+		"clipPaddingSeconds", "recordDemoMatches",
+	},
+	"audioSources":     {"id", "kind", "target", "label", "volume", "muted"},
+	"storageLocations": {"id", "path", "capGb"},
+}
+
+func requireOnlyLegacyKeys(t *testing.T, what string, object map[string]json.RawMessage) {
+	t.Helper()
+	for key := range object {
+		if !slices.Contains(legacyKeys[what], key) {
+			t.Errorf("%s has %q, which 0.1.x doesn't declare and would refuse the whole file over", what, key)
+		}
+	}
+}
+
+func requireOnlyLegacyKeysInFile(t *testing.T, path string) {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]json.RawMessage
+	if err := json.Unmarshal(content, &saved); err != nil {
+		t.Fatal(err)
+	}
+	requireOnlyLegacyKeys(t, "settings", saved)
+	for _, list := range []string{"audioSources", "storageLocations"} {
+		var elements []map[string]json.RawMessage
+		if err := json.Unmarshal(saved[list], &elements); err != nil {
+			t.Fatalf("%s: %v", list, err)
+		}
+		if len(elements) == 0 {
+			t.Fatalf("%s is empty, so its keys went unchecked", list)
+		}
+		for _, element := range elements {
+			requireOnlyLegacyKeys(t, list, element)
+		}
+	}
+}
+
+func TestASavedFileHoldsOnlyKeysThatZeroOneXDeclares(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	// An archive, so its element keys are checked too.
+	update(t, store, func(s *Settings) {
+		s.StorageLocations = []StorageLocation{{ID: "a", Path: `D:\archive`, CapGB: 500}}
+	})
+	requireOnlyLegacyKeysInFile(t, filepath.Join(dir, fileName))
+
+	// Clearing the read-only folders, as the cut-over does, leaves no key behind either.
+	update(t, store, func(s *Settings) { s.ReadOnlyDirs = []string{`D:\old-library`} })
+	update(t, store, func(s *Settings) { s.ReadOnlyDirs = []string{} })
+	requireOnlyLegacyKeysInFile(t, filepath.Join(dir, fileName))
 }
 
 func TestCapBytesSaturatesInsteadOfWrapping(t *testing.T) {

@@ -89,8 +89,9 @@ type Settings struct {
 	PreviousArchiveDirs []string          `json:"previousArchiveDirs"`
 	// ReadOnlyDirs are folders whose recordings the app plays but never deletes, moves or counts
 	// toward a budget: a library imported from 0.1.x, which is still 0.1.x's to manage. 0.1.x has no
-	// such key and ignores it.
-	ReadOnlyDirs   []string `json:"readOnlyDirs"`
+	// such key and refuses a file that carries one, falling back to its defaults, so the key is left
+	// out whenever the list is empty. Only a soak import into this app's own data folder fills it.
+	ReadOnlyDirs   []string `json:"readOnlyDirs,omitempty"`
 	AccountID      *int64   `json:"accountId"`
 	OpenDotaAPIKey string   `json:"opendotaApiKey"`
 	// GSIAuthToken blank accepts every frame, so a half-configured install never goes dark.
@@ -226,9 +227,6 @@ func backfill(s *Settings, defaultVideoDir string) {
 	}
 	if s.PreviousArchiveDirs == nil {
 		s.PreviousArchiveDirs = []string{}
-	}
-	if s.ReadOnlyDirs == nil {
-		s.ReadOnlyDirs = []string{}
 	}
 }
 
