@@ -267,11 +267,56 @@ func TestReconcileSkipsAnUnknownKind(t *testing.T) {
 	}
 }
 
+// Only what leaves a wanted capture missing is reported: the caller retries on it, and an attach taken
+// as done while the capture is missing never records.
+func TestReconcileReportsWhatLeavesACaptureMissing(t *testing.T) {
+	game := source("game", "output", "default")
+
+	c := newFakeClient()
+	c.inputsErr = errTimeout
+	if err := newConfigurer(t, game).ReconcileAudioInputs(c, true); err == nil {
+		t.Error("an unread input list must be reported")
+	}
+
+	c = newFakeClient()
+	c.createErr = &rejectedError{message: "request CreateInput: ResourceCreationFailed (700)"}
+	if err := newConfigurer(t, game).ReconcileAudioInputs(c, true); err == nil {
+		t.Error("a capture that wasn't created must be reported")
+	}
+
+	c = newFakeClient()
+	c.removeErr = errTimeout
+	c.inputs = []inputInfo{{"dotarec:old", kindOutput}}
+	if err := newConfigurer(t, game).ReconcileAudioInputs(c, true); err != nil {
+		t.Errorf("a stale input left behind doesn't stop the capture: %v", err)
+	}
+}
+
+func TestEnsureSceneReadyReportsAnAudioFailureWithoutFailingTheScene(t *testing.T) {
+	configurer := newConfigurer(t, source("game", "output", "default"))
+	c := newFakeClient()
+	c.scenes = []string{SceneName}
+	c.inputs = []inputInfo{{gameCaptureInput, gameCaptureKind}}
+	c.createErr = &rejectedError{message: "request CreateInput: ResourceCreationFailed (700)"}
+
+	audioApplied, err := configurer.EnsureSceneReady(c, true)
+
+	if err != nil {
+		t.Fatalf("video without audio is still useful: %v", err)
+	}
+	if audioApplied {
+		t.Fatal("the missing capture must be reported")
+	}
+	if !c.called("SetCurrentProgramScene:" + SceneName) {
+		t.Errorf("calls = %v", c.order())
+	}
+}
+
 func TestEnsureSceneReadyCreatesWhatIsMissingAndActivates(t *testing.T) {
 	configurer := newConfigurer(t)
 	c := newFakeClient()
 
-	if err := configurer.EnsureSceneReady(c, false); err != nil {
+	if _, err := configurer.EnsureSceneReady(c, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -295,7 +340,7 @@ func TestEnsureSceneReadyLeavesWhatExistsAndReassertsTheWindowLock(t *testing.T)
 	c.scenes = []string{SceneName}
 	c.inputs = []inputInfo{{gameCaptureInput, gameCaptureKind}}
 
-	if err := configurer.EnsureSceneReady(c, false); err != nil {
+	if _, err := configurer.EnsureSceneReady(c, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -343,7 +388,7 @@ func TestFitFailureOnlyWarns(t *testing.T) {
 	c.scenes = []string{SceneName}
 	c.itemErr = errTimeout
 
-	if err := configurer.EnsureSceneReady(c, false); err != nil {
+	if _, err := configurer.EnsureSceneReady(c, false); err != nil {
 		t.Fatalf("a cropped recording beats none: %v", err)
 	}
 	if c.count("FitSceneItemToCanvas") != 0 {
