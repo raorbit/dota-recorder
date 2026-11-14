@@ -25,6 +25,12 @@ Nothing here has been done. Each step says what would count as passing.
 
 Do them in this order: each one is cheaper than the next and catches what would waste the next.
 
+Bring the 0.1.x library across first ([Bringing the library across](#bringing-the-library-across)
+in section 3), before check 1 records anything. The import refuses a library that already has
+recordings, and the way past that, `-replace`, takes what the Go app recorded out of its library.
+If checks 1 and 2 have already run, delete the matches and clips they made in the Go window first,
+and the import goes through without `-replace`.
+
 1. **One real match, Go app recording.** Quit 0.1.x (two Game Capture hooks on one Dota conflict,
    and the Go app refuses to start its OBS while 0.1.x and Dota are both running). Run
    `bin\dotarec.exe`, install the GSI cfg from its settings page, restart Dota, play or spectate a
@@ -62,7 +68,8 @@ go run ./tools/import-legacy
 ```
 
 This copies the 0.1.x database into the Go app's data folder and copies the user's settings. The Go
-app must be closed; 0.1.x can keep running. What it guarantees:
+app must be closed; 0.1.x can keep running. Run it before check 1 in section 2, while the Go library
+is still empty. What it guarantees:
 
 - **The 0.1.x folder is only read.** The database and its write-ahead log are copied as files and
   SQLite never opens the originals. A copy made while 0.1.x was writing is detected and retried.
@@ -72,8 +79,14 @@ app must be closed; 0.1.x can keep running. What it guarantees:
 - **Each app keeps what is its own.** The OBS connection, the GSI token and every folder setting
   are not copied. The Go app keeps recording into `Videos\Dota2RecGo`.
 - A recording 0.1.x is in the middle of is left out, so the Go app's crash recovery can't claim it.
-- It refuses if the Go library already has recordings (`-replace` overrides and keeps the old
-  database beside the new one), or if the Go app records into a folder 0.1.x also uses.
+- It refuses if the Go library already has recordings, or if the Go app records into a folder 0.1.x
+  also uses.
+- `-replace` imports over a library that holds only an earlier import, and keeps the old database
+  beside the new one as `dota-recorder.sqlite.before-import.<date>-<time>`. It refuses while the
+  library has anything the Go app recorded or cut itself. Those recordings would leave the library:
+  their files stay on disk, but their stars, markers, pauses, OpenDota results and clips would be
+  only in the database set aside, and come back only if that file is put back in place.
+  `-replace -discard-go-library` goes ahead anyway.
 
 The import is a snapshot. Matches 0.1.x records afterwards don't appear in the Go library, and
 nothing flows back.
