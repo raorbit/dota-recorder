@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
 )
 
 func (b *syncBuffer) text() string {
@@ -132,6 +134,128 @@ func TestAnOrphanWrittenSinceTheFloorIsAdopted(t *testing.T) {
 		t.Fatalf("rows = %d, want 2", len(rows))
 	}
 	wantUntouched(t, beforeFloor, archivedBefore)
+}
+
+func (f *fixture) removeArchive(id string) {
+	f.t.Helper()
+	err := f.settings.Update(func(s *settings.Settings) {
+		var kept []settings.StorageLocation
+		for _, location := range s.StorageLocations {
+			if location.ID != id {
+				kept = append(kept, location)
+			}
+		}
+		s.StorageLocations = kept
+	})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// Recording moves off the user's Videos folder and later back. Meanwhile their own OBS kept saving
+// there, all of it newer than the floor Videos had the first time, so that floor must not come back.
+func TestAVideoFolderChosenAgainAdoptsNothingItGainedMeanwhile(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	first := time.Now().Add(-time.Hour).UnixMilli()
+	f.newRecoveryAt(func() int64 { return first }).Run(ctx)
+	f.chooseVideoDir("Dota2RecGo")
+	f.newRecoveryAt(func() int64 { return first + 60_000 }).Run(ctx) // a boot that records elsewhere
+	if floor, ok := f.storedFloor(videos); ok {
+		t.Fatalf("Videos kept its floor %d after it stopped being the recording folder", floor)
+	}
+	gained := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 12-00-00.mp4"), "the user's own OBS"), first+30*60_000)
+	f.chooseVideoDir("Videos")
+	before := time.Now().UnixMilli()
+
+	f.newRecovery().Run(ctx)
+
+	f.wantNoRows()
+	wantUntouched(t, gained)
+	if floor, ok := f.storedFloor(videos); !ok || floor < before {
+		t.Fatalf("floor = %d, %v, want a new one from this scan (>= %d)", floor, ok, before)
+	}
+}
+
+func TestAnArchiveAddedBackAdoptsNothingItGainedMeanwhile(t *testing.T) {
+	f := newFixture(t)
+	videos := f.videoDir()
+	archive := f.chooseArchive("hdd")
+	first := time.Now().Add(-time.Hour).UnixMilli()
+	f.newRecoveryAt(func() int64 { return first }).Run(ctx)
+	f.removeArchive("hdd")
+	f.newRecoveryAt(func() int64 { return first + 60_000 }).Run(ctx)
+	if floor, ok := f.storedFloor(archive); ok {
+		t.Fatalf("the removed archive kept its floor %d", floor)
+	}
+	gained := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-14 12-00-00.mkv"), "the user's own OBS"), first+30*60_000)
+	f.chooseArchive("hdd")
+
+	f.newRecovery().Run(ctx)
+
+	f.wantNoRows()
+	wantUntouched(t, gained)
+	if floor, ok := f.storedFloor(videos); !ok || floor != 0 {
+		t.Errorf("video floor = %d, %v, want the folder that stayed a root to keep its floor", floor, ok)
+	}
+}
+
+// An archive drive that is configured but unplugged is still a root: it keeps its floor, and what the
+// recorder left on it is adopted once it's back.
+func TestAnUnpluggedArchiveKeepsItsFloor(t *testing.T) {
+	f := newFixture(t)
+	f.videoDir()
+	archive := f.chooseArchive("hdd")
+	first := time.Now().Add(-time.Hour).UnixMilli()
+	f.newRecoveryAt(func() int64 { return first }).Run(ctx)
+	if err := os.RemoveAll(archive); err != nil {
+		t.Fatal(err)
+	}
+	f.newRecoveryAt(func() int64 { return first + 60_000 }).Run(ctx)
+	if floor, ok := f.storedFloor(archive); !ok || floor != first {
+		t.Fatalf("floor = %d, %v, want %d kept while the drive is away", floor, ok, first)
+	}
+	leftover := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-14 12-00-00.mkv"), "crash orphan"), first+30*60_000)
+
+	f.newRecovery().Run(ctx)
+
+	if row := f.rowFor(leftover); row == nil || row.EnrichmentState != "gsi_only" {
+		t.Fatalf("row = %+v, want the leftover adopted", row)
+	}
+}
+
+// The link reads only the video folder, so it must not take the other roots' floors with it. Only
+// the scan that reads every root drops the floor of a folder that isn't one.
+func TestOnlyTheFullScanDropsFloors(t *testing.T) {
+	f := newFixture(t)
+	videos := f.videoDir()
+	archive := f.configureArchive("hdd")
+	elsewhere := filepath.Join(f.dir, "elsewhere")
+	f.seedAdoptionFloor(elsewhere, 123)
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-06-28 14-30-15.mp4"), "partial recording"), 5_000)
+	f.openSession(sessionRow("session-crash", int64Ptr(1234)))
+	recovery := f.newRecovery()
+
+	recovery.RecoverJournal(ctx)
+
+	if rows := f.matches(); len(rows) != 1 || rows[0].VideoPath != crashed {
+		t.Fatalf("rows = %+v, want the crashed session linked to its file", rows)
+	}
+	if _, ok := f.storedFloor(archive); !ok {
+		t.Error("the link dropped the archive's floor")
+	}
+	if floor, ok := f.storedFloor(elsewhere); !ok || floor != 123 {
+		t.Errorf("the link dropped a floor: %d, %v", floor, ok)
+	}
+
+	recovery.ReconcileFolders(ctx)
+
+	if _, ok := f.storedFloor(elsewhere); ok {
+		t.Error("the full scan kept the floor of a folder that isn't a root")
+	}
+	if _, ok := f.storedFloor(archive); !ok {
+		t.Error("the full scan dropped a root's floor")
+	}
 }
 
 // The file 0.1.x writes, laid out the way its Jackson pretty printer lays it out, and this app's
