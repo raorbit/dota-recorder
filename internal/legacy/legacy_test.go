@@ -548,6 +548,55 @@ func TestAnImportThatCannotPutItsDatabaseInPlaceRestoresTheOldOne(t *testing.T) 
 	}
 }
 
+// A failed import leaves this app's database as it was, so it must leave the settings that go with it
+// as they were too. 0.1.x's retention cap alone would have the next start sweep this app's own
+// recordings down to 0.1.x's budget, after an import that said it failed.
+func TestAFailedImportPutsThisAppsSettingsBack(t *testing.T) {
+	cases := map[string]string{
+		"the old database can't be set aside":    databaseName,
+		"the new database can't be put in place": ".importing",
+	}
+	for name, failingSuffix := range cases {
+		t.Run(name, func(t *testing.T) {
+			old := newOldInstall(t)
+			opts := old.options(t)
+			opts.Replace = true
+			ownLibrary(t, opts)
+			config, err := settings.Load(opts.DataDir, opts.DefaultVideoDir, quietLog())
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = config.Update(func(s *settings.Settings) {
+				s.RetentionCapGB = 100
+				s.Resolution = "1280x720"
+				s.RecordDemoMatches = false
+				s.AudioSources = []settings.AudioSource{{ID: "mine", Kind: "application", Target: "::dota2.exe", Label: "Dota 2", Volume: 40}}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			failRename(t, failingSuffix)
+
+			_, err = Import(ctx, opts)
+
+			if err == nil {
+				t.Fatal("the import succeeded although its database could not be put in place")
+			}
+			got := loadImportedSettings(t, opts)
+			if got.RetentionCapGB != 100 || got.Resolution != "1280x720" || got.RecordDemoMatches {
+				t.Errorf("0.1.x's choices stayed: cap %d GB, resolution %s, demo matches %v", got.RetentionCapGB, got.Resolution, got.RecordDemoMatches)
+			}
+			if len(got.AudioSources) == 0 || got.AudioSources[0].ID != "mine" || got.AudioSources[0].Volume != 40 {
+				t.Errorf("0.1.x's audio sources stayed: %+v", got.AudioSources)
+			}
+			// Only ever a protection, so it is kept.
+			if want := []string{old.videoDir, old.archiveDir, old.previousDir}; !reflect.DeepEqual(got.ReadOnlyDirs, want) {
+				t.Errorf("read-only folders = %v, want %v", got.ReadOnlyDirs, want)
+			}
+		})
+	}
+}
+
 // The folders are made read-only before the database arrives. The other way round, a failed save
 // would leave a library of 0.1.x recordings this app believed were its own to budget.
 func TestTheFoldersAreReadOnlyBeforeTheDatabaseArrives(t *testing.T) {

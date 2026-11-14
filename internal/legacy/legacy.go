@@ -129,22 +129,25 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, err
 	}
 
-	// The settings first. Saved without the database they only make folders read-only that hold
-	// nothing of this app's. The database without them would be a library of files this app thinks
-	// it may count against its budget.
+	// The settings first: the database without them would be a library of 0.1.x files this app
+	// thinks it may count against its budget and delete. They don't only make folders read-only,
+	// though. They also bring 0.1.x's retention cap and audio sources, so when the database can't be
+	// put in place they go back to what they were, or the next start would sweep this app's own
+	// recordings down to 0.1.x's cap, or record a microphone, after an import reported as failed.
+	before := config.Get()
 	if err := config.Update(func(s *settings.Settings) { mergeSettings(s, old, readOnly) }); err != nil {
 		return Result{}, fmt.Errorf("save the imported settings: %w", err)
 	}
 	backup, err := setAside(target, opts.Now())
 	if err != nil {
-		return Result{}, err
+		return Result{}, errors.Join(err, restoreSettings(config, before))
 	}
 	if err := rename(staged, target); err != nil {
 		// Put the old database back rather than leave the app with none.
 		if backup != "" {
 			restore(backup, target)
 		}
-		return Result{}, fmt.Errorf("put the imported database in place: %w", err)
+		return Result{}, errors.Join(fmt.Errorf("put the imported database in place: %w", err), restoreSettings(config, before))
 	}
 
 	result.ReadOnlyDirs = readOnly
@@ -245,6 +248,21 @@ func mergeSettings(s, old *settings.Settings, readOnly []string) {
 	}
 	s.RecordDemoMatches = old.RecordDemoMatches
 	s.ReadOnlyDirs = readOnly
+}
+
+// restoreSettings undoes mergeSettings after an import that didn't finish. The read-only folders
+// stay as the merge left them: a folder being read-only can only ever stop this app deleting or
+// moving something, and the list already held every folder that was read-only before.
+func restoreSettings(config *settings.Store, before *settings.Settings) error {
+	err := config.Update(func(s *settings.Settings) {
+		readOnly := s.ReadOnlyDirs
+		*s = *before
+		s.ReadOnlyDirs = readOnly
+	})
+	if err != nil {
+		return fmt.Errorf("put this app's settings back as they were before the import: %w", err)
+	}
+	return nil
 }
 
 // requireEmptyLibrary refuses an import that would replace recordings this app already knows about.
