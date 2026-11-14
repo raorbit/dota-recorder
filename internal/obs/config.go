@@ -346,7 +346,10 @@ func (w *ConfigWriter) writeProfile() error {
 	ini := substituteTokens(profileTemplate, map[string]string{
 		// OBS stores this in Qt's INI form, where a backslash is an escape: a raw Windows path is mangled
 		// on read, OBS rejects it as a bad output path, and recording never starts.
-		"REC_PATH":    strings.ReplaceAll(s.VideoDir, `\`, `/`),
+		"REC_PATH": strings.ReplaceAll(s.VideoDir, `\`, `/`),
+		// Written as both RecEncoder and StreamEncoder. At the "Stream" quality, the default, OBS records
+		// with the streaming encoder and never reads RecEncoder, so without the second the probe and the
+		// user's pick were ignored for OBS's own default. Its bitrate stays OBS's own Simple-output default.
 		"REC_ENCODER": w.resolveEncoder(s),
 		"BASE_CX":     strconv.Itoa(width),
 		"BASE_CY":     strconv.Itoa(height),
