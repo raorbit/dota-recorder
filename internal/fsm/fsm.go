@@ -318,12 +318,12 @@ func (m *Machine) ForceFinalize() {
 // flat. An output that stopped while OBS still renders is left for POST_GAME: the user did that, or
 // the disk filled, and a restart can't fix either.
 //
-// An output found inactive on a later connection than the one its start was confirmed on is the
+// An output found inactive on a later connection than the last one it was seen active on is the
 // exception. Nothing heard it stop: most often its OBS crashed and was relaunched, so the OBS answering
 // now is fresh and idle, and more rarely OBS ended it while the socket was down. Either way the part
 // written is kept and the next in-match frame records the rest, with no restart. A socket blip
-// reconnects too, but OBS keeps recording through one, so its output is still active and the match
-// isn't split.
+// reconnects too, but OBS keeps recording through one, so its output is still active, the match isn't
+// split, and a stop OBS makes later on that connection is its own again.
 func (m *Machine) SuperviseRecording() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -337,12 +337,15 @@ func (m *Machine) SuperviseRecording() {
 	if ageMs < outputFirstCheckMS {
 		return
 	}
+	// Read before the probe: a reconnect landing between the two then can't credit an answer from the
+	// old connection to the new one.
+	epoch := m.recorder.ConnectionEpoch()
 	status := m.recorder.ProbeRecordStatus()
 	if status == nil {
 		return
 	}
 	if !status.Active {
-		if m.recorder.ConnectionEpoch() != s.obsEpoch {
+		if epoch != s.obsEpoch {
 			// finalize's stop fails against the new OBS, which never had this output, and falls back to
 			// the file the old one was writing.
 			m.log.Warn("fsm: the OBS that was recording is gone and its relaunch isn't recording; keeping what it recorded")
@@ -359,6 +362,8 @@ func (m *Machine) SuperviseRecording() {
 		m.restartOBS("it stopped the recording on its own")
 		return
 	}
+	// Still writing on this connection, so from here on a stop seen on it is OBS's own.
+	s.obsEpoch = epoch
 	if status.OutputBytes == nil {
 		return
 	}

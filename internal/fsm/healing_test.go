@@ -315,6 +315,31 @@ func TestAReconnectToAnOBSThatKeptRecordingDoesNotSplitTheMatch(t *testing.T) {
 	}
 }
 
+// Once OBS has been seen writing on the new connection, a stop it makes on that connection is its own,
+// as without the blip: the user or a full disk, which a re-arm can't fix, so it waits for POST_GAME.
+func TestAStopOBSMakesOnTheConnectionAfterABlipIsLeftForPostGame(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(f.playing())
+	f.advanceSeconds(300)
+	f.obs.epoch++
+	f.obs.recordStatus = status(true, 300_000, 400_000_000)
+	f.machine.SuperviseRecording()
+
+	f.advanceSeconds(300)
+	f.obsStoppedTheOutput(`C:\videos\stopped-by-user.mkv`)
+	f.machine.SuperviseRecording()
+
+	f.wantState(StateRecording)
+	if got := f.restarter.count(); got != 0 {
+		t.Fatalf("restarts = %d", got)
+	}
+	f.machine.OnFrame(f.postGame())
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].VideoPath != `C:\videos\stopped-by-user.mkv` {
+		t.Fatalf("rows = %+v", rows)
+	}
+}
+
 func TestAnEmptyRecordingThatOBSStoppedFirstIsStillCleanedUp(t *testing.T) {
 	f := newFixture(t)
 	empty := filepath.Join(f.dir, "empty.mkv")
