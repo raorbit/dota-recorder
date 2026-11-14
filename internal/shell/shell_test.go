@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"log/slog"
 	"testing"
 	"time"
 
@@ -23,5 +24,40 @@ func TestASecondLaunchNeverWaitsForTheWindow(t *testing.T) {
 	case <-returned:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the second-launch handler waited for the window, which can hold the UI thread forever")
+	}
+}
+
+// Windows sends WM_ENDSESSION with wParam FALSE when a shutdown or sign-out is called off, and Wails
+// quits on any WM_ENDSESSION. Only that one may be held back.
+func TestOnlyACancelledEndOfSessionIsHeldBackFromWails(t *testing.T) {
+	const (
+		wmClose           = 0x0010
+		wmQueryEndSession = 0x0011
+		endSessionLogoff  = 0x80000000
+	)
+	cases := []struct {
+		name   string
+		msg    uint32
+		wParam uintptr
+		want   bool
+	}{
+		{"a cancelled shutdown", wmEndSession, 0, true},
+		{"a shutdown that goes ahead", wmEndSession, 1, false},
+		{"a sign-out that goes ahead", wmEndSession, endSessionLogoff, false},
+		{"the question before it", wmQueryEndSession, 0, false},
+		{"a close", wmClose, 0, false},
+	}
+	for _, c := range cases {
+		if got := endSessionCancelled(c.msg, c.wParam); got != c.want {
+			t.Errorf("%s: held back = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	s := &Shell{log: slog.New(slog.DiscardHandler)}
+	if code, handled := s.interceptMessage(0, wmEndSession, 0, 0); !handled || code != 0 {
+		t.Errorf("a cancelled shutdown reached Wails (handled %v, code %d)", handled, code)
+	}
+	if _, handled := s.interceptMessage(0, wmEndSession, 1, 0); handled {
+		t.Error("a real shutdown never reached Wails, which is what quits the app cleanly")
 	}
 }

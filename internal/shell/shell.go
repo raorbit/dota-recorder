@@ -117,7 +117,8 @@ func New(cfg Config) *Shell {
 			OnSecondInstanceLaunch: s.onSecondInstance,
 		},
 		Windows: application.WindowsOptions{
-			WndClass: windowClass,
+			WndClass:           windowClass,
+			WndProcInterceptor: s.interceptMessage,
 			// Closing the last window must not quit: the app's job is to keep running in the tray.
 			DisableQuitOnLastWindowClosed: true,
 			WebviewUserDataPath:           cfg.WebviewDataDir,
@@ -132,6 +133,28 @@ func New(cfg Config) *Shell {
 	})
 	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
 	return s
+}
+
+// wmEndSession is WM_ENDSESSION, which Windows sends once it has asked every app whether the session
+// may end. Its wParam says whether it really does.
+const wmEndSession = 0x0016
+
+// interceptMessage sees every message to the app's windows before Wails does. Wails quits on any
+// WM_ENDSESSION to its hidden window, including the one Windows sends when a shutdown, restart or
+// sign-out is cancelled (another app held it up and the user chose Cancel, say), and the recorder
+// would be gone for the rest of the session. That one is answered here and goes no further.
+func (s *Shell) interceptMessage(_ uintptr, msg uint32, wParam, _ uintptr) (uintptr, bool) {
+	if !endSessionCancelled(msg, wParam) {
+		return 0, false
+	}
+	s.log.Info("shell: the shutdown or sign-out was cancelled, so the app keeps running")
+	return 0, true
+}
+
+// endSessionCancelled reports a WM_ENDSESSION saying the session goes on. A real end, with wParam
+// TRUE, still reaches Wails, which quits cleanly.
+func endSessionCancelled(msg uint32, wParam uintptr) bool {
+	return msg == wmEndSession && wParam == 0
 }
 
 // StartHidden keeps the window closed at launch, as the --hidden flag does. Call it before Run.
