@@ -299,6 +299,46 @@ func TestACrossVolumeCopyIsFlushedBeforeTheRepointAndTheDelete(t *testing.T) {
 	}
 }
 
+func TestAReadOnlyRecordingIsArchivedAcrossVolumesAndStaysReadOnly(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 2*gib, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", 4*1024, 2_000, false)
+	srcVideo, srcThumb := f.at("old.mp4"), filepath.Join(f.videoDir, "thumbs", "old.jpg")
+	for _, path := range []string{srcVideo, srcThumb} {
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dstVideo := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+	dstThumb := filepath.Join(archive, "thumbs", prefixed(oldest, "old.jpg"))
+	// The real copy carries the read-only attribute over, and the real flush needs the file writable.
+	realFlush := func(o *ArchiverOptions) { o.SyncFile = syncFile }
+
+	result := f.archive(f.archiver(f.sweeper(), crossVolume, realFlush))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) {
+		t.Fatalf("moved = %v, the read-only recording should move", result.MovedIDs)
+	}
+	row := f.match(oldest)
+	if row.VideoPath != dstVideo || row.ThumbPath != dstThumb || exists(srcVideo) || exists(srcThumb) {
+		t.Fatalf("row = %+v, the files should be archived and the sources gone", row)
+	}
+	for _, path := range []string{dstVideo, dstThumb} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o200 != 0 {
+			t.Errorf("%s lost the read-only attribute the user set", path)
+		}
+		if exists(path + partialSuffix) {
+			t.Errorf("%s was left behind", path+partialSuffix)
+		}
+	}
+}
+
 func TestAFailedFlushLeavesTheSourceAndTheRow(t *testing.T) {
 	cases := map[string]int{"the data": 1, "the name": 2}
 	for name, failingCall := range cases {

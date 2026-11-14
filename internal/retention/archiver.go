@@ -374,7 +374,8 @@ func (a *Archiver) stage(src, dst string) (bool, error) {
 		return false, err
 	}
 	partial := dst + partialSuffix
-	if err := a.copyVerified(src, partial); err != nil {
+	readOnly, err := a.copyVerified(src, partial)
+	if err != nil {
 		os.Remove(partial)
 		return false, err
 	}
@@ -387,29 +388,45 @@ func (a *Archiver) stage(src, dst string) (bool, error) {
 		os.Remove(dst)
 		return false, err
 	}
+	// Put back last, once nothing needs the file writable. Failing to only loses the attribute, and
+	// failing the move over it would copy the whole file again on every pass.
+	if readOnly {
+		if err := os.Chmod(dst, 0o444); err != nil {
+			a.log.Warn("retention: an archived file lost its read-only attribute", "path", dst, "err", err)
+		}
+	}
 	return false, nil
 }
 
 // copyVerified copies src over dst, flushes the copy to the disk and checks it has the source's size.
-func (a *Archiver) copyVerified(src, dst string) error {
+// It reports whether the copy is meant to be read-only. CopyFileW carries the source's read-only
+// attribute over, and a flush needs the file open for writing, so the attribute is cleared here and
+// the caller puts it back when it's done flushing.
+func (a *Archiver) copyVerified(src, dst string) (readOnly bool, err error) {
 	if err := a.copyFile(src, dst); err != nil {
-		return err
+		return false, err
+	}
+	copied, err := os.Stat(dst)
+	if err != nil {
+		return false, err
+	}
+	readOnly = copied.Mode().Perm()&0o200 == 0
+	if readOnly {
+		if err := os.Chmod(dst, 0o666); err != nil {
+			return false, err
+		}
 	}
 	if err := a.syncFile(dst); err != nil {
-		return err
-	}
-	dstSize, err := statSize(dst)
-	if err != nil {
-		return err
+		return false, err
 	}
 	srcSize, err := statSize(src)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if dstSize != srcSize {
-		return fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
+	if copied.Size() != srcSize {
+		return false, fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
 	}
-	return nil
+	return readOnly, nil
 }
 
 // removeStalePartials deletes the unfinished copies a run that exited mid-copy left in the archive
