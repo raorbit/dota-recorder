@@ -118,6 +118,7 @@ func Start(opts Options) (*Core, error) {
 		Lock:     &c.maintenance,
 		Now:      clk.WallMillis,
 		Logger:   logger,
+		DataDir:  opts.DataDir,
 	})
 	recovery.RecoverJournal(ctx)
 	c.loops.Go(func() { recovery.ReconcileFolders(ctx) })

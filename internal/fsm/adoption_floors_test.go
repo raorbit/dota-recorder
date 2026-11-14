@@ -1,0 +1,312 @@
+package fsm
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func (b *syncBuffer) text() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (f *fixture) floorsPath() string { return filepath.Join(f.dataDir(), adoptionFloorsFile) }
+
+// storedFloor reads root's floor back from the file as plain JSON, the way the other app would.
+func (f *fixture) storedFloor(root string) (int64, bool) {
+	f.t.Helper()
+	content, err := os.ReadFile(f.floorsPath())
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	var doc struct {
+		Version int              `json:"version"`
+		Floors  map[string]int64 `json:"floors"`
+	}
+	if err := json.Unmarshal(content, &doc); err != nil {
+		f.t.Fatalf("floors file %q: %v", content, err)
+	}
+	if doc.Version != 1 {
+		f.t.Fatalf("version = %d", doc.Version)
+	}
+	floor, ok := doc.Floors[adoptionFloorKey(root)]
+	return floor, ok
+}
+
+func (f *fixture) wantNoRows() {
+	f.t.Helper()
+	if rows := f.matches(); len(rows) != 0 {
+		f.t.Fatalf("rows = %+v, want none adopted", rows)
+	}
+}
+
+func wantUntouched(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if !exists(path) {
+			t.Errorf("%s is gone", path)
+		}
+	}
+}
+
+func modifiedAt(t *testing.T, path string, ms int64) string {
+	t.Helper()
+	setModified(t, path, time.UnixMilli(ms))
+	return path
+}
+
+func longAgo() int64 { return time.Date(2024, 5, 1, 18, 30, 12, 0, time.UTC).UnixMilli() }
+
+// The reviewed case: recording pointed at the folder the user's own OBS saves into. Its names pass
+// the basename gate, and adopting them would hand years of personal recordings to retention.
+func TestAnOldOBSNamedFileInANewlyChosenVideoFolderIsNeverAdopted(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "a personal recording"), longAgo())
+	recent := writeFile(t, filepath.Join(videos, "2026-11-01 20-00-00 (2).mp4"), "made ten minutes before the folder was chosen")
+	makeStale(t, recent)
+	before := time.Now().UnixMilli()
+
+	f.newRecovery().Run(ctx)
+	f.newRecovery().Run(ctx) // and not on a later boot either
+
+	f.wantNoRows()
+	wantUntouched(t, personal, recent)
+	if floor, ok := f.storedFloor(videos); !ok || floor < before {
+		t.Fatalf("floor = %d, %v, want one set at the first scan (>= %d)", floor, ok, before)
+	}
+}
+
+func TestAnOldOBSNamedFileInANewlyAddedArchiveFolderIsNeverAdopted(t *testing.T) {
+	f := newFixture(t)
+	f.videoDir()
+	archive := f.chooseArchive("Videos")
+	personal := modifiedAt(t, writeFile(t, filepath.Join(archive, "2024-05-01 18-30-12.mkv"), "a personal recording"), longAgo())
+	// Leading digits read as a match id with no row, so this goes the import path too.
+	prefixed := writeFile(t, filepath.Join(archive, "12-2026-11-01 20-00-00.mp4"), "another personal recording")
+	makeStale(t, prefixed)
+
+	f.newRecovery().Run(ctx)
+	f.newRecovery().Run(ctx)
+
+	f.wantNoRows()
+	wantUntouched(t, personal, prefixed)
+	if _, ok := f.storedFloor(archive); !ok {
+		t.Fatal("the archive folder has no floor")
+	}
+}
+
+// A crash orphan written after its folder's floor is what the scan exists for, and is still adopted:
+// from exactly the floor on, in the video folder and on an archive drive alike.
+func TestAnOrphanWrittenSinceTheFloorIsAdopted(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	archive := f.chooseArchive("hdd")
+	floor := time.Now().Add(-time.Hour).UnixMilli()
+	f.newRecoveryAt(func() int64 { return floor }).Run(ctx) // the boot that first read both folders
+
+	atFloor := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "crash orphan"), floor)
+	beforeFloor := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 09-00-00.mp4"), "personal"), floor-1)
+	archived := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-14 10-30-00.mkv"), "loose archive copy"), floor+30*60_000)
+	archivedBefore := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-14 08-00-00.mkv"), "personal"), floor-60_000)
+
+	f.newRecovery().Run(ctx)
+
+	for _, adopted := range []string{atFloor, archived} {
+		if row := f.rowFor(adopted); row == nil || row.EnrichmentState != "gsi_only" {
+			t.Errorf("%s: row = %+v, want it adopted", adopted, row)
+		}
+	}
+	for _, left := range []string{beforeFloor, archivedBefore} {
+		if f.rowFor(left) != nil {
+			t.Errorf("%s predates its folder's floor and was adopted", left)
+		}
+	}
+	if rows := f.matches(); len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rows))
+	}
+	wantUntouched(t, beforeFloor, archivedBefore)
+}
+
+// The file 0.1.x writes, laid out the way its Jackson pretty printer lays it out, and this app's
+// additions read back as plain JSON.
+func TestTheFloorsFileIsTheFormatBothAppsKeep(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	archive := f.chooseArchive("hdd")
+	floor := time.Now().Add(-time.Hour).UnixMilli()
+	key, err := json.Marshal(adoptionFloorKey(videos))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, f.floorsPath(), "{\r\n  \"version\" : 1,\r\n  \"floors\" : {\r\n    "+string(key)+" : "+strconv.FormatInt(floor, 10)+"\r\n  }\r\n}")
+	adopted := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "crash orphan"), floor+60_000)
+	left := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 09-00-00.mp4"), "personal"), floor-60_000)
+
+	f.newRecovery().Run(ctx)
+
+	if f.rowFor(adopted) == nil {
+		t.Error("the orphan written after the stored floor was not adopted")
+	}
+	if f.rowFor(left) != nil {
+		t.Error("the file older than the stored floor was adopted")
+	}
+	if got, ok := f.storedFloor(videos); !ok || got != floor {
+		t.Errorf("video floor = %d, %v, want the stored %d kept", got, ok, floor)
+	}
+	if _, ok := f.storedFloor(archive); !ok {
+		t.Error("the archive's new floor was not added")
+	}
+}
+
+func TestACorruptFloorsFileAdoptsNothingOld(t *testing.T) {
+	for name, content := range map[string]string{
+		"not json":           `not json`,
+		"empty":              ``,
+		"null":               `null`,
+		"an array":           `[]`,
+		"another version":    `{"version":2,"floors":{}}`,
+		"a string version":   `{"version":"1","floors":{}}`,
+		"no floors":          `{"version":1}`,
+		"null floors":        `{"version":1,"floors":null}`,
+		"a fractional floor": `{"version":1,"floors":{"c:\\x":1.5}}`,
+		"an exponent floor":  `{"version":1,"floors":{"c:\\x":1e3}}`,
+		"a null floor":       `{"version":1,"floors":{"c:\\x":null}}`,
+		"a string floor":     `{"version":1,"floors":{"c:\\x":"0"}}`,
+		"capitalised keys":   `{"Version":1,"Floors":{}}`,
+		"trailing garbage":   `{"version":1,"floors":{}} x`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			videos := f.videoDir() // floored since the epoch, until the file breaks
+			orphan := writeFile(t, filepath.Join(videos, "2026-06-28 14-30-15.mp4"), "would be adopted")
+			makeStale(t, orphan)
+			writeFile(t, f.floorsPath(), content)
+			if _, err := readAdoptionFloors(f.floorsPath()); err == nil {
+				t.Fatal("read as valid")
+			}
+			before := time.Now().UnixMilli()
+
+			f.newRecovery().Run(ctx)
+
+			f.wantNoRows()
+			wantUntouched(t, orphan)
+			if floor, ok := f.storedFloor(videos); !ok || floor < before {
+				t.Fatalf("floor = %d, %v, want it reset to the scan (>= %d)", floor, ok, before)
+			}
+		})
+	}
+}
+
+// A floor that can't be saved might not be there next boot, so a scan that couldn't save its floors
+// adopts nothing, even from a folder whose floor it read.
+func TestAScanThatCannotSaveItsFloorsAdoptsNothing(t *testing.T) {
+	f := newFixture(t)
+	videos := f.videoDir()
+	f.chooseArchive("hdd") // new, so the scan has a floor to save
+	orphan := writeFile(t, filepath.Join(videos, "2026-06-28 14-30-15.mp4"), "would be adopted")
+	makeStale(t, orphan)
+	if err := os.MkdirAll(f.floorsPath()+".tmp", 0o755); err != nil { // the temp file can't be written
+		t.Fatal(err)
+	}
+
+	f.newRecovery().Run(ctx)
+
+	f.wantNoRows()
+	wantUntouched(t, orphan)
+	if !strings.Contains(f.logs.text(), "could not save the orphan adoption floors") {
+		t.Errorf("no warning logged:\n%s", f.logs.text())
+	}
+}
+
+func TestWithoutADataFolderNothingIsAdoptedOrLinked(t *testing.T) {
+	f := newFixture(t)
+	videos := f.videoDir()
+	orphan := writeFile(t, filepath.Join(videos, "2026-06-28 14-30-15.mp4"), "would be adopted")
+	makeStale(t, orphan)
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-06-28 15-00-00.mp4"), "would be linked"), 5_000)
+	f.openSession(sessionRow("session-crash", int64Ptr(1234)))
+	recovery := f.newRecovery()
+	recovery.dataDir = ""
+
+	recovery.Run(ctx)
+
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].VideoPath != "" {
+		t.Fatalf("rows = %+v, want only the journal's row, without a video", rows)
+	}
+	wantUntouched(t, orphan, crashed)
+}
+
+// The link window is minutes wide around a crashed session, and the user's own recording can sit in
+// it: a link makes a file a match's video just as an import does.
+func TestLinkingRefusesANameThisRecorderDoesNotWrite(t *testing.T) {
+	f := newFixture(t)
+	foreign := modifiedAt(t, writeFile(t, filepath.Join(f.videoDir(), "crashed.mp4"), "the user's own video"), 5_000)
+	f.openSession(sessionRow("session-crash", int64Ptr(1234)))
+
+	f.newRecovery().Run(ctx)
+
+	f.wantJournalRowWithoutVideo(1234)
+	wantUntouched(t, foreign)
+}
+
+func TestLinkingRefusesAFileOlderThanTheFloor(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	f.seedAdoptionFloor(videos, 5_500)
+	old := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-06-28 14-30-15.mp4"), "in the window, before the floor"), 5_000)
+	f.openSession(sessionRow("session-crash", int64Ptr(1234)))
+
+	f.newRecovery().Run(ctx)
+
+	f.wantJournalRowWithoutVideo(1234)
+	wantUntouched(t, old)
+}
+
+func TestLinkingAFreshlyChosenFolderTakesNothingItAlreadyHeld(t *testing.T) {
+	f := newFixture(t)
+	held := modifiedAt(t, writeFile(t, filepath.Join(f.chooseVideoDir("Videos"), "2026-06-28 14-30-15.mp4"), "already there"), 5_000)
+	f.openSession(sessionRow("session-crash", int64Ptr(1234)))
+
+	f.newRecovery().Run(ctx)
+
+	f.wantJournalRowWithoutVideo(1234)
+	wantUntouched(t, held)
+}
+
+func (f *fixture) wantJournalRowWithoutVideo(dotaMatchID int64) {
+	f.t.Helper()
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].DotaMatchID == nil || *rows[0].DotaMatchID != dotaMatchID || rows[0].VideoPath != "" {
+		f.t.Fatalf("rows = %+v, want the journal's row and no video", rows)
+	}
+	if sessions := f.unfinished(); len(sessions) != 0 {
+		f.t.Fatalf("sessions = %+v", sessions)
+	}
+}
+
+// 0.1.x's OrphanAdoptionFloorsTest pins the same rows, so the two apps name a folder the same way.
+func TestAdoptionFloorKeysAreTheOnes01xBuilds(t *testing.T) {
+	for root, want := range map[string]string{
+		`C:\Users\X\Videos`:             `c:\users\x\videos`,
+		`C:\Users\X\Videos\`:            `c:\users\x\videos`,
+		`C:/Users/X/Videos//`:           `c:\users\x\videos`,
+		`C:\Users\X\Videos\..\Videos\.`: `c:\users\x\videos`,
+		`D:\`:                           `d:`,
+		`\\NAS\Share\`:                  `\\nas\share`,
+		`\\NAS\Share\Dota\`:             `\\nas\share\dota`,
+		`C:\Users\ÉLODIE\Vidéos`:        `c:\users\élodie\vidéos`,
+		`C:\İ\ΣΑΣ`:                      `c:\i\σασ`,
+	} {
+		if got := adoptionFloorKey(root); got != want {
+			t.Errorf("adoptionFloorKey(%q) = %q, want %q", root, got, want)
+		}
+	}
+}
