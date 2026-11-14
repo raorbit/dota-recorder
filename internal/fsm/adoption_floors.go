@@ -14,7 +14,11 @@ import (
 // where the user's own OBS saves (Videos, say) is full of names that pass. An adopted file becomes a
 // match row, and retention then deletes it (no recycle bin) or moves it to an archive drive. So each
 // root also has an adoption floor, the time from which its files may be adopted: a root gets one the
-// first time a scan reads it, and nothing modified before it is ever adopted or linked.
+// first time a scan reads it, and nothing modified before it is ever adopted or linked. A boot scan
+// that no longer reads a folder drops its floor, so a folder chosen again, or an archive drive added
+// back, starts from a new floor: what it gained while it wasn't ours is never adopted. A drive that is
+// configured but unplugged is still a root and keeps its floor. Only a boot sees the roots, so a folder
+// left and chosen again within one run keeps its old floor.
 //
 // The cost is lopsided on purpose. An orphan the floor turns away only stays on disk, where the user
 // can still find it; adopting the user's file hands it to deletion. So an upgraded install never
@@ -70,8 +74,10 @@ func (f adoptionFloors) of(root string) adoptionFloor {
 }
 
 // adoptionFloors gives every root that has no floor one at now and makes that durable before
-// returning, so no file is adopted against a floor a crash could lose.
-func (r *Recovery) adoptionFloors(roots []string) adoptionFloors {
+// returning, so no file is adopted against a floor a crash could lose. everyRoot says roots are all
+// the folders the scans read, so the floor of any other folder is dropped; a scan of part of them, as
+// the link is, must leave the others alone.
+func (r *Recovery) adoptionFloors(roots []string, everyRoot bool) adoptionFloors {
 	startMs := r.now()
 	if strings.TrimSpace(r.dataDir) == "" {
 		r.log.Warn("fsm: no data folder to keep orphan adoption floors in, adopting no orphan recordings")
@@ -84,17 +90,28 @@ func (r *Recovery) adoptionFloors(roots []string) adoptionFloors {
 		r.log.Warn("fsm: could not read the orphan adoption floors, every folder's floor starts again from now", "path", path, "err", err)
 		floors, changed = map[string]int64{}, true
 	}
+	current := map[string]struct{}{}
 	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
 		key := adoptionFloorKey(root)
+		current[key] = struct{}{}
 		if _, ok := floors[key]; ok {
 			continue
 		}
 		floors[key] = startMs
 		changed = true
 		r.log.Info("fsm: only recordings written to this folder from now on can be adopted as orphans", "dir", root)
+	}
+	if everyRoot {
+		for key := range floors {
+			if _, ok := current[key]; !ok {
+				delete(floors, key)
+				changed = true
+				r.log.Info("fsm: dropped the orphan adoption floor of a folder that is no longer recorded or archived to", "key", key)
+			}
+		}
 	}
 	if changed {
 		if err := writeAdoptionFloors(path, floors); err != nil {

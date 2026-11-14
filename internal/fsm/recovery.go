@@ -284,8 +284,9 @@ func (r *Recovery) reconcileOrphanVods(ctx context.Context) {
 	for _, location := range config.StorageLocations {
 		roots = append(roots, location.Path)
 	}
-	// Before anything is adopted, so a root new to this scan adopts nothing it already held.
-	floors := r.adoptionFloors(roots)
+	// Before anything is adopted, so a root new to this scan adopts nothing it already held. These are
+	// all the roots, so a folder that has stopped being one loses its floor here.
+	floors := r.adoptionFloors(roots, true)
 	// Active drive: an unreferenced recording is a crash that lost its journaled path. Its OBS name
 	// carries no match id, so it's adopted as a standalone row.
 	videoFloor := floors.of(config.VideoDir)
@@ -566,7 +567,7 @@ func (r *Recovery) deleteQuietly(path string) {
 // it takes the same name gate and floor: a window of minutes can still hold the user's own recording.
 func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) string {
 	videoDir := r.settings.Get().VideoDir
-	floor := r.adoptionFloors([]string{videoDir}).of(videoDir)
+	floor := r.adoptionFloors([]string{videoDir}, false).of(videoDir)
 	entries, err := os.ReadDir(videoDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
