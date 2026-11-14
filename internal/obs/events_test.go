@@ -138,6 +138,22 @@ func TestResetClearsThePerRecordingState(t *testing.T) {
 	}
 }
 
+// A reconnect resets the events, but an output that died with its OBS still needs its file named.
+func TestTheStartedFileOutlivesAResetAndTheNextStartDropsIt(t *testing.T) {
+	events, _, _ := newTestEvents()
+	events.HandleRecordState(OutputStarted, `C:/videos/match.mp4`)
+
+	events.Reset()
+	if got := events.StartedOutputPath(); got != `C:/videos/match.mp4` {
+		t.Fatalf("path = %q", got)
+	}
+
+	events.ClearRecordConfirmation()
+	if got := events.StartedOutputPath(); got != "" {
+		t.Fatalf("path = %q", got)
+	}
+}
+
 func TestAwaitReturnsTheInstantWhenStartedArrives(t *testing.T) {
 	events, _, wall := newTestEvents()
 	events.ClearRecordConfirmation()

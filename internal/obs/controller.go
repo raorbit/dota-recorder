@@ -69,6 +69,10 @@ type Controller struct {
 	current      atomic.Pointer[clientRef]
 	audioApplied *bool // guarded by mu: the audio state on this connection, nil when unknown
 
+	// epoch counts the connections made. It's read without mu, because the state machine compares it
+	// under its own lock and must not wait behind a start.
+	epoch atomic.Uint64
+
 	audioWanted        atomic.Bool
 	audioWantedAtNanos atomic.Int64
 }
@@ -216,9 +220,16 @@ func (c *Controller) connect() error {
 	}
 	self.Store(&cl)
 	c.setClient(cl)
+	c.epoch.Add(1)
 	c.audioApplied = nil // a new connection, maybe a new OBS, has nothing applied yet
 	c.events.Reset()
 	return nil
+}
+
+// ConnectionEpoch counts the connections made, so the state machine can tell that the connection a
+// recording was confirmed on has since been replaced.
+func (c *Controller) ConnectionEpoch() uint64 {
+	return c.epoch.Load()
 }
 
 // EnsureConnected makes sure there is a live, protocol-checked connection, and never fails loudly on
@@ -406,9 +417,18 @@ func (c *Controller) StopRecording() (string, error) {
 	return path, nil
 }
 
-// LastStoppedOutputPath is the file of a recording OBS already stopped on its own.
+// LastStoppedOutputPath is the file of a recording OBS already stopped on its own. An output that
+// ended unheard, because its OBS crashed or the socket was down, has no STOPPED to name it, and the
+// reconnect that found it gone reset the events. Once OBS no longer reports recording, the file the
+// output started writing is that recording's, so it's the fallback.
 func (c *Controller) LastStoppedOutputPath() string {
-	return c.events.LastStoppedOutputPath()
+	if path := c.events.LastStoppedOutputPath(); path != "" {
+		return path
+	}
+	if c.health.IsRecording() {
+		return ""
+	}
+	return c.events.StartedOutputPath()
 }
 
 // RecordConfirmedWallMillis is when OBS confirmed the current or latest recording.

@@ -260,6 +260,61 @@ func TestAnOutputStoppedWhileOBSStillRendersIsLeftForPostGame(t *testing.T) {
 	}
 }
 
+// obsCrashedAndCameBack models OBS dying mid-recording and the scheduler connecting to its relaunch:
+// a new connection, an output that isn't active, a StopRecord OBS rejects, and the file the crashed
+// output was writing as the only path anyone can name.
+func (f *fixture) obsCrashedAndCameBack(path string) {
+	f.obsStoppedTheOutput(path)
+	f.obs.epoch++
+}
+
+// Nothing reports a crashed OBS's stop and the relaunch renders fine, so before this the machine sat in
+// RECORDING against an idle OBS for the rest of the match and the partial file lost its row.
+func TestARecordingWhoseOBSCrashedKeepsItsFileAndTheRestOfTheMatchRecords(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(f.playing())
+	f.advanceSeconds(300)
+	f.obsCrashedAndCameBack(`C:\videos\part-1.mkv`)
+
+	f.machine.SuperviseRecording()
+
+	f.wantState(StateIdle)
+	if got := f.restarter.count(); got != 0 {
+		t.Fatalf("restarts = %d, want none for an OBS that is already back", got)
+	}
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].VideoPath != `C:\videos\part-1.mkv` {
+		t.Fatalf("rows = %+v", rows)
+	}
+
+	f.obs.recordStatus = nil
+	f.machine.OnFrame(f.playing())
+	f.wantState(StateRecording)
+	f.advanceSeconds(600)
+	f.machine.OnFrame(f.postGame())
+
+	rows = f.matches()
+	if len(rows) != 2 || *rows[0].DotaMatchID != healingMatch || *rows[1].DotaMatchID != healingMatch {
+		t.Fatalf("rows = %+v", rows)
+	}
+}
+
+// A socket blip reconnects too, but OBS kept recording through it, so the match stays one recording.
+func TestAReconnectToAnOBSThatKeptRecordingDoesNotSplitTheMatch(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(f.playing())
+	f.advanceSeconds(300)
+	f.obs.epoch++
+	f.obs.recordStatus = status(true, 300_000, 400_000_000)
+
+	f.machine.SuperviseRecording()
+
+	f.wantState(StateRecording)
+	if rows := f.matches(); len(rows) != 0 {
+		t.Fatalf("rows = %+v", rows)
+	}
+}
+
 func TestAnEmptyRecordingThatOBSStoppedFirstIsStillCleanedUp(t *testing.T) {
 	f := newFixture(t)
 	empty := filepath.Join(f.dir, "empty.mkv")

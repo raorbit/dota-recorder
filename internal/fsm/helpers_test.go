@@ -55,6 +55,7 @@ type fakeOBS struct {
 	readyNeedsAudio   bool
 	audioAttached     bool
 	detachCalls       int
+	epoch             uint64
 }
 
 func newFakeOBS(seq *sequencer) *fakeOBS {
@@ -189,6 +190,12 @@ func (o *fakeOBS) ProbeRecordStatus() *RecordOutputStatus {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.recordStatus
+}
+
+func (o *fakeOBS) ConnectionEpoch() uint64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.epoch
 }
 
 type fakeThumbs struct {
