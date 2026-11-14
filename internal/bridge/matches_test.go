@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
@@ -237,6 +238,53 @@ func TestDeletingAStubAgainRemovesItOnceItsClipsAreGone(t *testing.T) {
 	}
 	if !matchIsGone(t, f, id) {
 		t.Fatal("the stub is still there")
+	}
+}
+
+func TestDeletingAMatchTellsEveryWindowWhichBranchItTook(t *testing.T) {
+	// A delete can wait behind an archive pass long after the asking window stopped listening, so the
+	// list drops or stubs the row on this frame rather than on the response.
+	f := newFixture(t)
+	clipless := f.insertMatch(store.NewMatch{VideoPath: f.storedFile("gone.mp4", 3)})
+	clipped := f.insertMatch(store.NewMatch{VideoPath: f.storedFile("kept.mp4", 3)})
+	f.insertClip(store.NewClip{ParentMatchID: clipped, StartOffsetS: 10, EndOffsetS: 20, Label: "carve"})
+	tap := tapEvents(t, f.hub)
+
+	for id, want := range map[int64]string{clipless: "deleted", clipped: "stubbed"} {
+		deleteMatchRoute(t, f, id)
+
+		var raw []byte
+		select {
+		case raw = <-tap.frames:
+		case <-time.After(hubTestTimeout):
+			t.Fatalf("no frame was sent for match %d", id)
+		}
+		var got struct {
+			Type    string `json:"type"`
+			Payload struct {
+				ID      int64  `json:"id"`
+				Outcome string `json:"outcome"`
+			} `json:"payload"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("frame is not JSON: %v (%q)", err, raw)
+		}
+		if got.Type != "match.deleted" || got.Payload.ID != id || got.Payload.Outcome != want {
+			t.Fatalf("frame = %s, want match.deleted for match %d with outcome %s", raw, id, want)
+		}
+	}
+}
+
+func TestARefusedMatchDeleteSendsNoFrame(t *testing.T) {
+	f := newFixture(t)
+	tap := tapEvents(t, f.hub)
+
+	wantStatus(t, f.do(http.MethodDelete, "/matches/999999", nil), http.StatusNotFound)
+
+	select {
+	case raw := <-tap.frames:
+		t.Fatalf("frame = %s, want none for a delete that never happened", raw)
+	default:
 	}
 }
 

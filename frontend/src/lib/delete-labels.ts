@@ -46,3 +46,19 @@ export function deleteBlockedLabel(matchCount: number, clipCount: number): strin
   const whose = matchCount === 1 ? 'its' : 'their';
   return `Delete ${whose} ${clipCount} clip${clipCount === 1 ? '' : 's'} first`;
 }
+
+/**
+ * The banner line for a delete that failed: `failed` of `total` recordings or clips, with the first
+ * failure's reason (the core's own message where it sent one, e.g. "No match 12").
+ */
+export function deleteFailureMessage(
+  kind: 'recording' | 'clip',
+  failed: number,
+  total: number,
+  reason: unknown,
+): string {
+  const what = total === 1 ? `The ${kind}` : `${failed} of ${total} ${kind}s`;
+  const verb = total === 1 || failed === 1 ? 'was' : 'were';
+  const detail = (reason instanceof Error ? reason.message : String(reason ?? '')).trim();
+  return `${what} ${verb} not deleted${detail === '' ? '.' : `: ${detail}`}`;
+}

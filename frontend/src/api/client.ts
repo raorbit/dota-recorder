@@ -367,16 +367,28 @@ async function postJsonBody<TBody, TResult>(path: string, body: TBody): Promise<
   return (await res.json()) as TResult;
 }
 
-// DELETE returning no body (204/200). Wider timeout: the core also unlinks the .mp4 + thumbnail.
-async function delVoid(path: string): Promise<void> {
+// A delete carries no client timeout. The core takes its maintenance lock first, and an archive pass
+// holds that lock while it copies recordings to a slower drive, which can take many minutes. A
+// timeout would report a failure the core then quietly turns into a success; instead the call waits,
+// and a connection the core drops still rejects it. The core also publishes match.deleted /
+// clip.deleted when the delete lands, so every open view catches up even if the window that asked
+// was closed in the meantime.
+async function deleteRequest(path: string, headers: Record<string, string>): Promise<Response> {
   const res = await fetch(`${bridgeBase()}${path}`, {
     method: 'DELETE',
-    headers: { ...authHeaders() },
-    signal: AbortSignal.timeout(10_000),
+    headers: { ...headers, ...authHeaders() },
   });
   if (!res.ok) {
-    throw new Error(`DELETE ${path} failed: ${res.status} ${res.statusText}`);
+    // The core's message ("No match 12") reads better in the failure banner than the status text.
+    const detail = await errorBodyMessage(res);
+    throw new Error(detail ?? `DELETE ${path} failed: ${res.status} ${res.statusText}`);
   }
+  return res;
+}
+
+// DELETE returning no body (204/200).
+async function delVoid(path: string): Promise<void> {
+  await deleteRequest(path, {});
 }
 
 export function fetchHealth(): Promise<Health> {
@@ -664,14 +676,7 @@ export type MatchDeleteOutcome = 'deleted' | 'stubbed';
 // lag it (a clip created in the ~200ms before its clip.created reload lands). Null when the body is
 // missing/unrecognized (an older core) — the caller then falls back to its local guess.
 export async function deleteMatch(id: number): Promise<MatchDeleteOutcome | null> {
-  const res = await fetch(`${bridgeBase()}/matches/${id}`, {
-    method: 'DELETE',
-    headers: { Accept: 'application/json', ...authHeaders() },
-    signal: AbortSignal.timeout(10_000),
-  });
-  if (!res.ok) {
-    throw new Error(`DELETE /matches/${id} failed: ${res.status} ${res.statusText}`);
-  }
+  const res = await deleteRequest(`/matches/${id}`, { Accept: 'application/json' });
   try {
     const body: unknown = await res.json();
     const outcome = isRecord(body) ? body.outcome : null;
@@ -684,10 +689,11 @@ export async function deleteMatch(id: number): Promise<MatchDeleteOutcome | null
 export type StatusListener = (status: Status) => void;
 export type StateListener = (connected: boolean) => void;
 // Receives raw /ws envelopes for library-mutating events: the match.* frames
-// (match.recorded / match.enriched / match.enrichFailed) AND retention.swept (a
+// (match.recorded / match.enriched / match.enrichFailed / match.deleted) AND retention.swept (a
 // retention pass pruned VOD rows). The renderer reacts by re-fetching the list +
 // counts; the payload is intentionally opaque to onEvent subscribers, though
-// retention.swept carries a deletedIds array a scoped listener (the player) may read.
+// retention.swept carries a deletedIds array and match.deleted an { id, outcome } pair that a
+// scoped listener (the player) may read.
 export type MatchEventListener = (evt: { type: string; payload: unknown }) => void;
 
 // A low-disk warning frame — the core publishes it as a `{ type: "error" }` envelope with
@@ -860,7 +866,8 @@ function parseDiskWarning(payload: unknown): DiskWarning | null {
 // socket. Returns null for a malformed envelope or an unknown/unhandled type — the same tolerance the
 // socket has always applied, so a server event kind added later degrades to "ignored" rather than a
 // throw. retention.swept rides the same 'libraryEvent' channel as the match.* frames: it is
-// library-mutating (it prunes VOD rows), so subscribers reload the list on it too.
+// library-mutating (it prunes VOD rows), so subscribers reload the list on it too. So does
+// match.deleted, which the core sends when a recording delete lands, whichever window asked for it.
 export type RoutedFrame =
   | { readonly kind: 'status'; readonly status: Status }
   | { readonly kind: 'libraryEvent'; readonly envelope: WsEnvelope }
@@ -879,6 +886,7 @@ export function classifyWsFrame(parsed: unknown): RoutedFrame | null {
     type === 'match.enriched' ||
     type === 'match.enrichFailed' ||
     type === 'match.recorded' ||
+    type === 'match.deleted' ||
     type === 'retention.swept'
   ) {
     return { kind: 'libraryEvent', envelope: { type, payload } };
@@ -938,8 +946,8 @@ export class StatusSocket {
     return () => this.stateListeners.delete(listener);
   }
 
-  // Subscribe to library-mutating match.* frames (match.recorded /
-  // match.enriched / match.enrichFailed). Mirrors onStatus(): returns a detacher.
+  // Subscribe to library-mutating frames (match.recorded / match.enriched /
+  // match.enrichFailed / match.deleted / retention.swept). Mirrors onStatus(): returns a detacher.
   onEvent(listener: MatchEventListener): () => void {
     this.matchEventListeners.add(listener);
     return () => this.matchEventListeners.delete(listener);

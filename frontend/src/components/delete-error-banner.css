@@ -1,0 +1,67 @@
+/* Delete-failure bar: the low-disk banner's chrome (disk-warning-banner.css) in the --loss tone, since
+   it reports a user action that did not happen rather than a condition to keep an eye on. */
+
+.deb-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 0 0 auto;
+  padding: 11px 18px;
+  background: rgba(224, 122, 111, 0.1);
+  border-bottom: 1px solid rgba(224, 122, 111, 0.28);
+  color: var(--text-secondary);
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.deb-icon {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(224, 122, 111, 0.18);
+  border: 1px solid rgba(224, 122, 111, 0.45);
+  color: var(--loss);
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 12px;
+}
+
+.deb-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.deb-dismiss {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.deb-dismiss:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+}
+
+.deb-dismiss:focus-visible {
+  outline: 2px solid var(--loss);
+  outline-offset: 1px;
+}

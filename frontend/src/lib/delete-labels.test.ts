@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { deleteMenuLabel, deleteBlockedLabel, clipDeleteMenuLabel } from './delete-labels';
+import {
+  deleteMenuLabel,
+  deleteBlockedLabel,
+  clipDeleteMenuLabel,
+  deleteFailureMessage,
+} from './delete-labels';
 
 describe('deleteMenuLabel', () => {
   it('a clipless recording gets a plain delete label', () => {
@@ -62,5 +67,32 @@ describe('deleteBlockedLabel', () => {
 
   it('a bulk all-stub selection uses their', () => {
     expect(deleteBlockedLabel(3, 7)).toBe('Delete their 7 clips first');
+  });
+});
+
+describe('deleteFailureMessage', () => {
+  it('names a single recording or clip and carries the core reason', () => {
+    expect(deleteFailureMessage('recording', 1, 1, new Error('No match 12'))).toBe(
+      'The recording was not deleted: No match 12',
+    );
+    expect(deleteFailureMessage('clip', 1, 1, new Error('Failed to fetch'))).toBe(
+      'The clip was not deleted: Failed to fetch',
+    );
+  });
+
+  it('counts the failures out of a bulk delete', () => {
+    expect(deleteFailureMessage('recording', 2, 5, new Error('No match 3'))).toBe(
+      '2 of 5 recordings were not deleted: No match 3',
+    );
+    expect(deleteFailureMessage('clip', 1, 4, new Error('No clip 9'))).toBe(
+      '1 of 4 clips was not deleted: No clip 9',
+    );
+  });
+
+  it('ends the sentence when there is no reason to give', () => {
+    expect(deleteFailureMessage('recording', 1, 1, new Error(''))).toBe(
+      'The recording was not deleted.',
+    );
+    expect(deleteFailureMessage('clip', 1, 1, null)).toBe('The clip was not deleted.');
   });
 });
