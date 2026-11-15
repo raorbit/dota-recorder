@@ -408,6 +408,77 @@ func TestReplaceRefusesALibraryWithRecordingsThisAppMadeUnlessToldToDiscardThem(
 	}
 }
 
+// A star set in this app on a match from 0.1.x is only in this app's library until the merge-back
+// carries it, so refreshing the import must keep it, and only on the match it was set on.
+func TestReplaceKeepsTheStarsSetHereOnMatchesAndClipsFrom01x(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+	own := openImported(t, opts)
+	var linaID int64
+	matches, err := own.FindAllMatches(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, match := range matches {
+		if match.Hero == "npc_dota_hero_lina" {
+			linaID = match.ID
+		}
+	}
+	clips, err := own.FindClipsByMatch(ctx, old.matchID)
+	if err != nil || len(clips) != 1 {
+		t.Fatalf("clips = %v, err = %v", clips, err)
+	}
+	for _, star := range []func() (int64, error){
+		func() (int64, error) { return own.SetMatchStarred(ctx, old.matchID, true) },
+		func() (int64, error) { return own.SetClipStarred(ctx, clips[0].ID, true) },
+		func() (int64, error) { return own.SetMatchStarred(ctx, linaID, true) },
+	} {
+		if _, err := star(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	own.Close()
+	// 0.1.x deleted lina since, and gave its id to its next recording.
+	legacy, err := store.OpenMigrated(ctx, filepath.Join(old.dataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.DeleteMatch(ctx, linaID); err != nil {
+		t.Fatal(err)
+	}
+	if reused := old.insertMatch(t, legacy, filepath.Join(old.videoDir, "three.mp4"), "npc_dota_hero_tiny"); reused != linaID {
+		t.Fatalf("the fixture's new match got id %d, not lina's %d", reused, linaID)
+	}
+	legacy.Close()
+	opts.Replace = true
+
+	result, err := Import(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.KeptStars != 2 {
+		t.Errorf("kept stars = %d, want the match's and the clip's", result.KeptStars)
+	}
+	db, err := store.OpenMigrated(ctx, filepath.Join(opts.DataDir, databaseName), quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if axe, err := db.FindMatch(ctx, old.matchID); err != nil || !axe.Starred {
+		t.Errorf("the star on the match from 0.1.x was dropped: %+v, %v", axe, err)
+	}
+	if clip, err := db.FindClip(ctx, clips[0].ID); err != nil || !clip.Starred {
+		t.Errorf("the star on the clip from 0.1.x was dropped: %+v, %v", clip, err)
+	}
+	if tiny, err := db.FindMatch(ctx, linaID); err != nil || tiny.Starred {
+		t.Errorf("the star landed on the newer match that took lina's id: %+v, %v", tiny, err)
+	}
+}
+
 // A folder can't be both this app's to manage and off limits to it.
 func TestImportRefusesWhenThisAppRecordsIntoAFolder01xUses(t *testing.T) {
 	old := newOldInstall(t)

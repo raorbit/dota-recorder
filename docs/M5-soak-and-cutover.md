@@ -83,8 +83,9 @@ is still empty. What it guarantees:
 - It refuses if the Go library already has recordings, or if the Go app records into a folder 0.1.x
   also uses.
 - `-replace` imports over a library that holds only an earlier import, and keeps the old database
-  beside the new one as `dota-recorder.sqlite.before-import.<date>-<time>`. It refuses while the
-  library has anything the Go app recorded or cut itself. Those recordings would leave the library:
+  beside the new one as `dota-recorder.sqlite.before-import.<date>-<time>`. Stars set in the Go
+  window on matches and clips from 0.1.x are kept in the new copy. It refuses while the library has
+  anything the Go app recorded or cut itself. Those recordings would leave the library:
   their files stay on disk, but their stars, markers, pauses, OpenDota results and clips would be
   only in the database set aside, and come back only if that file is put back in place.
   `-replace -discard-go-library` goes ahead anyway.
