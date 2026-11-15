@@ -454,6 +454,50 @@ func TestUnfinishedCopiesLeftByAnEarlierRunAreDeleted(t *testing.T) {
 	}
 }
 
+// Only a run that ended mid-copy leaves a partial behind, so a run clears each archive folder once
+// rather than listing it again on every pass; a folder it couldn't read yet is tried again.
+func TestUnfinishedCopiesAreLookedForOncePerFolderPerRun(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	unplugged := filepath.Join(t.TempDir(), "usb")
+	f.update(func(s *settings.Settings) {
+		s.StorageLocations = append(s.StorageLocations, settings.StorageLocation{ID: "usb", Path: unplugged, CapGB: 10})
+	})
+	f.setCapGB(50)
+	plant := func(path string) string {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	archiver := f.archiver(f.sweeper())
+
+	first := plant(filepath.Join(archive, "7-2026-01-01 10-00-00.mp4.partial"))
+	f.archive(archiver)
+	if exists(first) {
+		t.Fatalf("%s should be deleted by the run's first pass", first)
+	}
+
+	// The drive comes back, and a planted name shows up where the first pass already looked.
+	onUSB := plant(filepath.Join(unplugged, "8-2026-01-01 11-00-00.mp4.partial"))
+	second := plant(filepath.Join(archive, "9-2026-01-01 12-00-00.mp4.partial"))
+	f.archive(archiver)
+	if exists(onUSB) {
+		t.Errorf("%s should be deleted once its drive is back", onUSB)
+	}
+	if !exists(second) {
+		t.Errorf("%s: a folder already cleared this run shouldn't be listed again", second)
+	}
+
+	f.archive(f.archiver(f.sweeper())) // the next run
+	if exists(second) {
+		t.Errorf("%s should be deleted by the next run", second)
+	}
+}
+
 func TestASameVolumeMoveIsPutBackWhenTheRepointFails(t *testing.T) {
 	f := newArchiveFixture(t)
 	archive := f.addArchive("hdd", 10)
