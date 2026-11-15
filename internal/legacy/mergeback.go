@@ -419,13 +419,17 @@ func checkMergeable(ctx context.Context, conn *sql.Conn) error {
 	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM soak.clips WHERE status IN ('pending', 'generating')`).Scan(&clips); err != nil {
 		return fmt.Errorf("read this app's clips: %w", err)
 	}
+	// Once the installed build is gone, a build from the source tree finishes them: it keeps its
+	// library in the same folder.
 	if sessions > 0 {
-		return fmt.Errorf("%w: it stopped in the middle of %s. Start it once so its crash recovery finishes "+
-			"them, quit it from the tray and run this again", ErrUnfinishedWork, plural(sessions, "recording", "recordings"))
+		return fmt.Errorf("%w: it stopped in the middle of %s. Start it once (bin\\dotarec.exe if it is "+
+			"uninstalled) so its crash recovery finishes them, quit it from the tray and run this again",
+			ErrUnfinishedWork, plural(sessions, "recording", "recordings"))
 	}
 	if clips > 0 {
-		return fmt.Errorf("%w: %s not cut yet. Start it and let them finish, or delete them, then quit it "+
-			"from the tray and run this again", ErrUnfinishedWork, plural(clips, "clip is", "clips are"))
+		return fmt.Errorf("%w: %s not cut yet. Start it (bin\\dotarec.exe if it is uninstalled) and let them "+
+			"finish, or delete them, then quit it from the tray and run this again",
+			ErrUnfinishedWork, plural(clips, "clip is", "clips are"))
 	}
 	return nil
 }

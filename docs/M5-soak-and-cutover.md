@@ -137,7 +137,7 @@ update that leaves the app not running.
 One deliberate step, after the soak. The Go app takes over the original identity, so existing
 installs become the Go app through the updater they already run and keep their library in place.
 Almost none of this is built yet, on purpose: it changes what the installed 0.1.x on real machines
-does. The exceptions are the merge-back in step 1, which runs only where someone runs it, and the
+does. The exceptions are the merge-back in step 2, which runs only where someone runs it, and the
 two parts of step 7 that do nothing until a 0.1.x release points here.
 
 ### Identity: every place it is written
@@ -162,7 +162,35 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 
 ### Steps
 
-1. **Bring the soak back into 0.1.x's library**, on every machine that ran the soak. The cut-over
+1. **Retire the coexisting Go build**, on every machine that ran the soak, before step 2 merges its
+   library and before the hand-over in step 7 reaches the machine. Once step 2 has run, 0.1.x's
+   library points at files in the Go app's folders, and a Go app that starts again, at sign-in, by
+   hand or from `bin\`, runs its own retention over them: its sweeper deletes what is over its
+   budget and its archiver moves files, while 0.1.x's rows keep the old paths. Nothing else removes
+   it either: the cut-over build installs into 0.1.x's folder under 0.1.x's identity and runs only
+   0.1.x's uninstaller. Left in place, it starts at every sign-in if launch at sign-in was on, and
+   when Dota starts it launches a second OBS whose Game Capture hooks the same Dota as the cut-over
+   app's, because the guard that kept it off 0.1.x looks for `Dota 2 Recorder.exe`, which no longer
+   runs. Its updater may also install a newer release, and its installer ends every `dotarec.exe`
+   it finds, the cut-over app's included. Its uninstaller does the same, which is why this step has
+   to come before the hand-over.
+
+   Open the Go app once more, which finishes a recording it was in the middle of when it last
+   stopped, let any clip it is still cutting finish, and quit it from the tray.
+   Then uninstall "Dota 2 Recorder (Go)" in Settings, Apps, Installed apps, or run its
+   `QuietUninstallString`, `"<install folder>\uninstall.exe" /S`, from the key
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C1E2B54-6D0A-4F3B-9E21-3A8F5C7D4B10}`
+   (the install folder is `%LOCALAPPDATA%\Programs\dota-recorder-go` unless it was put elsewhere).
+   The uninstaller deletes the `Dota 2 Recorder (Go)` value under
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and asks once for administrator rights to
+   remove its firewall rule for port 4467; saying no leaves only that rule behind. It keeps
+   `%APPDATA%\dota-recorder-go` and `Videos\Dota2RecGo`, and both must stay: step 2 reads the soak's
+   library from the first, and from then on 0.1.x plays the soak's recordings from the second.
+   Afterwards Task Manager's Startup apps must not list "Dota 2 Recorder (Go)"; if it does, delete
+   that `Run` value by hand, and step 2 refuses until it is gone. A copy only ever run from `bin\`
+   registered nothing at sign-in and has nothing to uninstall: quit it, and don't start it again
+   once step 2 has run.
+2. **Bring the soak back into 0.1.x's library**, on every machine that ran the soak. The cut-over
    build opens 0.1.x's library in place, so without this the matches the Go app recorded drop out
    of the app, and their files sit outside every folder it plays, deletes or budgets. Run it before
    steps 3 and 4 land, or from a checkout of the last coexisting release: the tool finds the Go
@@ -192,8 +220,11 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    - **It deletes nothing.** The Go app's folder is only read. 0.1.x's database and settings are
      kept beside the new ones as `dota-recorder.sqlite.before-merge` and
      `settings.json.before-merge`. A failure puts both back by itself.
-   - **It refuses** while the Go app is in the middle of a recording or a clip (start it, let it
-     finish, quit it and run this again), and a second time while its backup is there.
+   - **It refuses** while the Go app is in the middle of a recording or a clip, while it is still
+     set to start at sign-in, and a second time while its backup is there. For unfinished work,
+     start `bin\dotarec.exe` from a tree where `task fetch` and `task build` have run (it uses the
+     same data folder as the installed build did), let it finish, quit it from the tray and run this
+     again.
 
    To undo it, or to finish one that was interrupted, quit both apps and run
    `go run ./tools/import-legacy -undo-merge-back`. It moves the merged database aside as
@@ -209,37 +240,17 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    deletes the oldest unstarred recordings until it fits, much as it would have done had it
    recorded the week itself. To keep them all, raise `retentionCapGb` in
    `%APPDATA%\dota-recorder\settings.json` first. From here on 0.1.x records until the hand-over in
-   step 7 reaches it. The Go app must not record again: a second merge-back is refused, so what it
-   records after this one is never carried.
-2. **Uninstall the coexisting Go build**, on every machine where it was installed, after step 1 and
-   before the hand-over in step 7 reaches it. Nothing else removes it: the cut-over build installs
-   into 0.1.x's folder under 0.1.x's identity and runs only 0.1.x's uninstaller. Left in place, it
-   starts at every sign-in if launch at sign-in was on, and when Dota starts it launches a second
-   OBS whose Game Capture hooks the same Dota as the cut-over app's, because the guard that kept it
-   off 0.1.x looks for `Dota 2 Recorder.exe`, which no longer runs. Its updater may also install a
-   newer release, and its installer ends every `dotarec.exe` it finds, the cut-over app's included.
-   Its uninstaller does the same, which is why this step has to come before the hand-over.
-
-   Uninstall "Dota 2 Recorder (Go)" in Settings, Apps, Installed apps, or run its
-   `QuietUninstallString`, `"<install folder>\uninstall.exe" /S`, from the key
-   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7C1E2B54-6D0A-4F3B-9E21-3A8F5C7D4B10}`
-   (the install folder is `%LOCALAPPDATA%\Programs\dota-recorder-go` unless it was put elsewhere).
-   The uninstaller deletes the `Dota 2 Recorder (Go)` value under
-   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and asks once for administrator rights to
-   remove its firewall rule for port 4467; saying no leaves only that rule behind. It keeps
-   `%APPDATA%\dota-recorder-go` and `Videos\Dota2RecGo`, and both must stay: since step 1, 0.1.x
-   plays the soak's recordings from that video folder, and the data folder is the soak's library as
-   step 1 read it. Afterwards Task Manager's Startup apps must not list "Dota 2 Recorder (Go)"; if
-   it does, delete that `Run` value by hand. A copy only ever run from `bin\` registered nothing at
-   sign-in and has nothing to uninstall.
+   step 7 reaches it. The Go app must not run again, from `bin\` either: its retention would delete
+   or move files that 0.1.x's library now points at, and a second merge-back is refused, so nothing
+   it recorded would be carried.
 3. **Remove the coexistence guards.** `legacyIsCapturingDota` in `internal/core` (the Go app's OBS
    refuses to start while 0.1.x and Dota run) and `LegacyExecutable` in `internal/appinfo`.
-   `tools/import-legacy` uses the second, and has done its job once step 1 has run.
+   `tools/import-legacy` uses the second, and has done its job once step 2 has run.
 4. **Switch the identity** per the table.
 5. **Adopt the library in place.** With the data folder switched, the Go app opens the real
    `%APPDATA%\dota-recorder` database and `settings.json` directly. That is what the schema and
    settings compatibility was kept for, and it needs no import: on a machine that ran the soak, step
-   1 has already put the Go app's matches and clips in it. Things to handle on that first launch:
+   2 has already put the Go app's matches and clips in it. Things to handle on that first launch:
    - 0.1.x does not keep `app-prefs.json` (launch at sign-in, auto-update) beside `settings.json`.
      It is in Electron's own folder, `%APPDATA%\@dota-recorder\app`, and so is the `relaunch-hidden`
      marker an unattended install leaves. Both have the same name and content in the two apps, but
@@ -306,8 +317,8 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 8. **Verify on a machine that has 0.1.20 installed with a real library**: it updates itself to the
    Go build, the library is all there, the next match records, and the old install is gone. On a
    machine that ran the soak, "all there" includes the soak: as many of the Go app's matches and
-   clips as step 1 counted, which play, seek to their markers and keep the stars set in the Go
-   window, besides 0.1.x's own. "Gone" includes the Go build of step 2: Installed apps and Startup
+   clips as step 2 counted, which play, seek to their markers and keep the stars set in the Go
+   window, besides 0.1.x's own. "Gone" includes the Go build of step 1: Installed apps and Startup
    apps don't list "Dota 2 Recorder (Go)", and after signing out and back in, Task Manager shows one
    `dotarec.exe` and, once Dota starts, one `obs64.exe`.
 9. **Retire.** Archive `dota-recorder` with a README pointer. Rename the repositories later if the
