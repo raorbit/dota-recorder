@@ -46,9 +46,10 @@ var (
 	// ErrUnknownSchema means one of the two databases isn't at the schema version this build knows.
 	ErrUnknownSchema = errors.New("a database is at a schema version this merge doesn't know")
 
-	// ErrUnreadableSettings means 0.1.x's settings.json has a key 0.1.x doesn't declare. Its JSON
-	// reader refuses such a file, so 0.1.x is already running on its backup or its defaults.
-	ErrUnreadableSettings = errors.New("0.1.x can't read its settings.json")
+	// ErrUnreadableSettings means 0.1.x's settings.json has a key 0.1.x doesn't declare. A 0.1.x
+	// from before its settings loader kept such keys refuses the whole file and runs on its backup
+	// or its defaults, so the folders the merge adds there might never be read.
+	ErrUnreadableSettings = errors.New("0.1.x may not read its settings.json")
 
 	// ErrLeftAside means a merge that failed couldn't put 0.1.x's database back under its own name.
 	// UndoMergeBack does that.
@@ -58,9 +59,10 @@ var (
 	ErrNothingToUndo = errors.New("there is no merge-back to undo")
 )
 
-// legacySettingsKeys are the fields of 0.1.x's SettingsStore.Settings. Jackson fails on any other
-// key, and 0.1.x then replaces the whole file with its backup or the defaults, so the merge writes
-// none but these.
+// legacySettingsKeys are the fields of 0.1.x's SettingsStore.Settings. A 0.1.x from before its
+// settings loader kept unknown keys fails on any other, and then replaces the whole file with its
+// backup or the defaults; a later one keeps them but reads none. So the merge writes none but these,
+// and the file it writes is read the same way by every 0.1.x.
 var legacySettingsKeys = map[string]bool{
 	"resolution": true, "encoder": true, "fps": true, "quality": true, "format": true,
 	"retentionCapGb": true, "storageLocations": true, "obsHost": true, "obsPort": true,
@@ -750,8 +752,10 @@ func parseLegacySettingsFile(content []byte) (map[string]json.RawMessage, *setti
 	}
 	for key := range fields {
 		if !legacySettingsKeys[key] {
-			return nil, nil, fmt.Errorf("%w: it has %q, which 0.1.x doesn't know, so 0.1.x is running on its "+
-				"backup or its defaults. Take the key out of the file by hand and run this again", ErrUnreadableSettings, key)
+			return nil, nil, fmt.Errorf("%w: it has %q, which 0.1.x doesn't know. A 0.1.x from before it kept "+
+				"such keys refuses the whole file and runs on its backup or its defaults, so the folders this "+
+				"merge adds might never be read. Take the key out of the file by hand and run this again",
+				ErrUnreadableSettings, key)
 		}
 	}
 	var old settings.Settings

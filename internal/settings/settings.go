@@ -89,8 +89,9 @@ type Settings struct {
 	PreviousArchiveDirs []string          `json:"previousArchiveDirs"`
 	// ReadOnlyDirs are folders whose recordings the app plays but never deletes, moves or counts
 	// toward a budget: a library imported from 0.1.x, which is still 0.1.x's to manage. 0.1.x has no
-	// such key and refuses a file that carries one, falling back to its defaults, so the key is left
-	// out whenever the list is empty. Only a soak import into this app's own data folder fills it.
+	// such key, and a 0.1.x from before its settings loader kept unknown keys refuses a file that
+	// carries one, falling back to its defaults, so the key is left out whenever the list is empty.
+	// Only a soak import into this app's own data folder fills it.
 	ReadOnlyDirs   []string `json:"readOnlyDirs,omitempty"`
 	AccountID      *int64   `json:"accountId"`
 	OpenDotaAPIKey string   `json:"opendotaApiKey"`
