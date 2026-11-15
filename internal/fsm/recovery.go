@@ -78,9 +78,12 @@ type Recovery struct {
 	bootWallMs int64
 
 	// journalFromMs is the earliest a pathless unfinished session can link a file from, when this
-	// boot's journal had one: a video folder's first floor goes no later (adoption_floors.go).
+	// boot's journal had one: a video folder floored this boot links from no later (linkFloor).
 	journalFromMs   int64
 	journalEvidence bool
+
+	// flooredThisBoot holds the keys of the roots this boot gave their first floor.
+	flooredThisBoot map[string]bool
 }
 
 // NewRecovery returns a Recovery. Build it before the GSI listener opens.
@@ -572,9 +575,10 @@ func (r *Recovery) deleteQuietly(path string) {
 // newest unreferenced recording modified within the session's window. Only one file is ever in flight,
 // so the match is unambiguous. A link makes the file a match's video as surely as an import does, so
 // it takes the same name gate and floor: a window of minutes can still hold the user's own recording.
+// The floor is the link's own, which reaches back for a folder floored this boot (linkFloor).
 func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) string {
 	videoDir := r.settings.Get().VideoDir
-	floor := r.adoptionFloors(videoDir, nil, false).of(videoDir)
+	floor := r.linkFloor(videoDir, r.adoptionFloors(videoDir, nil, false).of(videoDir))
 	entries, err := os.ReadDir(videoDir)
 	if err != nil {
 		if !os.IsNotExist(err) {

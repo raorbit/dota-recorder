@@ -410,15 +410,20 @@ func (f *fixture) crashedHalfAnHourAgo(videoPath string) (startedMs, updatedMs i
 
 // The upgrade boot after a crash mid-match (or the first boot in a newly chosen folder) gives the
 // video folder its first floor in the same boot that recovers the pathless journal. The journal is
-// evidence of recording from its start, so the floor starts there, less the link grace, and the file
-// is linked rather than turned away for good. Archives still start at the scan.
-func TestAFirstVideoFloorReachesBackToAPathlessJournal(t *testing.T) {
+// evidence of recording from its start, so the link reaches back there, less the link grace, and the
+// file is linked rather than turned away for good. The stored floor is still the scan's, so the
+// import takes nothing else from before it, and archives start at the scan too.
+func TestANewVideoFolderLinksItsPathlessJournalsFileFromBeforeItsFloor(t *testing.T) {
 	f := newFixture(t)
 	videos := f.chooseVideoDir("Videos")
 	archive := f.chooseArchive("hdd")
 	started, updated := f.crashedHalfAnHourAgo("")
 	crashed := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "the crashed recording"), updated)
 	older := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 09-00-00.mp4"), "the user's own"), started-linkWindowGraceMS-60_000)
+	// The user's own OBS, after the crashed match's window and before this boot: past the link's reach,
+	// and before the folder's floor, so nothing may adopt it.
+	personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-20-00.mp4"), "the user's own"),
+		time.Now().Add(-10*time.Minute).UnixMilli())
 	archived := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-14 09-50-00.mkv"), "the user's own"), started)
 	scanStart := time.Now().UnixMilli()
 
@@ -428,9 +433,9 @@ func TestAFirstVideoFloorReachesBackToAPathlessJournal(t *testing.T) {
 	if len(rows) != 1 || rows[0].VideoPath != crashed || rows[0].DotaMatchID == nil || *rows[0].DotaMatchID != 1234 {
 		t.Fatalf("rows = %+v, want the journal's row linked to its file", rows)
 	}
-	wantUntouched(t, older, archived)
-	if floor, ok := f.storedFloor(videos); !ok || floor != started-linkWindowGraceMS {
-		t.Errorf("video floor = %d, %v, want %d", floor, ok, started-linkWindowGraceMS)
+	wantUntouched(t, older, personal, archived)
+	if floor, ok := f.storedFloor(videos); !ok || floor < scanStart {
+		t.Errorf("video floor = %d, %v, want the scan's (>= %d)", floor, ok, scanStart)
 	}
 	if floor, ok := f.storedFloor(archive); !ok || floor < scanStart {
 		t.Errorf("archive floor = %d, %v, want the scan's (>= %d)", floor, ok, scanStart)
