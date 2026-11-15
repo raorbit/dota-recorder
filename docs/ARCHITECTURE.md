@@ -175,10 +175,12 @@ be modified at or after its folder's adoption floor: the time a boot scan first 
 kept in `orphan-adoption-floors.json` in the data folder. So an upgrade never adopts older files,
 and a folder newly chosen in Settings never adopts what it already held. A folder's floor is
 dropped at the first boot after it stops being a root (an unplugged archive drive still is one),
-so a folder chosen again starts from a fresh floor. One exception reaches back: when the video
-folder gets its first floor while the journal holds an unfinished session with no file, the floor
-starts five minutes before that session did, so the boot that recovers it can still link its
-recording, for instance after an install that killed the app mid-match. Without the floor, a
+so a folder chosen again starts from a fresh floor. One exception reaches back, for the link alone:
+when the video folder gets its first floor while the journal holds an unfinished session with no
+file, that boot may link the session's recording from five minutes before the session started, still
+within the session's own window, for instance after an install that killed the app mid-match. The
+stored floor stays the scan's, so the import of unclaimed orphans never takes the other files the
+user's own OBS wrote there since the crashed match. Without the floor, a
 recording folder pointed at `Videos` adopted the user's own OBS recordings, which carry the same
 default names, and retention then deleted them. The asymmetry is the reason: a real leftover that
 isn't adopted only stays on disk. One gap is left: a personal OBS recording saved into the folder

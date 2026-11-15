@@ -30,18 +30,22 @@ import (
 // disk too. What's left: a personal OBS recording made into the same folder after its floor, with
 // OBS's default name, is still adopted.
 //
-// One exception, for the video folder only. When it gets its first floor in a boot that recovers an
-// unfinished recording with no journaled path (the upgrade boot after a crash mid-match, say), the
-// floor starts at the earliest such recording's start, less the link window's grace, rather than at
-// the scan: the journal is evidence this app was recording there from then, and a floor at the scan
-// would turn away the very file the journal is about to claim, on this boot and every later one. An
-// existing floor is never lowered, and archive drives aren't recorded into, so their first floor is
-// always the scan's.
+// One exception, for linking alone. When the video folder gets its first floor in a boot that
+// recovers an unfinished recording with no journaled path (the upgrade boot after a crash mid-match,
+// say), the link that claims that recording's file may reach back to the earliest such recording's
+// start, less the link window's grace: the journal is evidence this app was recording then, and a
+// floor at the scan would turn away the very file the journal is about to claim. The link is still
+// held to its recording's own window. The reach-back is never stored, and the folder's floor is the
+// scan's like any other, because the floor also gates the import of unclaimed orphans: stored, it
+// would admit every default-named file the user's own OBS wrote there from the crashed match on. So
+// a recording whose recovery fails on that boot can't link a file from before the floor on a later
+// one; the file stays on disk. An existing floor is never lowered, and archive drives aren't
+// recorded into, so they never reach back.
 //
-// The floors live in their own file in the data folder, never in settings.json: each app's settings
-// loader is shared ground with the other app, and 0.1.x rejects a key it doesn't know. 0.1.x keeps
-// the same file in the same format, so once the cut-over points this app at 0.1.x's data folder, the
-// floors 0.1.x set still hold.
+// The floors live in their own file in the data folder, never in settings.json: that file is shared
+// ground with the other app, and a 0.1.x from before its settings loader kept keys it doesn't know
+// refuses a file that carries one. 0.1.x keeps the same file in the same format, so once the
+// cut-over points this app at 0.1.x's data folder, the floors 0.1.x set still hold.
 const adoptionFloorsFile = "orphan-adoption-floors.json"
 
 const adoptionFloorsVersion = 1
@@ -97,20 +101,21 @@ func (r *Recovery) noteJournalEvidence(unfinished []store.Session) {
 	}
 }
 
-// firstVideoFloor is the floor a video folder with none gets: the scan's start, or earlier when a
-// pathless journal shows this app was recording before it.
-func (r *Recovery) firstVideoFloor(startMs int64) int64 {
-	if r.journalEvidence && r.journalFromMs < startMs {
-		return r.journalFromMs
+// linkFloor is the floor a link to a crashed recording in videoDir is held to: the folder's own, or
+// earlier when the folder got its floor in this boot while the journal held a pathless recording that
+// started before it. Only the link may use it.
+func (r *Recovery) linkFloor(videoDir string, stored adoptionFloor) adoptionFloor {
+	if !stored.set || !r.journalEvidence || r.journalFromMs >= stored.fromMs ||
+		!r.flooredThisBoot[adoptionFloorKey(videoDir)] {
+		return stored
 	}
-	return startMs
+	return adoptionFloor{fromMs: r.journalFromMs, set: true}
 }
 
-// adoptionFloors gives every root that has no floor one, at now for an archive and at
-// firstVideoFloor for the video folder, and makes that durable before returning, so no file is
-// adopted against a floor a crash could lose. everyRoot says these are all the folders the scans
-// read, so the floor of any other folder is dropped; a scan of part of them, as the link is, must
-// leave the others alone.
+// adoptionFloors gives every root that has no floor one, at now, and makes that durable before
+// returning, so no file is adopted against a floor a crash could lose. The roots it floors are
+// remembered for linkFloor. everyRoot says these are all the folders the scans read, so the floor of
+// any other folder is dropped; a scan of part of them, as the link is, must leave the others alone.
 func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot bool) adoptionFloors {
 	startMs := r.now()
 	roots := append([]string{videoDir}, archives...)
@@ -126,7 +131,8 @@ func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot 
 		floors, changed = map[string]int64{}, true
 	}
 	current := map[string]struct{}{}
-	for i, root := range roots {
+	var floored []string
+	for _, root := range roots {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
@@ -135,13 +141,10 @@ func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot 
 		if _, ok := floors[key]; ok {
 			continue
 		}
-		first := startMs
-		if i == 0 {
-			first = r.firstVideoFloor(startMs)
-		}
-		floors[key] = first
+		floors[key] = startMs
+		floored = append(floored, key)
 		changed = true
-		r.log.Info("fsm: only recordings written to this folder from its floor on can be adopted as orphans", "dir", root, "floor_ms", first)
+		r.log.Info("fsm: only recordings written to this folder from its floor on can be adopted as orphans", "dir", root, "floor_ms", startMs)
 	}
 	if everyRoot {
 		for key := range floors {
@@ -156,6 +159,14 @@ func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot 
 		if err := writeAdoptionFloors(path, floors); err != nil {
 			r.log.Warn("fsm: could not save the orphan adoption floors, adopting no orphan recordings this time", "path", path, "err", err)
 			return adoptionFloors{}
+		}
+	}
+	if len(floored) > 0 {
+		if r.flooredThisBoot == nil {
+			r.flooredThisBoot = map[string]bool{}
+		}
+		for _, key := range floored {
+			r.flooredThisBoot[key] = true
 		}
 	}
 	return adoptionFloors{floors: floors}
