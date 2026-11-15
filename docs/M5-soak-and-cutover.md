@@ -191,11 +191,18 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      0.1.x has deleted since the import. It lists those clips, and their files stay where they are.
    - **It deletes nothing.** The Go app's folder is only read. 0.1.x's database and settings are
      kept beside the new ones as `dota-recorder.sqlite.before-merge` and
-     `settings.json.before-merge`, and putting both back, with the database's `-wal` and `-shm`
-     files if it has them, undoes it. A failure puts both back by itself; the same two files are the
-     way back if it is interrupted.
+     `settings.json.before-merge`. A failure puts both back by itself.
    - **It refuses** while the Go app is in the middle of a recording or a clip (start it, let it
      finish, quit it and run this again), and a second time while its backup is there.
+
+   To undo it, or to finish one that was interrupted, quit both apps and run
+   `go run ./tools/import-legacy -undo-merge-back`. It moves the merged database aside as
+   `dota-recorder.sqlite.after-merge` and the merged settings as `settings.json.after-merge`, and
+   puts the two backups back. Never rename these files by hand. Each database has to move together
+   with its `-wal` and `-shm` files: the backup renamed into place beside the merged database's log
+   has that log replayed into it, which corrupts it, and the backup moved without its own log loses
+   the rows only that log held. The undo says how many matches 0.1.x recorded after the merge; they
+   stay in the `.after-merge` database.
 
    Before starting 0.1.x again, read what it printed. The soak's recordings now count against
    0.1.x's cap. If they take the library over it, 0.1.x's first sweep, a minute after it starts,

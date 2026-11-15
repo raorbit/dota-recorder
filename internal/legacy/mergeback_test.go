@@ -183,6 +183,35 @@ func rawExec(t *testing.T, path, statement string, args ...any) {
 	}
 }
 
+// endedByForce leaves the database at library as a killed 0.1.x leaves it: write commits to its log,
+// and the files are copied while it is still open, so the log holds rows the database file doesn't.
+func endedByForce(t *testing.T, library string, write func(*store.Store)) {
+	t.Helper()
+	image := filepath.Join(t.TempDir(), filepath.Base(library))
+	running, err := store.OpenMigrated(ctx, library, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(running)
+	for _, suffix := range []string{"", "-wal"} {
+		if err := copyFile(library+suffix, image+suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	running.Close()
+	if info, err := os.Stat(image + "-wal"); err != nil || info.Size() == 0 {
+		t.Skipf("the fixture has no write-ahead log (%v), so this test proves nothing here", err)
+	}
+	for _, suffix := range sidecarSuffixes {
+		os.Remove(library + suffix)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		if err := os.Rename(image+suffix, library+suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func heroes(matches map[string]store.Match) []string {
 	var out []string
 	for hero := range matches {
@@ -391,28 +420,9 @@ func TestAMergeBackRunAgainPastItsBackupsAddsNothingTwice(t *testing.T) {
 // carry them, and the backup has to keep the log with the database it belongs to.
 func TestMergeBackKeepsWhatA01xEndedByForceLeftInItsLog(t *testing.T) {
 	s := newSoaked(t)
-	library := filepath.Join(s.old.dataDir, databaseName)
-	image := filepath.Join(t.TempDir(), databaseName)
-	running := s.openLegacy(t)
-	s.old.insertMatch(t, running, filepath.Join(s.old.videoDir, "five.mp4"), "npc_dota_hero_rubick")
-	// The files as a kill leaves them: copied while 0.1.x still has them open.
-	for _, suffix := range []string{"", "-wal"} {
-		if err := copyFile(library+suffix, image+suffix); err != nil {
-			t.Fatal(err)
-		}
-	}
-	running.Close()
-	if info, err := os.Stat(image + "-wal"); err != nil || info.Size() == 0 {
-		t.Skipf("the fixture has no write-ahead log (%v), so this test proves nothing here", err)
-	}
-	for _, suffix := range []string{"", "-wal", "-shm"} {
-		os.Remove(library + suffix)
-	}
-	for _, suffix := range []string{"", "-wal"} {
-		if err := os.Rename(image+suffix, library+suffix); err != nil {
-			t.Fatal(err)
-		}
-	}
+	endedByForce(t, filepath.Join(s.old.dataDir, databaseName), func(running *store.Store) {
+		s.old.insertMatch(t, running, filepath.Join(s.old.videoDir, "five.mp4"), "npc_dota_hero_rubick")
+	})
 
 	result, err := MergeBack(ctx, s.mergeOptions())
 
