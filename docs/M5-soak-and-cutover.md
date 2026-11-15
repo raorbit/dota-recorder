@@ -215,7 +215,8 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    - **It adds the Go app's folders** (`Videos\Dota2RecGo` and any archive drive set in the Go app)
      to `previousVideoDirs` and `previousArchiveDirs` in 0.1.x's `settings.json`, so 0.1.x and the
      cut-over build play, delete and budget those files. It changes no other setting and writes no
-     key 0.1.x doesn't know, because 0.1.x replaces a settings file it can't read with its defaults.
+     key 0.1.x doesn't know, because a 0.1.x from before the release that keeps unknown keys
+     replaces a settings file with one with its defaults.
    - **It leaves out** dry-run journals and other rows without a recording, and any clip whose match
      0.1.x has deleted since the import. It lists those clips, and their files stay where they are.
    - **It deletes nothing.** The Go app's folder is only read. 0.1.x's database and settings are
@@ -266,8 +267,9 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      don't, because that folder is abandoned, but a user who soaked should not have their real
      library read-only. Clear the key at cut-over. An empty list is enough: it is no longer
      written to `settings.json`, so the next save leaves a file 0.1.x can read again. That
-     matters for a rollback, because 0.1.x refuses a settings file with a key it doesn't know and
-     falls back to its defaults, a 50 GB cap among them;
+     matters for a rollback to a 0.1.x from before the release that keeps unknown keys, which
+     refuses a settings file with a key it doesn't know and falls back to its defaults, a 50 GB cap
+     among them;
    - `orphan-adoption-floors.json` sits in the data folder: keep it as it is, never clear it and
      never fold it into `settings.json`. 0.1.x writes the same file once it has the adoption-floor
      fix, so the final 0.1.x release in step 7 should carry that fix. Its boots then set the floors
