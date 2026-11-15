@@ -173,7 +173,9 @@ Crash recovery adopts a recording no row points at, as a match with no metadata,
 some sign it is this app's. It must have a name the recorder writes, be quiet for two minutes, and
 be modified at or after its folder's adoption floor: the time a boot scan first read that folder,
 kept in `orphan-adoption-floors.json` in the data folder. So an upgrade never adopts older files,
-and a folder newly chosen in Settings never adopts what it already held. Without the floor, a
+and a folder newly chosen in Settings never adopts what it already held. A folder's floor is
+dropped at the first boot after it stops being a root (an unplugged archive drive still is one),
+so a folder chosen again starts from a fresh floor. Without the floor, a
 recording folder pointed at `Videos` adopted the user's own OBS recordings, which carry the same
 default names, and retention then deleted them. The asymmetry is the reason: a real leftover that
 isn't adopted only stays on disk. One gap is left: a personal OBS recording saved into the folder
