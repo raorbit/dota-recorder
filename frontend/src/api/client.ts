@@ -375,8 +375,10 @@ async function postJsonBody<TBody, TResult>(path: string, body: TBody): Promise<
 // catches up even if the window that asked was closed in the meantime.
 const DELETE_TIMEOUT_MS = 10 * 60_000;
 
-// Sends a delete. A timeout rejects with an Error named TimeoutError.
-async function deleteRequest(path: string, headers: Record<string, string>): Promise<Response> {
+// Sends a delete. Resolves null when the core has no such row (404): it is gone already, deleted
+// from another window or swept by retention, which is what the delete asked for. A timeout rejects
+// with an Error named TimeoutError.
+async function deleteRequest(path: string, headers: Record<string, string>): Promise<Response | null> {
   let res: Response;
   try {
     res = await fetch(`${bridgeBase()}${path}`, {
@@ -394,8 +396,9 @@ async function deleteRequest(path: string, headers: Record<string, string>): Pro
     }
     throw err;
   }
+  if (res.status === 404) return null;
   if (!res.ok) {
-    // The core's message ("No match 12") reads better in the failure banner than the status text.
+    // The core's message reads better in the failure banner than the status text.
     const detail = await errorBodyMessage(res);
     throw new Error(detail ?? `DELETE ${path} failed: ${res.status} ${res.statusText}`);
   }
@@ -709,6 +712,7 @@ export type MatchDeleteOutcome = 'deleted' | 'stubbed';
 // missing/unrecognized (an older core) — the caller then falls back to its local guess.
 export async function deleteMatch(id: number): Promise<MatchDeleteOutcome | null> {
   const res = await deleteRequest(`/matches/${id}`, { Accept: 'application/json' });
+  if (res === null) return 'deleted'; // no such row: it is gone already
   try {
     const body: unknown = await res.json();
     const outcome = isRecord(body) ? body.outcome : null;
