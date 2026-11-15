@@ -117,7 +117,15 @@ func New(cfg Config) *Shell {
 		done:     make(chan struct{}),
 	}
 	s.notifier.OnNotificationResponse(s.onToastResponse)
-	s.app = application.New(application.Options{
+	s.app = application.New(s.appOptions(cfg))
+	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
+	return s
+}
+
+// appOptions is what Wails is told to build. It is apart from New, which takes the single-instance
+// lock, so a test can check the shell's handlers really reach Wails.
+func (s *Shell) appOptions(cfg Config) application.Options {
+	return application.Options{
 		Name:   appinfo.ProductName,
 		Logger: cfg.WailsLogger,
 		Assets: application.AssetOptions{Handler: application.AssetFileServerFS(cfg.Assets)},
@@ -143,9 +151,7 @@ func New(cfg Config) *Shell {
 				cfg.OnShutdown()
 			}
 		},
-	})
-	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
-	return s
+	}
 }
 
 // beginShutdown marks the app as quitting. Only the tray's Quit and an update set the flag before

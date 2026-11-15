@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
@@ -122,5 +123,31 @@ func TestTheTrayHintIsDroppedWhenTheAppQuitsJustAfterTheWindowCloses(t *testing.
 				}
 			}
 		})
+	}
+}
+
+// The handlers above only matter if Wails is given them, and each test of a handler alone would
+// still pass with its line in the options gone.
+func TestWailsIsGivenTheShellsHandlers(t *testing.T) {
+	shutDown := false
+	s := &Shell{log: slog.New(slog.DiscardHandler), done: make(chan struct{})}
+	options := s.appOptions(Config{Assets: fstest.MapFS{}, OnShutdown: func() { shutDown = true }})
+
+	intercept := options.Windows.WndProcInterceptor
+	if intercept == nil {
+		t.Fatal("no message interceptor, so a cancelled shutdown quits the app")
+	}
+	if _, handled := intercept(0, wmEndSession, 0, 0); !handled {
+		t.Error("the interceptor Wails is given lets a cancelled shutdown through")
+	}
+	if !options.Windows.DisableQuitOnLastWindowClosed {
+		t.Error("closing the window would quit the app")
+	}
+	if options.SingleInstance == nil || options.SingleInstance.OnSecondInstanceLaunch == nil {
+		t.Error("a second launch would start a second app")
+	}
+	options.OnShutdown()
+	if !shutDown || !s.quitting.Load() {
+		t.Errorf("the shutdown hook ran main's shutdown = %v and marked the app quitting = %v", shutDown, s.quitting.Load())
 	}
 }
