@@ -103,11 +103,10 @@ Only one app can capture a match. Two ways to run the week:
 - **0.1.x records, Go watches** (`dotarec.exe --dry-run`). The Go app ingests the same GSI feed,
   runs its state machine and journals each match with no video, and never starts OBS. Useful for a
   few days first, to compare what each app thought happened in the same match: start and end
-  times, markers, splits. A dry run never sweeps, archives or updates itself. Two things drop the
-  mode without asking, so watch for them: launch at sign-in starts `dotarec.exe --hidden` with no
-  `--dry-run`, so turn it off for the dry-run days, or the first sign-in brings the app back
-  recording; and a `--dry-run` launch while a normal copy is running is turned away with a toast,
-  so quit that copy from the tray first.
+  times, markers, splits. A dry run never sweeps, archives or updates itself. The sign-in entry is
+  rewritten at every launch to start the app in the mode it last ran in, so after a dry run it
+  signs in as a dry run, until the app is next started without the flag. A `--dry-run` launch while
+  a normal copy is running is turned away with a toast, so quit that copy from the tray first.
 
 Dota posts to both apps at once because each has its own cfg file (`gamestate_integration_dotarec.cfg`
 and `gamestate_integration_dotarec_go.cfg`).
