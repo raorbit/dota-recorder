@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
 // The orphan scan's basename gate can't tell this recorder's files from the user's: OBS writes its
@@ -27,6 +29,14 @@ import (
 // folder is chosen, not when it's chosen, so a crash orphan written there before that boot stays on
 // disk too. What's left: a personal OBS recording made into the same folder after its floor, with
 // OBS's default name, is still adopted.
+//
+// One exception, for the video folder only. When it gets its first floor in a boot that recovers an
+// unfinished recording with no journaled path (the upgrade boot after a crash mid-match, say), the
+// floor starts at the earliest such recording's start, less the link window's grace, rather than at
+// the scan: the journal is evidence this app was recording there from then, and a floor at the scan
+// would turn away the very file the journal is about to claim, on this boot and every later one. An
+// existing floor is never lowered, and archive drives aren't recorded into, so their first floor is
+// always the scan's.
 //
 // The floors live in their own file in the data folder, never in settings.json: each app's settings
 // loader is shared ground with the other app, and 0.1.x rejects a key it doesn't know. 0.1.x keeps
@@ -73,12 +83,37 @@ func (f adoptionFloors) of(root string) adoptionFloor {
 	return adoptionFloor{fromMs: from, set: ok}
 }
 
-// adoptionFloors gives every root that has no floor one at now and makes that durable before
-// returning, so no file is adopted against a floor a crash could lose. everyRoot says roots are all
-// the folders the scans read, so the floor of any other folder is dropped; a scan of part of them, as
-// the link is, must leave the others alone.
-func (r *Recovery) adoptionFloors(roots []string, everyRoot bool) adoptionFloors {
+// noteJournalEvidence keeps, from the unfinished sessions about to be recovered, the earliest time a
+// pathless one can link a file from: its record start less the link window's grace.
+func (r *Recovery) noteJournalEvidence(unfinished []store.Session) {
+	for _, session := range unfinished {
+		if strings.TrimSpace(session.VideoPath) != "" || session.RecordStartedWallMs <= 0 {
+			continue
+		}
+		from := session.RecordStartedWallMs - linkWindowGraceMS
+		if !r.journalEvidence || from < r.journalFromMs {
+			r.journalFromMs, r.journalEvidence = from, true
+		}
+	}
+}
+
+// firstVideoFloor is the floor a video folder with none gets: the scan's start, or earlier when a
+// pathless journal shows this app was recording before it.
+func (r *Recovery) firstVideoFloor(startMs int64) int64 {
+	if r.journalEvidence && r.journalFromMs < startMs {
+		return r.journalFromMs
+	}
+	return startMs
+}
+
+// adoptionFloors gives every root that has no floor one, at now for an archive and at
+// firstVideoFloor for the video folder, and makes that durable before returning, so no file is
+// adopted against a floor a crash could lose. everyRoot says these are all the folders the scans
+// read, so the floor of any other folder is dropped; a scan of part of them, as the link is, must
+// leave the others alone.
+func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot bool) adoptionFloors {
 	startMs := r.now()
+	roots := append([]string{videoDir}, archives...)
 	if strings.TrimSpace(r.dataDir) == "" {
 		r.log.Warn("fsm: no data folder to keep orphan adoption floors in, adopting no orphan recordings")
 		return adoptionFloors{}
@@ -91,7 +126,7 @@ func (r *Recovery) adoptionFloors(roots []string, everyRoot bool) adoptionFloors
 		floors, changed = map[string]int64{}, true
 	}
 	current := map[string]struct{}{}
-	for _, root := range roots {
+	for i, root := range roots {
 		if strings.TrimSpace(root) == "" {
 			continue
 		}
@@ -100,9 +135,13 @@ func (r *Recovery) adoptionFloors(roots []string, everyRoot bool) adoptionFloors
 		if _, ok := floors[key]; ok {
 			continue
 		}
-		floors[key] = startMs
+		first := startMs
+		if i == 0 {
+			first = r.firstVideoFloor(startMs)
+		}
+		floors[key] = first
 		changed = true
-		r.log.Info("fsm: only recordings written to this folder from now on can be adopted as orphans", "dir", root)
+		r.log.Info("fsm: only recordings written to this folder from its floor on can be adopted as orphans", "dir", root, "floor_ms", first)
 	}
 	if everyRoot {
 		for key := range floors {

@@ -394,15 +394,91 @@ func TestLinkingRefusesAFileOlderThanTheFloor(t *testing.T) {
 	wantUntouched(t, old)
 }
 
-func TestLinkingAFreshlyChosenFolderTakesNothingItAlreadyHeld(t *testing.T) {
+// crashedHalfAnHourAgo journals a recording that started 30 minutes ago and was last updated 20
+// minutes ago, with no path: OBS reveals it only at the stop that never came.
+func (f *fixture) crashedHalfAnHourAgo(videoPath string) (startedMs, updatedMs int64) {
+	f.t.Helper()
+	now := time.Now().UnixMilli()
+	row := sessionRow("session-crash", int64Ptr(1234))
+	row.State = "recording"
+	row.RecordConfirmedWallMs, row.RecordStartedWallMs = now-30*60_000, now-30*60_000
+	row.OpenedAt, row.UpdatedAt = now-31*60_000, now-20*60_000
+	row.VideoPath = videoPath
+	f.openSession(row)
+	return row.RecordStartedWallMs, row.UpdatedAt
+}
+
+// The upgrade boot after a crash mid-match (or the first boot in a newly chosen folder) gives the
+// video folder its first floor in the same boot that recovers the pathless journal. The journal is
+// evidence of recording from its start, so the floor starts there, less the link grace, and the file
+// is linked rather than turned away for good. Archives still start at the scan.
+func TestAFirstVideoFloorReachesBackToAPathlessJournal(t *testing.T) {
 	f := newFixture(t)
-	held := modifiedAt(t, writeFile(t, filepath.Join(f.chooseVideoDir("Videos"), "2026-06-28 14-30-15.mp4"), "already there"), 5_000)
-	f.openSession(sessionRow("session-crash", int64Ptr(1234)))
+	videos := f.chooseVideoDir("Videos")
+	archive := f.chooseArchive("hdd")
+	started, updated := f.crashedHalfAnHourAgo("")
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "the crashed recording"), updated)
+	older := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 09-00-00.mp4"), "the user's own"), started-linkWindowGraceMS-60_000)
+	archived := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-14 09-50-00.mkv"), "the user's own"), started)
+	scanStart := time.Now().UnixMilli()
+
+	f.newRecovery().Run(ctx)
+
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].VideoPath != crashed || rows[0].DotaMatchID == nil || *rows[0].DotaMatchID != 1234 {
+		t.Fatalf("rows = %+v, want the journal's row linked to its file", rows)
+	}
+	wantUntouched(t, older, archived)
+	if floor, ok := f.storedFloor(videos); !ok || floor != started-linkWindowGraceMS {
+		t.Errorf("video floor = %d, %v, want %d", floor, ok, started-linkWindowGraceMS)
+	}
+	if floor, ok := f.storedFloor(archive); !ok || floor < scanStart {
+		t.Errorf("archive floor = %d, %v, want the scan's (>= %d)", floor, ok, scanStart)
+	}
+}
+
+func TestAFirstVideoFloorIsTheScanWithoutAPathlessJournal(t *testing.T) {
+	for name, journal := range map[string]bool{"no journal": false, "a journal with its path": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			videos := f.chooseVideoDir("Videos")
+			started := time.Now().Add(-30 * time.Minute).UnixMilli()
+			if journal {
+				own := writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "the journal's own recording")
+				started, _ = f.crashedHalfAnHourAgo(own)
+			}
+			personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 09-55-00.mp4"), "the user's own"), started)
+			scanStart := time.Now().UnixMilli()
+
+			f.newRecovery().Run(ctx)
+
+			if f.rowFor(personal) != nil {
+				t.Error("a file from before the scan was adopted")
+			}
+			wantUntouched(t, personal)
+			if floor, ok := f.storedFloor(videos); !ok || floor < scanStart {
+				t.Errorf("floor = %d, %v, want the scan's (>= %d)", floor, ok, scanStart)
+			}
+		})
+	}
+}
+
+// Only a first floor reaches back: a folder that already has one keeps it, journal or not.
+func TestAPathlessJournalNeverLowersAnExistingFloor(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	existing := time.Now().Add(-10 * time.Minute).UnixMilli()
+	f.seedAdoptionFloor(videos, existing)
+	_, updated := f.crashedHalfAnHourAgo("")
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "older than the floor"), updated)
 
 	f.newRecovery().Run(ctx)
 
 	f.wantJournalRowWithoutVideo(1234)
-	wantUntouched(t, held)
+	wantUntouched(t, crashed)
+	if floor, ok := f.storedFloor(videos); !ok || floor != existing {
+		t.Errorf("floor = %d, %v, want %d kept", floor, ok, existing)
+	}
 }
 
 func (f *fixture) wantJournalRowWithoutVideo(dotaMatchID int64) {
