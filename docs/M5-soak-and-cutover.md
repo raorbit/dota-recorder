@@ -237,13 +237,13 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    stay in the `.after-merge` database.
 
    Before starting 0.1.x again, read what it printed. The soak's recordings now count against
-   0.1.x's cap. If they take the library over it, 0.1.x's first sweep, a minute after it starts,
-   deletes the oldest unstarred recordings until it fits, much as it would have done had it
-   recorded the week itself. To keep them all, raise `retentionCapGb` in
-   `%APPDATA%\dota-recorder\settings.json` first. From here on 0.1.x records until the hand-over in
-   step 7 reaches it. The Go app must not run again, from `bin\` either: its retention would delete
-   or move files that 0.1.x's library now points at, and a second merge-back is refused, so nothing
-   it recorded would be carried.
+   0.1.x's cap. If they take the library over it, 0.1.x's first sweep, which its archiver runs 30
+   seconds after it starts, deletes the oldest unstarred recordings until it fits, much as it would
+   have done had it recorded the week itself. That is too soon to change the cap in its window, so
+   to keep them all, raise `retentionCapGb` in `%APPDATA%\dota-recorder\settings.json` first. From
+   here on 0.1.x records until the hand-over in step 7 reaches it. The Go app must not run again,
+   from `bin\` either: its retention would delete or move files that 0.1.x's library now points at,
+   and a second merge-back is refused, so nothing it recorded would be carried.
 3. **Remove the coexistence guards.** `legacyIsCapturingDota` in `internal/core` (the Go app's OBS
    refuses to start while 0.1.x and Dota run) and `LegacyExecutable` in `internal/appinfo`.
    `tools/import-legacy` uses the second, and has done its job once step 2 has run.
