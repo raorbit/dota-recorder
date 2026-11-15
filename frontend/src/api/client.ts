@@ -367,17 +367,33 @@ async function postJsonBody<TBody, TResult>(path: string, body: TBody): Promise<
   return (await res.json()) as TResult;
 }
 
-// A delete carries no client timeout. The core takes its maintenance lock first, and an archive pass
-// holds that lock while it copies recordings to a slower drive, which can take many minutes. A
-// timeout would report a failure the core then quietly turns into a success; instead the call waits,
-// and a connection the core drops still rejects it. The core also publishes match.deleted /
-// clip.deleted when the delete lands, so every open view catches up even if the window that asked
-// was closed in the meantime.
+// How long a delete may wait. The core takes its maintenance lock first, and an archive pass holds
+// that lock while it copies recordings to a slower drive, which can take many minutes, so the bound
+// is wide: it is there for a core that has hung, which would otherwise leave the delete, and the rest
+// of a bulk delete behind it, pending with nothing on screen. The core finishes a delete even after
+// the request gives up, and publishes match.deleted / clip.deleted when it lands, so every open view
+// catches up even if the window that asked was closed in the meantime.
+const DELETE_TIMEOUT_MS = 10 * 60_000;
+
+// Sends a delete. A timeout rejects with an Error named TimeoutError.
 async function deleteRequest(path: string, headers: Record<string, string>): Promise<Response> {
-  const res = await fetch(`${bridgeBase()}${path}`, {
-    method: 'DELETE',
-    headers: { ...headers, ...authHeaders() },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${bridgeBase()}${path}`, {
+      method: 'DELETE',
+      headers: { ...headers, ...authHeaders() },
+      signal: AbortSignal.timeout(DELETE_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (isRecord(err) && err.name === 'TimeoutError') {
+      const timedOut = new Error(
+        `the core didn't answer within ${DELETE_TIMEOUT_MS / 60_000} minutes. It may still finish, and the list updates if it does`,
+      );
+      timedOut.name = 'TimeoutError';
+      throw timedOut;
+    }
+    throw err;
+  }
   if (!res.ok) {
     // The core's message ("No match 12") reads better in the failure banner than the status text.
     const detail = await errorBodyMessage(res);
