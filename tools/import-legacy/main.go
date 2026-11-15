@@ -253,7 +253,7 @@ func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 		result.BackupPath, result.SettingsBackupPath)
 	if result.LegacyCapGB > 0 {
 		fmt.Printf("This adds %.1f GB to the library 0.1.x keeps within %d GB, its recording drive and archive "+
-			"drives together. If that takes the library over, 0.1.x's first sweep, a minute after it starts, "+
+			"drives together. If that takes the library over, 0.1.x's first sweep, 30 seconds after it starts, "+
 			"deletes the oldest unstarred recordings until it fits, as it would have had it recorded the soak "+
 			"itself. To keep them all, raise retentionCapGb in %s while 0.1.x is still closed.\n",
 			float64(result.Bytes)/(1<<30), result.LegacyCapGB, filepath.Join(source, "settings.json"))
