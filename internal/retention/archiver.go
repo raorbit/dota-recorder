@@ -365,6 +365,7 @@ func (a *Archiver) moveToLocation(ctx context.Context, mv movable, targetDir str
 // attributable name, and the file again after the rename, which has the file system write its
 // metadata, the new name included, so the delete on the source's volume can't outlive a rename lost
 // on this one. Whichever of the repoint and the delete survive, the row then reaches an intact file.
+// Both flushes are best effort, for the reason flush gives.
 func (a *Archiver) stage(src, dst string) (bool, error) {
 	err := a.rename(src, dst)
 	if err == nil {
@@ -384,10 +385,7 @@ func (a *Archiver) stage(src, dst string) (bool, error) {
 		os.Remove(partial)
 		return false, err
 	}
-	if err := a.syncFile(dst); err != nil {
-		os.Remove(dst)
-		return false, err
-	}
+	a.flush(dst)
 	// Put back last, once nothing needs the file writable. Failing to only loses the attribute, and
 	// failing the move over it would copy the whole file again on every pass.
 	if readOnly {
@@ -412,13 +410,10 @@ func (a *Archiver) copyVerified(src, dst string) (readOnly bool, err error) {
 	}
 	readOnly = copied.Mode().Perm()&0o200 == 0
 	if readOnly {
-		if err := os.Chmod(dst, 0o666); err != nil {
-			return false, err
-		}
+		// Only the flush needs this, so a failure is left to show up as the flush's warning.
+		os.Chmod(dst, 0o666)
 	}
-	if err := a.syncFile(dst); err != nil {
-		return false, err
-	}
+	a.flush(dst)
 	srcSize, err := statSize(src)
 	if err != nil {
 		return false, err
@@ -427,6 +422,17 @@ func (a *Archiver) copyVerified(src, dst string) (readOnly bool, err error) {
 		return false, fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
 	}
 	return readOnly, nil
+}
+
+// flush writes a copy through to the disk. It's a durability improvement, not a gate: a drive whose
+// driver rejects flushes, as some virtual and cloud-mounted ones do, would otherwise fail every move,
+// and each pass would copy the whole file again under the maintenance lock while nothing ever left
+// the active drive, until it filled and recording stopped. Such a drive gets the unflushed copy that
+// was all the archiver made before.
+func (a *Archiver) flush(path string) {
+	if err := a.syncFile(path); err != nil {
+		a.log.Warn("retention: could not flush an archived copy to the disk, keeping it unflushed", "path", path, "err", err)
+	}
 }
 
 // removeStalePartials deletes the unfinished copies a run that exited mid-copy left in the archive
