@@ -848,12 +848,7 @@ func copyNew(source, destination string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := out.Write(content); err != nil {
-		out.Close()
-		os.Remove(destination)
-		return err
-	}
-	if err := out.Close(); err != nil {
+	if err := writeDurably(out, content); err != nil {
 		os.Remove(destination)
 		return err
 	}
@@ -864,7 +859,11 @@ func copyNew(source, destination string) error {
 // file or the new one whole.
 func writeAtomically(path string, content []byte) error {
 	tmp := path + ".merging"
-	if err := os.WriteFile(tmp, content, 0o644); err != nil {
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := writeDurably(out, content); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -873,6 +872,23 @@ func writeAtomically(path string, content []byte) error {
 		return err
 	}
 	return nil
+}
+
+// writeDurably writes content and has Windows put it on the disk before the file is closed. Renamed
+// into place before its bytes are written, a file can come back empty after a power cut, while the
+// merged database beside it, which SQLite flushes, comes back whole. 0.1.x would then fall back to
+// settings from before the merge, without the folders the merged rows are in, and its sweeper would
+// count bytes it can't free and delete other recordings to make up for them.
+func writeDurably(out *os.File, content []byte) error {
+	if _, err := out.Write(content); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 // putSettingsBack undoes the settings half of a merge that couldn't finish.
