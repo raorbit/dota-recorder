@@ -3,11 +3,12 @@ package retention
 import (
 	"bytes"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -339,7 +340,8 @@ func TestAReadOnlyRecordingIsArchivedAcrossVolumesAndStaysReadOnly(t *testing.T)
 	}
 }
 
-func TestAFailedFlushLeavesTheSourceAndTheRow(t *testing.T) {
+func TestAFailedFlushIsLoggedAndTheMoveStillCompletes(t *testing.T) {
+	// A drive whose driver rejects flushes must still take files, or the active drive never empties.
 	cases := map[string]int{"the data": 1, "the name": 2}
 	for name, failingCall := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -349,8 +351,10 @@ func TestAFailedFlushLeavesTheSourceAndTheRow(t *testing.T) {
 			oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 2*gib, 1_000, false)
 			f.seedIn(f.videoDir, "new.mp4", "new.jpg", 4*1024, 2_000, false)
 			dstVideo := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+			var logged bytes.Buffer
 			calls := 0
 			failingSync := func(o *ArchiverOptions) {
+				o.Logger = slog.New(slog.NewTextHandler(&logged, nil))
 				o.SyncFile = func(string) error {
 					calls++
 					if calls == failingCall {
@@ -362,11 +366,14 @@ func TestAFailedFlushLeavesTheSourceAndTheRow(t *testing.T) {
 
 			result := f.archive(f.archiver(f.sweeper(), crossVolume, failingSync))
 
-			if slices.Contains(result.MovedIDs, oldest) || exists(dstVideo) || exists(dstVideo+partialSuffix) {
-				t.Fatalf("nothing of the oldest should be left on the archive: %+v", result)
+			if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) || f.match(oldest).VideoPath != dstVideo {
+				t.Fatalf("result = %+v, the oldest should move", result)
 			}
-			if !exists(f.at("old.mp4")) || f.match(oldest).VideoPath != f.at("old.mp4") {
-				t.Fatal("the source and its row should be untouched")
+			if !exists(dstVideo) || exists(dstVideo+partialSuffix) || exists(f.at("old.mp4")) {
+				t.Fatal("the copy should be under its archived name and the source gone")
+			}
+			if !strings.Contains(logged.String(), "level=WARN") || !strings.Contains(logged.String(), "simulated flush failure") {
+				t.Fatalf("the failed flush should be a warning, logged:\n%s", logged.String())
 			}
 		})
 	}
