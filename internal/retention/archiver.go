@@ -60,6 +60,10 @@ type Archiver struct {
 	rename    func(string, string) error
 	copyFile  func(string, string) error
 	syncFile  func(string) error
+
+	// partialsSwept holds the archive folders already cleared of unfinished copies this run, by
+	// normalized path. Only a pass touches it, under the maintenance lock.
+	partialsSwept map[string]bool
 }
 
 // ArchiveResult is the outcome of a pass: the matches whose recordings moved. Clips that moved aren't
@@ -438,8 +442,22 @@ func (a *Archiver) flush(path string) {
 // removeStalePartials deletes the unfinished copies a run that exited mid-copy left in the archive
 // folders. The pass holds the maintenance lock, so none of them is a copy still in flight. A file a
 // row points at is kept even so: boot recovery's thumbnail lookup matches by the id prefix alone, so
-// it can link a row to a partial thumbnail.
+// it can link a row to a partial thumbnail. Only a run that ended mid-copy leaves one, so each folder
+// is cleared once per run; one that can't be read now (an unplugged drive) is tried on a later pass.
 func (a *Archiver) removeStalePartials(archives []location, rows []movable) {
+	var pending []location
+	for _, archive := range archives {
+		if a.partialsSwept[settings.NormalizePath(archive.dir)] {
+			continue
+		}
+		if info, err := os.Stat(archive.dir); err != nil || !info.IsDir() {
+			continue
+		}
+		pending = append(pending, archive)
+	}
+	if len(pending) == 0 {
+		return
+	}
 	referenced := map[string]struct{}{}
 	for _, mv := range rows {
 		for _, path := range []string{mv.videoPath, mv.thumbPath} {
@@ -448,7 +466,11 @@ func (a *Archiver) removeStalePartials(archives []location, rows []movable) {
 			}
 		}
 	}
-	for _, archive := range archives {
+	if a.partialsSwept == nil {
+		a.partialsSwept = map[string]bool{}
+	}
+	for _, archive := range pending {
+		a.partialsSwept[settings.NormalizePath(archive.dir)] = true
 		for _, dir := range []string{archive.dir, filepath.Join(archive.dir, "thumbs")} {
 			entries, err := os.ReadDir(dir)
 			if err != nil {
