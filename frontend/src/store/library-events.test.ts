@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startLibrary, useLibraryStore } from './library';
+import type { MatchSummary } from '../api/client';
 
 // Integration coverage for the storage-events wiring in startLibrary: a retention.swept frame drives a
 // library refetch, a low-disk error frame lands in the banner state, and a socket reconnect reconciles
@@ -168,14 +169,14 @@ describe('startLibrary match.deleted wiring', () => {
 });
 
 // A DELETE the core refuses with its JSON error body; every other request answers as answerAsCore.
-function failDeletes(failing: (url: string) => boolean): void {
+function failDeletes(failing: (url: string) => boolean, status = 500, message = 'database is locked'): void {
   fetchMock.mockImplementation((url: unknown, init?: { method?: string }) => {
     if (init?.method === 'DELETE' && failing(String(url))) {
-      const body = { status: 404, error: 'Not Found', message: 'No match 7' };
+      const body = { status, error: 'Error', message };
       return Promise.resolve({
         ok: false,
-        status: 404,
-        statusText: 'Not Found',
+        status,
+        statusText: 'Error',
         json: async () => body,
         text: async () => JSON.stringify(body),
       });
@@ -198,9 +199,22 @@ describe('a failed delete', () => {
     await flush();
 
     expect(useLibraryStore.getState().deleteError).toBe(
-      'The recording was not deleted: No match 7',
+      'The recording was not deleted: database is locked',
     );
     expect(listCallCount()).toBeGreaterThan(before);
+  });
+
+  it('takes a recording the core no longer has as deleted, not as a failure', async () => {
+    // Swept by retention, or deleted from another window, a moment before: the delete got what it
+    // asked for, so no banner says otherwise.
+    failDeletes(() => true, 404, 'No match 7');
+    useLibraryStore.setState({ matches: [{ id: 7 } as MatchSummary], deleteError: null });
+
+    await useLibraryStore.getState().deleteMatch(7);
+    await flush();
+
+    expect(useLibraryStore.getState().deleteError).toBeNull();
+    expect(useLibraryStore.getState().matches).toEqual([]);
   });
 
   it('stops a bulk delete at a delete that timed out and counts the rest as not deleted', async () => {
@@ -239,7 +253,7 @@ describe('a failed delete', () => {
       expect.stringMatching(/\/matches\/3$/),
     ]);
     expect(useLibraryStore.getState().deleteError).toBe(
-      '1 of 3 recordings was not deleted: No match 7',
+      '1 of 3 recordings was not deleted: database is locked',
     );
     expect(listCallCount()).toBeGreaterThan(before);
   });
@@ -251,7 +265,9 @@ describe('a failed delete', () => {
     await useLibraryStore.getState().deleteClip(4);
     await flush();
 
-    expect(useLibraryStore.getState().deleteError).toBe('The clip was not deleted: No match 7');
+    expect(useLibraryStore.getState().deleteError).toBe(
+      'The clip was not deleted: database is locked',
+    );
     expect(listCallCount()).toBeGreaterThan(before);
   });
 

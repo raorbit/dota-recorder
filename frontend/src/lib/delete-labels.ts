@@ -49,7 +49,7 @@ export function deleteBlockedLabel(matchCount: number, clipCount: number): strin
 
 /**
  * The banner line for a delete that failed: `failed` of `total` recordings or clips, with the first
- * failure's reason (the core's own message where it sent one, e.g. "No match 12").
+ * failure's reason (the core's own message where it sent one).
  */
 export function deleteFailureMessage(
   kind: 'recording' | 'clip',
