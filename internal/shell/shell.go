@@ -35,6 +35,10 @@ const (
 	// memoryReleaseDelay gives WebView2's teardown time to finish before memory is handed back.
 	memoryReleaseDelay = 2 * time.Second
 
+	// trayHintDelay outlasts the gap between a window closing and the app's shutdown starting, when
+	// both come from one quit.
+	trayHintDelay = time.Second
+
 	// startupSettleDelay outlasts the first run of a just-written exe (a fresh install or update),
 	// when Windows maps about 50 MB of extra pages in during the first seconds and leaves them there.
 	startupSettleDelay = 10 * time.Second
@@ -82,6 +86,7 @@ type Shell struct {
 	status   func() (StatusReading, bool)
 	prefs    *update.Prefs
 
+	// quitting is set once the app is on its way out, whatever started the quit.
 	quitting atomic.Bool
 	// done closes when the app shuts down.
 	done chan struct{}
@@ -133,7 +138,7 @@ func New(cfg Config) *Shell {
 			AdditionalBrowserArgs:         strings.Fields(debugBrowserArgs),
 		},
 		OnShutdown: func() {
-			close(s.done)
+			s.beginShutdown()
 			if cfg.OnShutdown != nil {
 				cfg.OnShutdown()
 			}
@@ -141,6 +146,14 @@ func New(cfg Config) *Shell {
 	})
 	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
 	return s
+}
+
+// beginShutdown marks the app as quitting. Only the tray's Quit and an update set the flag before
+// Wails starts to shut down; the end of the Windows session and the installer closing the app's
+// windows reach Wails directly, and this is where those are first seen.
+func (s *Shell) beginShutdown() {
+	s.quitting.Store(true)
+	close(s.done)
 }
 
 // wmEndSession is WM_ENDSESSION, which Windows sends once it has asked every app whether the session
@@ -322,9 +335,21 @@ func (s *Shell) onWindowClosing(window *application.WebviewWindow) {
 	s.mu.Unlock()
 
 	if showHint {
-		s.showTrayHint()
+		// A quit can close the window before the app's shutdown starts: the installer's taskkill asks
+		// every window to close, and only the hidden one's closing quits the app. Saying the app is
+		// still in the tray just as it goes would be wrong, so the hint waits a moment and asks again.
+		showUnlessQuitting(trayHintDelay, s.quitting.Load, s.showTrayHint)
 	}
 	time.AfterFunc(memoryReleaseDelay, s.releaseMemoryIfIdle)
+}
+
+// showUnlessQuitting calls show after delay, unless the app has begun to quit by then.
+func showUnlessQuitting(delay time.Duration, quitting func() bool, show func()) {
+	time.AfterFunc(delay, func() {
+		if !quitting() {
+			show()
+		}
+	})
 }
 
 func (s *Shell) releaseMemoryIfIdle() {

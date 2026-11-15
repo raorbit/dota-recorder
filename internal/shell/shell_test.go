@@ -2,6 +2,7 @@ package shell
 
 import (
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,5 +81,46 @@ func TestADryRunLaunchIntoARecordingAppIsTurnedAway(t *testing.T) {
 		if got := dryRunRefused(c.args, c.dryRun); got != c.want {
 			t.Errorf("%s: turned away = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// The end of the Windows session and the installer's taskkill quit the app without going through the
+// tray's Quit, so the shutdown hook is where the shell learns it is going.
+func TestTheShutdownHookMarksTheAppAsQuitting(t *testing.T) {
+	s := &Shell{done: make(chan struct{})}
+	s.beginShutdown()
+	if !s.quitting.Load() || s.IdleInTray() {
+		t.Fatal("the app still counts as running after its shutdown began")
+	}
+	select {
+	case <-s.done:
+	default:
+		t.Fatal("the background work was not told to stop")
+	}
+}
+
+// The window can close a moment before the shutdown that closed it is seen, so the tray hint asks
+// again before it is shown.
+func TestTheTrayHintIsDroppedWhenTheAppQuitsJustAfterTheWindowCloses(t *testing.T) {
+	const delay = 50 * time.Millisecond
+	for name, quitsMeanwhile := range map[string]bool{"a quit": true, "a plain close": false} {
+		t.Run(name, func(t *testing.T) {
+			var quitting atomic.Bool
+			shown := make(chan struct{}, 1)
+			showUnlessQuitting(delay, quitting.Load, func() { shown <- struct{}{} })
+			if quitsMeanwhile {
+				quitting.Store(true)
+			}
+			select {
+			case <-shown:
+				if quitsMeanwhile {
+					t.Fatal("the hint said the app is still in the tray as it quit")
+				}
+			case <-time.After(delay + time.Second):
+				if !quitsMeanwhile {
+					t.Fatal("closing the window never showed the hint")
+				}
+			}
+		})
 	}
 }
