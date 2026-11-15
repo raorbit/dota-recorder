@@ -159,10 +159,12 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	}
 	if err := rename(staged, target); err != nil {
 		// Put the old database back rather than leave the app with none.
+		var restoreErr error
 		if backup != "" {
-			restore(backup, target)
+			restoreErr = restore(backup, target)
 		}
-		return Result{}, errors.Join(fmt.Errorf("put the imported database in place: %w", err), restoreSettings(config, before))
+		return Result{}, errors.Join(fmt.Errorf("put the imported database in place: %w", err), restoreErr,
+			restoreSettings(config, before))
 	}
 
 	result.ReadOnlyDirs = readOnly
@@ -502,29 +504,42 @@ func setAside(target string, now time.Time) (string, error) {
 
 // moveAside renames a database to backup together with its log and shared-memory files, all or
 // nothing: a database moved without its log would leave that log to be replayed into whatever
-// database comes next.
+// database comes next. It refuses when anything is already at the new name, because a rename on
+// Windows replaces what is there: a backup would be lost, or a stray log would be replayed into the
+// database moved beside it.
 func moveAside(target, backup string) error {
+	for _, suffix := range sidecarSuffixes {
+		if _, err := os.Stat(backup + suffix); err == nil {
+			return fmt.Errorf("%s is already there", backup+suffix)
+		}
+	}
 	if err := rename(target, backup); err != nil {
 		return err
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
+	for _, suffix := range sidecarSuffixes[1:] {
 		if err := rename(target+suffix, backup+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
-			restore(backup, target)
-			return err
+			return errors.Join(err, restore(backup, target))
 		}
 	}
 	return nil
 }
 
+// sidecarSuffixes name a database file and the two files SQLite keeps beside it in WAL mode.
+var sidecarSuffixes = []string{"", "-wal", "-shm"}
+
 // rename is os.Rename, as a seam for the test of a move that fails part way.
 var rename = os.Rename
 
-// restore undoes setAside, whole or half done.
-func restore(backup, target string) {
-	os.Rename(backup, target)
-	for _, suffix := range []string{"-wal", "-shm"} {
-		os.Rename(backup+suffix, target+suffix)
+// restore undoes moveAside, whole or half done, and names every file it couldn't move back, so a
+// database is never left apart from its log without anyone being told.
+func restore(backup, target string) error {
+	var failed []error
+	for _, suffix := range sidecarSuffixes {
+		if err := os.Rename(backup+suffix, target+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			failed = append(failed, fmt.Errorf("%s is still at %s: %w", filepath.Base(target+suffix), backup+suffix, err))
+		}
 	}
+	return errors.Join(failed...)
 }
 
 func removeDatabase(path string) {

@@ -7,6 +7,8 @@
 //	go run ./tools/import-legacy -replace -discard-go-library
 //	                                          the same, over recordings this app made itself
 //	go run ./tools/import-legacy -merge-back  at cut-over, bring this app's recordings into 0.1.x's
+//	go run ./tools/import-legacy -undo-merge-back
+//	                                          put 0.1.x's library back as the merge-back found it
 //
 // The import only reads the 0.1.x folder, and 0.1.x can keep running. This app must be closed,
 // because its database is replaced. The recordings stay where they are: their folders become
@@ -15,7 +17,8 @@
 // The merge-back goes the other way, once, at the end of the soak: what this app recorded, cut and
 // starred goes into 0.1.x's library, which the cut-over build opens in place. Both apps must be
 // closed. It only reads this app's folder, and keeps 0.1.x's database and settings beside the new
-// ones. See docs/M5-soak-and-cutover.md.
+// ones. -undo-merge-back puts them back; renaming them by hand can corrupt the database, because each
+// has to move together with its -wal and -shm files. See docs/M5-soak-and-cutover.md.
 package main
 
 import (
@@ -53,6 +56,8 @@ func run(args []string) error {
 		"with -replace, go ahead even though the library has recordings this app made, which then leave it")
 	mergeBack := flags.Bool("merge-back", false,
 		"at cut-over, bring what this app recorded, cut and starred into 0.1.x's library (both apps closed)")
+	undo := flags.Bool("undo-merge-back", false,
+		"put 0.1.x's library back as the merge-back found it, keeping the merged one (both apps closed)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -61,6 +66,9 @@ func run(args []string) error {
 	}
 	if *mergeBack && *replace {
 		return errors.New("-merge-back goes the other way from -replace: give one or the other")
+	}
+	if *undo && (*mergeBack || *replace) {
+		return errors.New("-undo-merge-back goes on its own")
 	}
 
 	source := *from
@@ -85,6 +93,9 @@ func run(args []string) error {
 	}
 	if *mergeBack {
 		return runMergeBack(source, dataDir, filepath.Base(database), videoDir)
+	}
+	if *undo {
+		return runUndoMergeBack(source, dataDir, filepath.Base(database), videoDir)
 	}
 	if err := refuseWhileRunning(appExecutables, appinfo.ProductName, "the import replaces its database"); err != nil {
 		return err
@@ -161,8 +172,12 @@ func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 		Logger:          slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn})),
 	})
 	if errors.Is(err, legacy.ErrAlreadyMerged) {
-		return fmt.Errorf("%w. Its backups are 0.1.x's library from before it. To merge again, first put "+
-			"%s.before-merge back as %s, and settings.json.before-merge back as settings.json", err, databaseName, databaseName)
+		return fmt.Errorf("%w. Its backups are 0.1.x's library from before it. To merge again, first put them "+
+			"back with -undo-merge-back. Don't rename them by hand: each database has to move with its -wal "+
+			"and -shm files, or SQLite replays the wrong log into it", err)
+	}
+	if errors.Is(err, legacy.ErrLeftAside) {
+		return fmt.Errorf("%w.\nRun again with -undo-merge-back, both apps still closed, to put it back", err)
 	}
 	if err != nil {
 		return err
@@ -203,7 +218,8 @@ func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 			fmt.Println("  " + dir)
 		}
 	}
-	fmt.Printf("0.1.x's database and settings from before are kept beside them. Putting them back undoes this:\n  %s\n  %s\n",
+	fmt.Printf("0.1.x's database and settings from before are kept beside them:\n  %s\n  %s\n"+
+		"To undo this, run again with -undo-merge-back while both apps are closed. Don't rename them by hand.\n",
 		result.BackupPath, result.SettingsBackupPath)
 	if result.LegacyCapGB > 0 {
 		fmt.Printf("This adds %.1f GB to the library 0.1.x keeps within %d GB, its recording drive and archive "+
@@ -213,6 +229,47 @@ func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 			float64(result.Bytes)/(1<<30), result.LegacyCapGB, filepath.Join(source, "settings.json"))
 	}
 	return nil
+}
+
+// runUndoMergeBack puts 0.1.x's library back as the merge-back found it.
+func runUndoMergeBack(source, dataDir, databaseName, videoDir string) error {
+	if err := refuseWhileRunning(appExecutables, appinfo.ProductName, "it must not record while the library moves"); err != nil {
+		return err
+	}
+	if err := refuseWhileRunning([]string{appinfo.LegacyExecutable}, "Dota 2 Recorder", "the undo changes its library"); err != nil {
+		return err
+	}
+	result, err := legacy.UndoMergeBack(context.Background(), legacy.MergeOptions{
+		LegacyDataDir:   source,
+		DataDir:         dataDir,
+		DatabaseName:    databaseName,
+		DefaultVideoDir: videoDir,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("0.1.x's library at %s is back as the merge-back found it.\n", source)
+	if result.AfterPath != "" || result.SettingsAfterPath != "" {
+		fmt.Println("The merged library is kept whole, with its log, at:")
+		for _, path := range []string{result.AfterPath, result.SettingsAfterPath} {
+			if path != "" {
+				fmt.Println("  " + path)
+			}
+		}
+	}
+	if result.RecordedSince > 0 {
+		fmt.Printf("%s 0.1.x recorded after the merge %s only in the merged database. Their files stay where "+
+			"they are, and 0.1.x's next start adopts those in its video folder as bare recordings, without "+
+			"markers or stars.\n", count(result.RecordedSince, "match", "matches"), plural(result.RecordedSince, "is", "are"))
+	}
+	return nil
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
 }
 
 func count(n int, one, many string) string {

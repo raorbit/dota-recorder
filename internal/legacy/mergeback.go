@@ -28,8 +28,12 @@ import (
 // and a failure puts both back as they were.
 
 // mergeBackupSuffix names the copies kept of 0.1.x's database and settings. The name is fixed, so a
-// second run finds the first one's backup and refuses rather than overwrite it.
-const mergeBackupSuffix = ".before-merge"
+// second run finds the first one's backup and refuses rather than overwrite it. undoneSuffix names
+// the merged library an undo moves aside.
+const (
+	mergeBackupSuffix = ".before-merge"
+	undoneSuffix      = ".after-merge"
+)
 
 var (
 	// ErrAlreadyMerged means a merge-back's backup is already beside 0.1.x's database.
@@ -45,6 +49,13 @@ var (
 	// ErrUnreadableSettings means 0.1.x's settings.json has a key 0.1.x doesn't declare. Its JSON
 	// reader refuses such a file, so 0.1.x is already running on its backup or its defaults.
 	ErrUnreadableSettings = errors.New("0.1.x can't read its settings.json")
+
+	// ErrLeftAside means a merge that failed couldn't put 0.1.x's database back under its own name.
+	// UndoMergeBack does that.
+	ErrLeftAside = errors.New("0.1.x's database was left under its backup name")
+
+	// ErrNothingToUndo means there is no merge-back backup beside 0.1.x's database.
+	ErrNothingToUndo = errors.New("there is no merge-back to undo")
 )
 
 // legacySettingsKeys are the fields of 0.1.x's SettingsStore.Settings. Jackson fails on any other
@@ -140,7 +151,7 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	backup := target + mergeBackupSuffix
 	settingsBackup := settingsPath + mergeBackupSuffix
 
-	for _, path := range []string{backup, backup + "-wal", settingsBackup} {
+	for _, path := range []string{backup, backup + "-wal", backup + "-shm", settingsBackup} {
 		if _, err := os.Stat(path); err == nil {
 			return MergeResult{}, fmt.Errorf("%w: %s is there from before it", ErrAlreadyMerged, path)
 		}
@@ -220,10 +231,9 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 			putSettingsBack(settingsPath, settingsBackup, original))
 	}
 	if err := rename(staged, target); err != nil {
-		restore(backup, target)
 		failure := fmt.Errorf("put the merged database in place: %w", err)
-		if _, statErr := os.Stat(target); statErr != nil {
-			failure = fmt.Errorf("%w. 0.1.x's database is still at %s: rename it back to %s", failure, backup, filepath.Base(target))
+		if restoreErr := restore(backup, target); restoreErr != nil {
+			failure = errors.Join(failure, fmt.Errorf("%w: %w", ErrLeftAside, restoreErr))
 		}
 		return MergeResult{}, errors.Join(failure, putSettingsBack(settingsPath, settingsBackup, original))
 	}
@@ -860,4 +870,142 @@ func putSettingsBack(path, backup string, original []byte) error {
 	}
 	os.Remove(backup)
 	return nil
+}
+
+// UndoResult is what an undo of the merge-back did.
+type UndoResult struct {
+	// AfterPath and SettingsAfterPath are where the merged database and settings now are, kept
+	// whole. Either is blank when there was nothing of the merge's to move aside.
+	AfterPath, SettingsAfterPath string
+	// RecordedSince counts matches 0.1.x recorded after the merge. They are only in the merged
+	// database now, and their files stay where they are.
+	RecordedSince int
+}
+
+// UndoMergeBack puts 0.1.x's library back as the merge-back found it. Neither app may be running.
+//
+// Each database moves together with its log and shared-memory files. Renamed by hand, the backup
+// would open beside the merged database's log, which SQLite would replay into it, corrupting it and
+// the only copy from before the merge at once; or it would open without its own log and lose what
+// only that held. The merged library is kept whole under undoneSuffix, never deleted.
+func UndoMergeBack(ctx context.Context, opts MergeOptions) (UndoResult, error) {
+	target := filepath.Join(opts.LegacyDataDir, opts.DatabaseName)
+	backup := target + mergeBackupSuffix
+	after := target + undoneSuffix
+	settingsPath := filepath.Join(opts.LegacyDataDir, settingsFileName)
+	settingsBackup := settingsPath + mergeBackupSuffix
+	settingsAfter := settingsPath + undoneSuffix
+
+	if _, err := os.Stat(backup); err != nil {
+		return UndoResult{}, fmt.Errorf("%w: %s isn't there", ErrNothingToUndo, backup)
+	}
+	for _, path := range []string{after, after + "-wal", after + "-shm", settingsAfter} {
+		if _, err := os.Stat(path); err == nil {
+			return UndoResult{}, fmt.Errorf("%s is there from an earlier undo. Move it somewhere else first", path)
+		}
+	}
+	_, statErr := os.Stat(target)
+	merged := statErr == nil
+	if !merged {
+		// A merge stopped between its two renames leaves no database under the real name, and its
+		// backup is the library to put back. Only a log left on its own would be in the way.
+		for _, suffix := range sidecarSuffixes[1:] {
+			if _, err := os.Stat(target + suffix); err == nil {
+				return UndoResult{}, fmt.Errorf("%s is there without its database. Move it somewhere else first", target+suffix)
+			}
+		}
+	}
+
+	var result UndoResult
+	if merged {
+		since, err := countRecordedSince(ctx, target, settingsBackup)
+		if err != nil {
+			return UndoResult{}, err
+		}
+		result.RecordedSince = since
+		if err := moveAside(target, after); err != nil {
+			return UndoResult{}, fmt.Errorf("set the merged database aside (is 0.1.x still running?): %w", err)
+		}
+		result.AfterPath = after
+	}
+	if err := moveAside(backup, target); err != nil {
+		failure := fmt.Errorf("put 0.1.x's database from before the merge back: %w", err)
+		if merged {
+			failure = errors.Join(failure, restore(after, target))
+		}
+		return UndoResult{}, failure
+	}
+
+	// The settings come second. The other way round, a merged database would meet settings without
+	// the folders its new rows are in. Settings with folders that hold no rows do no harm.
+	if _, err := os.Stat(settingsBackup); err != nil {
+		return result, nil
+	}
+	if err := rename(settingsPath, settingsAfter); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return UndoResult{}, errors.Join(fmt.Errorf("set the merged settings aside: %w", err),
+			redoSwap(target, backup, after, merged))
+	}
+	if err := rename(settingsBackup, settingsPath); err != nil {
+		return UndoResult{}, errors.Join(fmt.Errorf("put 0.1.x's settings from before the merge back: %w", err),
+			restoreFile(settingsAfter, settingsPath), redoSwap(target, backup, after, merged))
+	}
+	result.SettingsAfterPath = settingsAfter
+	return result, nil
+}
+
+// redoSwap reverses the database half of an undo that couldn't finish, so the library is whole as
+// the merge left it and the undo can be run again.
+func redoSwap(target, backup, after string, merged bool) error {
+	if err := moveAside(target, backup); err != nil {
+		return fmt.Errorf("move 0.1.x's database from before the merge back to %s: %w", backup, err)
+	}
+	if !merged {
+		return nil
+	}
+	if err := moveAside(after, target); err != nil {
+		return fmt.Errorf("move the merged database back from %s: %w", after, err)
+	}
+	return nil
+}
+
+// restoreFile moves a file back, ignoring one that was never moved.
+func restoreFile(from, to string) error {
+	if err := os.Rename(from, to); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%s is still at %s: %w", filepath.Base(to), from, err)
+	}
+	return nil
+}
+
+// countRecordedSince counts the matches 0.1.x recorded after the merge, which an undo leaves out. A
+// row is created when its match ends, and the copy of the settings was written at the moment of the
+// merge, so it is any row created after that. The database is read from a copy, so what is moved
+// aside is exactly what was there.
+func countRecordedSince(ctx context.Context, target, settingsBackup string) (int, error) {
+	info, err := os.Stat(settingsBackup)
+	if err != nil {
+		return 0, nil
+	}
+	work, err := os.MkdirTemp("", "dotarec-undo-")
+	if err != nil {
+		return 0, fmt.Errorf("make a folder for a copy of 0.1.x's database: %w", err)
+	}
+	defer os.RemoveAll(work)
+	copied := filepath.Join(work, filepath.Base(target))
+	if err := copyStable(target, copied, "the 0.1.x database"); err != nil {
+		return 0, err
+	}
+	if err := checkIntegrity(ctx, copied); err != nil {
+		return 0, err
+	}
+	db, err := sql.Open("sqlite", copied)
+	if err != nil {
+		return 0, fmt.Errorf("open a copy of 0.1.x's database: %w", err)
+	}
+	defer db.Close()
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM matches WHERE created_at > ?`,
+		info.ModTime().UnixMilli()).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count 0.1.x's matches since the merge: %w", err)
+	}
+	return count, db.Close()
 }
