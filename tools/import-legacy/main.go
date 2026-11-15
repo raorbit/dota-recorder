@@ -16,8 +16,9 @@
 //
 // The merge-back goes the other way, once, at the end of the soak: what this app recorded, cut and
 // starred goes into 0.1.x's library, which the cut-over build opens in place. Both apps must be
-// closed. It only reads this app's folder, and keeps 0.1.x's database and settings beside the new
-// ones. -undo-merge-back puts them back; renaming them by hand can corrupt the database, because each
+// closed, and this app uninstalled or at least no longer started at sign-in: run again after the
+// merge, its retention would delete and move files 0.1.x's library then points at. It only reads
+// this app's folder, and keeps 0.1.x's database and settings beside the new ones. -undo-merge-back puts them back; renaming them by hand can corrupt the database, because each
 // has to move together with its -wal and -shm files. See docs/M5-soak-and-cutover.md.
 package main
 
@@ -30,9 +31,12 @@ import (
 	"os"
 	"path/filepath"
 
+	"golang.org/x/sys/windows/registry"
+
 	"github.com/raorbit/dota-recorder-go/internal/appinfo"
 	"github.com/raorbit/dota-recorder-go/internal/legacy"
 	"github.com/raorbit/dota-recorder-go/internal/procs"
+	"github.com/raorbit/dota-recorder-go/internal/setup"
 )
 
 // legacyDataDirName is 0.1.x's folder under %APPDATA%.
@@ -154,13 +158,36 @@ func refuseWhileRunning(exes []string, product, why string) error {
 	return nil
 }
 
-// runMergeBack is the cut-over's first step: what this app recorded goes into 0.1.x's library, which
+// runKeyPath is where Windows keeps the programs a user starts at sign-in.
+const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
+
+// refuseWhileStartedAtSignIn stops the merge-back while this app is still set to start at sign-in.
+// The merge makes 0.1.x's library point at files in this app's folders, and this app started again
+// would run its own retention over them: its sweeper deletes and its archiver moves files whose rows
+// 0.1.x keeps.
+func refuseWhileStartedAtSignIn(reg setup.Registry) error {
+	_, err := reg.StringValue(registry.CURRENT_USER, runKeyPath, appinfo.ProductName)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, registry.ErrUnexpectedType) {
+		return fmt.Errorf("check whether %s starts at sign-in: %w", appinfo.ProductName, err)
+	}
+	return fmt.Errorf("%s still starts at sign-in (the %q value under HKCU\\%s). Uninstall it first, or turn "+
+		"off launch at sign-in in its settings and quit it: started again after the merge, its retention would "+
+		"delete and move files that 0.1.x's library then points at", appinfo.ProductName, appinfo.ProductName, runKeyPath)
+}
+
+// runMergeBack is the cut-over's merge step: what this app recorded goes into 0.1.x's library, which
 // the cut-over build then opens in place.
 func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 	if err := refuseWhileRunning(appExecutables, appinfo.ProductName, "the merge reads its library"); err != nil {
 		return err
 	}
 	if err := refuseWhileRunning([]string{appinfo.LegacyExecutable}, "Dota 2 Recorder", "the merge changes its library"); err != nil {
+		return err
+	}
+	if err := refuseWhileStartedAtSignIn(setup.WindowsRegistry{}); err != nil {
 		return err
 	}
 
