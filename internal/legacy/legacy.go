@@ -88,6 +88,9 @@ type Result struct {
 	// DroppedSessions counts recordings 0.1.x was in the middle of. They are 0.1.x's to finish, and
 	// left in the journal this app's crash recovery would have tried to finish them itself.
 	DroppedSessions int
+	// KeptStars counts matches and clips from 0.1.x that were starred in this app, and are starred in
+	// the new copy too.
+	KeptStars int
 }
 
 // Import copies the 0.1.x library into this app. It checks everything it can before it changes
@@ -141,6 +144,9 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	}
 	result, err := prepare(ctx, staged, opts.Logger)
 	if err != nil {
+		return Result{}, err
+	}
+	if result.KeptStars, err = keepStars(ctx, staged, target, config.Get()); err != nil {
 		return Result{}, err
 	}
 
@@ -348,6 +354,74 @@ func refuseOwnRecordings(ctx context.Context, target string, current *settings.S
 		described += fmt.Sprintf(" (%d starred)", starred)
 	}
 	return fmt.Errorf("%w: %s and %s", ErrOwnRecordings, described, plural(ownClips, "clip", "clips"))
+}
+
+// keepStars stars in the staged copy what was starred in this app on matches and clips that came from
+// 0.1.x. Replace refreshes an earlier import, and those stars are only in this app's library: the
+// merge-back would carry them to 0.1.x at cut-over, so a refresh must not drop them. Rows are matched
+// the way the merge-back matches them, so a star can't land on a newer 0.1.x match that was given a
+// deleted one's id. This app's database is read from a copy, so it is set aside exactly as it was.
+func keepStars(ctx context.Context, staged, target string, current *settings.Settings) (int, error) {
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	work, err := os.MkdirTemp("", "dotarec-import-")
+	if err != nil {
+		return 0, fmt.Errorf("make a folder for a copy of this app's database: %w", err)
+	}
+	defer os.RemoveAll(work)
+	ownCopy := filepath.Join(work, filepath.Base(target))
+	if err := copyStable(target, ownCopy, "this app's database"); err != nil {
+		return 0, err
+	}
+	db, err := sql.Open("sqlite", staged+"?_busy_timeout=5000&_foreign_keys=1")
+	if err != nil {
+		return 0, fmt.Errorf("open the copied database: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("open the copied database: %w", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `ATTACH DATABASE ? AS soak`, ownCopy); err != nil {
+		return 0, fmt.Errorf("open the copy of this app's database: %w", err)
+	}
+	legacyRows, err := readMergeRows(ctx, conn, "main")
+	if err != nil {
+		return 0, err
+	}
+	ownRows, err := readMergeRows(ctx, conn, "soak")
+	if err != nil {
+		return 0, err
+	}
+	legacyClips, err := readMergeClips(ctx, conn, "main")
+	if err != nil {
+		return 0, err
+	}
+	ownClips, err := readMergeClips(ctx, conn, "soak")
+	if err != nil {
+		return 0, err
+	}
+	plan := planMerge(legacyRows, ownRows, legacyClips, ownClips, current)
+	for _, id := range plan.stars {
+		if _, err := conn.ExecContext(ctx, `UPDATE main.matches SET starred = 1 WHERE id = ?`, id); err != nil {
+			return 0, fmt.Errorf("keep the star on match %d: %w", id, err)
+		}
+	}
+	for _, id := range plan.clipStars {
+		if _, err := conn.ExecContext(ctx, `UPDATE main.clips SET starred = 1 WHERE id = ?`, id); err != nil {
+			return 0, fmt.Errorf("keep the star on clip %d: %w", id, err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `DETACH DATABASE soak`); err != nil {
+		return 0, fmt.Errorf("close this app's database: %w", err)
+	}
+	if err := closeFolded(ctx, conn, db, staged); err != nil {
+		return 0, fmt.Errorf("the copied database: %w", err)
+	}
+	return len(plan.stars) + len(plan.clipStars), nil
 }
 
 // ownFolders are the folders this app records and archives into, and the ones it did before a move.

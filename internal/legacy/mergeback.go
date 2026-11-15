@@ -366,19 +366,30 @@ func mergeInto(ctx context.Context, staged, sourceCopy string, own *settings.Set
 	if err := verifyMerged(ctx, conn, orphansBefore); err != nil {
 		return MergeResult{}, err
 	}
+	if err := closeFolded(ctx, conn, db, staged); err != nil {
+		return MergeResult{}, fmt.Errorf("the merged database: %w", err)
+	}
+	return result, nil
+}
+
+// closeFolded folds a staged database's log into it, closes it, and makes sure no log is left
+// beside it. A log with anything still in it would hold part of what was written, and a log doesn't
+// follow its database when that is renamed into place.
+func closeFolded(ctx context.Context, conn *sql.Conn, db *sql.DB, staged string) error {
+	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return fmt.Errorf("fold its log into it: %w", err)
+	}
 	if err := conn.Close(); err != nil {
-		return MergeResult{}, fmt.Errorf("close the merged database: %w", err)
+		return fmt.Errorf("close it: %w", err)
 	}
 	if err := db.Close(); err != nil {
-		return MergeResult{}, fmt.Errorf("close the merged database: %w", err)
+		return fmt.Errorf("close it: %w", err)
 	}
-	// Everything was folded into the file before it closed. A log with anything still in it would
-	// hold part of the merge, and a log doesn't follow its database when that is renamed into place.
 	if info, err := os.Stat(staged + "-wal"); err == nil && info.Size() > 0 {
-		return MergeResult{}, errors.New("the merged database still has an unfolded log")
+		return errors.New("it still has an unfolded log")
 	}
 	removeSidecars(staged)
-	return result, nil
+	return nil
 }
 
 // checkMergeable refuses two databases the merge can't safely combine: one at a schema it doesn't
@@ -711,7 +722,7 @@ func countOrphans(ctx context.Context, conn *sql.Conn) (int, error) {
 	return count, rows.Err()
 }
 
-// verifyMerged has SQLite check the merged copy and folds its log into the file.
+// verifyMerged has SQLite check the merged copy.
 func verifyMerged(ctx context.Context, conn *sql.Conn, orphansBefore int) error {
 	orphans, err := countOrphans(ctx, conn)
 	if err != nil {
@@ -726,9 +737,6 @@ func verifyMerged(ctx context.Context, conn *sql.Conn, orphansBefore int) error 
 	}
 	if verdict != "ok" {
 		return fmt.Errorf("the merged database failed its integrity check (%s)", verdict)
-	}
-	if _, err := conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		return fmt.Errorf("fold the merged database's log into it: %w", err)
 	}
 	return nil
 }

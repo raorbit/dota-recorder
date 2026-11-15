@@ -134,6 +134,9 @@ func run(args []string) error {
 	if result.DroppedSessions > 0 {
 		fmt.Printf("Left out %d recording(s) 0.1.x is still in the middle of.\n", result.DroppedSessions)
 	}
+	if result.KeptStars > 0 {
+		fmt.Printf("Kept %s set in this app on matches and clips from 0.1.x.\n", count(result.KeptStars, "star", "stars"))
+	}
 	if result.BackupPath != "" {
 		fmt.Printf("The previous database is at %s\n", result.BackupPath)
 	}
