@@ -76,6 +76,11 @@ type Recovery struct {
 	// bootWallMs is taken before GSI ingest or OBS can arm a recording. A file last modified at or
 	// after it was written by this boot, so it can't belong to a pre-crash journal row.
 	bootWallMs int64
+
+	// journalFromMs is the earliest a pathless unfinished session can link a file from, when this
+	// boot's journal had one: a video folder's first floor goes no later (adoption_floors.go).
+	journalFromMs   int64
+	journalEvidence bool
 }
 
 // NewRecovery returns a Recovery. Build it before the GSI listener opens.
@@ -106,6 +111,8 @@ func (r *Recovery) RecoverJournal(ctx context.Context) {
 	if len(unfinished) > 0 {
 		r.log.Warn("fsm: recovering unfinished recording sessions", "count", len(unfinished))
 	}
+	// Before the first link sets the video folder's floor.
+	r.noteJournalEvidence(unfinished)
 	for _, session := range unfinished {
 		if err := r.recover(ctx, session); err != nil {
 			r.log.Error("fsm: could not recover a recording session", "session", session.SessionID, "err", err)
@@ -280,13 +287,13 @@ func (r *Recovery) reconcileOrphanVods(ctx context.Context) {
 		return
 	}
 	config := r.settings.Get()
-	roots := []string{config.VideoDir}
+	var archives []string
 	for _, location := range config.StorageLocations {
-		roots = append(roots, location.Path)
+		archives = append(archives, location.Path)
 	}
 	// Before anything is adopted, so a root new to this scan adopts nothing it already held. These are
 	// all the roots, so a folder that has stopped being one loses its floor here.
-	floors := r.adoptionFloors(roots, true)
+	floors := r.adoptionFloors(config.VideoDir, archives, true)
 	// Active drive: an unreferenced recording is a crash that lost its journaled path. Its OBS name
 	// carries no match id, so it's adopted as a standalone row.
 	videoFloor := floors.of(config.VideoDir)
@@ -567,7 +574,7 @@ func (r *Recovery) deleteQuietly(path string) {
 // it takes the same name gate and floor: a window of minutes can still hold the user's own recording.
 func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) string {
 	videoDir := r.settings.Get().VideoDir
-	floor := r.adoptionFloors([]string{videoDir}, false).of(videoDir)
+	floor := r.adoptionFloors(videoDir, nil, false).of(videoDir)
 	entries, err := os.ReadDir(videoDir)
 	if err != nil {
 		if !os.IsNotExist(err) {
