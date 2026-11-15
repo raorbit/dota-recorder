@@ -135,6 +135,16 @@ export interface LibraryState {
 // store state) so it never triggers a re-render.
 let loadToken = 0;
 
+// Whether a delete gave up on its timeout (the client names that error TimeoutError). It waits up to
+// that timeout for the core's maintenance lock, so one that ran out means the core held the lock (or
+// hung) the whole time, and the next delete in a bulk run would only wait as long behind it: the
+// bulk deletes stop there instead of stalling a timeout per row.
+function isRequestTimeout(err: unknown): boolean {
+  return (
+    typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'TimeoutError'
+  );
+}
+
 export const useLibraryStore = create<LibraryState>((set, get) => {
   // Invalidate any load() already in flight so its (possibly pre-mutation) result can't clobber a
   // local mutation that just changed the list — e.g. resurrect a just-deleted row, or revert a
@@ -280,7 +290,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     // Bulk-delete (table multi-select). Deletes each server-side first — sequentially, bounded by the
     // small selection size — then applies the server-reported branches for all survivors in ONE state
     // update and refreshes counts once (rather than the per-row count fetch deleteMatch does). A
-    // single failed delete is skipped so the rest still go, then reported once (banner + reload).
+    // single failed delete is skipped so the rest still go, then reported once (banner + reload). A
+    // delete that timed out stops the rest, which count as not deleted (see isRequestTimeout).
     deleteMatches: async (ids) => {
       set({ deleteError: null });
       const removed = new Set<number>();
@@ -288,12 +299,16 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
       const unknown = new Set<number>(); // no outcome in the response (older core) -> local guess
       let failed = 0;
       let firstFailure: unknown = null;
-      for (const id of ids) {
+      for (const [index, id] of ids.entries()) {
         try {
           const outcome = await apiDeleteMatch(id);
           (outcome === 'deleted' ? removed : outcome === 'stubbed' ? stubbed : unknown).add(id);
         } catch (err) {
           if (failed === 0) firstFailure = err;
+          if (isRequestTimeout(err)) {
+            failed += ids.length - index;
+            break;
+          }
           failed++;
         }
       }
@@ -342,18 +357,23 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     // Bulk clip delete (the Clips bucket's multi-select). Mirrors deleteMatches: each delete runs
     // server-side first — sequentially, bounded by the small selection size — then all removals land
     // in ONE state update with a single counts refresh. A failed delete is skipped so the rest still
-    // go, then reported once (banner + reload).
+    // go, then reported once (banner + reload); one that timed out stops the rest, as in
+    // deleteMatches.
     deleteClips: async (ids) => {
       set({ deleteError: null });
       const removed = new Set<number>();
       let failed = 0;
       let firstFailure: unknown = null;
-      for (const id of ids) {
+      for (const [index, id] of ids.entries()) {
         try {
           await apiDeleteClip(id);
           removed.add(id);
         } catch (err) {
           if (failed === 0) firstFailure = err;
+          if (isRequestTimeout(err)) {
+            failed += ids.length - index;
+            break;
+          }
           failed++;
         }
       }

@@ -203,6 +203,27 @@ describe('a failed delete', () => {
     expect(listCallCount()).toBeGreaterThan(before);
   });
 
+  it('stops a bulk delete at a delete that timed out and counts the rest as not deleted', async () => {
+    fetchMock.mockImplementation((url: unknown, init?: { method?: string }) => {
+      if (init?.method === 'DELETE' && String(url).endsWith('/matches/2')) {
+        return Promise.reject(new DOMException('signal timed out', 'TimeoutError'));
+      }
+      return answerAsCore(url);
+    });
+
+    await useLibraryStore.getState().deleteMatches([1, 2, 3, 4]);
+    await flush();
+
+    const deletes = fetchMock.mock.calls.filter((c) => c[1]?.method === 'DELETE');
+    expect(deletes.map((c) => String(c[0]))).toEqual([
+      expect.stringMatching(/\/matches\/1$/),
+      expect.stringMatching(/\/matches\/2$/),
+    ]);
+    expect(useLibraryStore.getState().deleteError).toMatch(
+      /^3 of 4 recordings were not deleted: the core didn't answer within 10 minutes/,
+    );
+  });
+
   it('reports the failures of a bulk delete once, after the rest went', async () => {
     failDeletes((url) => url.endsWith('/matches/2'));
     useLibraryStore.setState({ deleteError: 'an older failure' });
