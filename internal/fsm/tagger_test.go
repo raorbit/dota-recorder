@@ -89,6 +89,26 @@ func TestMultiKillDeltaEmitsOneMarkerPerIncrement(t *testing.T) {
 	wantCounts(t, diffOnce(prev, curr), 2, 0, 0)
 }
 
+// A counter no match can reach, from a corrupt post: one jump emits a bounded burst, not a marker per
+// unit, and the mark still moves to the new total, so the next real increment is one marker.
+func TestAnAbsurdCounterJumpEmitsABoundedBurstAndMovesTheMark(t *testing.T) {
+	const absurd = 1_000_000_000_000
+	markers := replay(
+		frame().kills(0).deaths(0).assists(0).build(),
+		frame().kills(absurd).deaths(absurd).assists(absurd).alive(false).build(),
+		frame().kills(absurd+1).deaths(absurd).assists(absurd).alive(false).build(),
+	)
+
+	wantCounts(t, markers, maxMarkersPerJump+1, maxMarkersPerJump, maxMarkersPerJump)
+}
+
+func TestTheLargestRealJumpStillEmitsOneMarkerPerIncrement(t *testing.T) {
+	prev := frame().kills(0).assists(0).build()
+	curr := frame().kills(maxMarkersPerJump).assists(maxMarkersPerJump).build()
+
+	wantCounts(t, diffOnce(prev, curr), maxMarkersPerJump, 0, maxMarkersPerJump)
+}
+
 func TestFallingEdgeDeathRequiresTheHeroOnBothFrames(t *testing.T) {
 	prev := frame().alive(true).heroPresent(true).build()
 	curr := frame().alive(false).heroPresent(true).build()
