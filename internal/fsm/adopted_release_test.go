@@ -883,35 +883,106 @@ func TestARetryIDARowCreatedSinceTheReleaseReusesIsLeftAlone(t *testing.T) {
 	f.wantMarker(releasedAt, 3)
 }
 
-// A marker that is there but can't be read may hold rows still to decide, so it releases nothing and
-// retention stays off the adopted rows, and the file is left for the user or the other app to mend.
-func TestAMarkerThatCannotBeReadReleasesNothingAndKeepsRetentionOff(t *testing.T) {
+// libraryPastTheFloors gives the video folder a floor a day ago and two adopted rows: one from before
+// that floor, which no release looks at once the one-time release is done, and one a build without
+// the floors adopted past it, which every boot releases.
+func (f *fixture) libraryPastTheFloors() (floor, beforeTheFloor, pastTheFloor int64) {
+	f.t.Helper()
+	videos := f.chooseVideoDir("Videos")
+	floor = time.Now().Add(-24 * time.Hour).UnixMilli()
+	f.seedAdoptionFloor(videos, floor)
+	beforeTheFloor = f.adoptedBeforeTheFloors(
+		modifiedAt(f.t, writeFile(f.t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo()), aMonthAgo())
+	pastTheFloor = f.adoptedBeforeTheFloors(
+		modifiedAt(f.t, writeFile(f.t, filepath.Join(videos, "2024-05-02 18-30-12.mkv"), "the user's own too"), longAgo()), floor+60*60_000)
+	return floor, beforeTheFloor, pastTheFloor
+}
+
+// A marker that is there but can't be read counts as a release done with no rows to decide again, as
+// the other app reads it: nothing it might have listed is decided again, the rows adopted past the
+// floors still go, retention is held off nothing once the boot has looked, and the file is never
+// rewritten.
+func TestAMarkerThatCannotBeReadCountsAsDoneWithNothingToDecideAgain(t *testing.T) {
 	for name, content := range map[string]string{
-		"not json":                  "not json",
-		"no releasedAtMs":           `{"version":1,"rows":0}`,
-		"a fractional releasedAtMs": `{"version":1,"releasedAtMs":1763100000000.5,"rows":0}`,
-		"a quoted row count":        `{"version":1,"releasedAtMs":1763100000000,"rows":"0"}`,
-		"a retry that isn't ids":    `{"version":1,"releasedAtMs":1763100000000,"rows":0,"retry":["7"]}`,
-		"a retry that isn't a list": `{"version":1,"releasedAtMs":1763100000000,"rows":0,"retry":7}`,
+		"not json":                          "not json",
+		"trailing content":                  `{"version":1,"releasedAtMs":1763100000000,"rows":0} {}`,
+		"not an object":                     `[1763100000000, 0]`,
+		"no releasedAtMs":                   `{"version":1,"rows":0,"retry":[%d]}`,
+		"a fractional releasedAtMs":         `{"version":1,"releasedAtMs":1763100000000.5,"rows":0,"retry":[%d]}`,
+		"a releasedAtMs written as a float": `{"version":1,"releasedAtMs":1763100000000.0,"rows":0,"retry":[%d]}`,
+		"a releasedAtMs past 64 bits":       `{"version":1,"releasedAtMs":99999999999999999999,"rows":0,"retry":[%d]}`,
+		"no rows":                           `{"version":1,"releasedAtMs":1763100000000,"retry":[%d]}`,
+		"a quoted row count":                `{"version":1,"releasedAtMs":1763100000000,"rows":"0","retry":[%d]}`,
+		"a row count past 32 bits":          `{"version":1,"releasedAtMs":1763100000000,"rows":4294967296,"retry":[%d]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
-			videos := f.chooseVideoDir("Videos")
-			row := f.adoptedBeforeTheFloors(
-				modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo()), aMonthAgo())
+			_, beforeTheFloor, pastTheFloor := f.libraryPastTheFloors()
+			if strings.Contains(content, "%d") {
+				content = fmt.Sprintf(content, beforeTheFloor)
+			}
 			writeFile(t, f.releaseMarkerPath(), content)
 
 			recovery := f.newRecovery()
 			recovery.Run(ctx)
 
-			if !f.keptRow(row).AdoptedBefore(recovery.AdoptedRowsHeldBefore()) {
-				t.Error("the row should stay held from retention while the marker can't be read")
+			if row := f.keptRow(beforeTheFloor); row.VideoPath == "" {
+				t.Errorf("row %d = %+v, want it kept: an unreadable marker lists no rows to decide again", beforeTheFloor, row)
+			}
+			f.wantReleased(pastTheFloor)
+			if got := recovery.AdoptedRowsHeldBefore(); got != math.MinInt64 {
+				t.Errorf("held before %d once the boot has looked, want nothing held", got)
 			}
 			if got, err := os.ReadFile(f.releaseMarkerPath()); err != nil || string(got) != content {
 				t.Errorf("marker = %q, %v, want it untouched", got, err)
 			}
 			if !strings.Contains(f.logs.text(), "could not read the record of the release") {
 				t.Errorf("no warning logged:\n%s", f.logs.text())
+			}
+		})
+	}
+}
+
+// The retry list is read as leniently as the other app reads it: an entry that isn't a whole number is
+// passed over and the rest are decided again, and a retry that isn't a list lists nothing. Either way
+// the marker itself reads, so no warning is logged.
+func TestTheRetryListPassesOverWhatIsntAnID(t *testing.T) {
+	for name, tc := range map[string]struct {
+		retry   string
+		decided bool
+	}{
+		"ids among other entries": {retry: `["7", 7.0, 1e1, null, {}, [1], 99999999999999999999, %d]`, decided: true},
+		"a number":                {retry: `%d`},
+		"a string":                {retry: `"%d"`},
+		"an object":               {retry: `{"id":%d}`},
+		"null":                    {retry: `null`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			floor, beforeTheFloor, pastTheFloor := f.libraryPastTheFloors()
+			retry := tc.retry
+			if strings.Contains(retry, "%d") {
+				retry = fmt.Sprintf(retry, beforeTheFloor)
+			}
+			content := fmt.Sprintf(`{"version":1,"releasedAtMs":%d,"rows":5,"retry":%s}`, floor+60_000, retry)
+			writeFile(t, f.releaseMarkerPath(), content)
+
+			f.newRecovery().Run(ctx)
+
+			f.wantReleased(pastTheFloor)
+			if tc.decided {
+				f.wantReleased(beforeTheFloor)
+				f.wantMarker(floor+60_000, 6)
+			} else {
+				if row := f.keptRow(beforeTheFloor); row.VideoPath == "" {
+					t.Errorf("row %d = %+v, want it kept", beforeTheFloor, row)
+				}
+				if got, err := os.ReadFile(f.releaseMarkerPath()); err != nil || string(got) != content {
+					t.Errorf("marker = %q, %v, want it untouched", got, err)
+				}
+			}
+			if strings.Contains(f.logs.text(), "could not read the record of the release") {
+				t.Errorf("a readable marker was taken as unreadable:\n%s", f.logs.text())
 			}
 		})
 	}
