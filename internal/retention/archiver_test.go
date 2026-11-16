@@ -165,6 +165,55 @@ func TestAnArchiveWithoutPhysicalRoomIsSkipped(t *testing.T) {
 	}
 }
 
+// An archive at a drive's root whose archived files are all gone may be a stick that took the
+// drive's letter, so nothing is moved onto it and the next archive takes the file.
+func TestADriveRootArchiveHoldingNoneOfItsFilesIsPassedOver(t *testing.T) {
+	f := newArchiveFixture(t)
+	root := f.addArchive("e", 10)
+	next := f.addArchive("f", 10)
+	f.setCapGB(1)
+	archivedFile := filepath.Join(root, "7-gone.mp4")
+	archived := f.insertMatch(archivedFile, "", ptr(gib), true, 500)
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", gib, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", gib, 2_000, false)
+
+	result := f.archive(f.archiver(asDriveRoot(f.sweeper(), root)))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) {
+		t.Fatalf("moved = %v", result.MovedIDs)
+	}
+	if got := f.match(oldest).VideoPath; got != filepath.Join(next, prefixed(oldest, "old.mp4")) {
+		t.Fatalf("oldest = %q, it should go to the next archive", got)
+	}
+	if exists(filepath.Join(root, prefixed(oldest, "old.mp4"))) {
+		t.Fatal("nothing should land on the drive's root")
+	}
+	if got := f.match(archived).VideoPath; got != archivedFile {
+		t.Fatalf("archived = %q, its row must be kept", got)
+	}
+}
+
+// A drive-root archive no row points into yet, or one still holding an archived file, takes files as
+// any archive does.
+func TestADriveRootArchiveTakesFilesWhenNothingSaysItIsAnotherDrive(t *testing.T) {
+	for _, holding := range []bool{false, true} {
+		f := newArchiveFixture(t)
+		root := f.addArchive("e", 10)
+		f.setCapGB(1)
+		if holding {
+			f.seedIn(root, "7-there.mp4", "7-there.jpg", 1024, 500, true)
+		}
+		oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", gib, 1_000, false)
+		f.seedIn(f.videoDir, "new.mp4", "new.jpg", gib, 2_000, false)
+
+		result := f.archive(f.archiver(asDriveRoot(f.sweeper(), root)))
+
+		if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) || f.match(oldest).VideoPath != filepath.Join(root, prefixed(oldest, "old.mp4")) {
+			t.Fatalf("holding %v: moved = %v, the oldest should land on the drive's root", holding, result.MovedIDs)
+		}
+	}
+}
+
 func TestStarredRecordingsMoveBeforeUnstarredOnes(t *testing.T) {
 	f := newArchiveFixture(t)
 	archive := f.addArchive("hdd", 10)

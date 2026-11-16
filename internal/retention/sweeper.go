@@ -107,6 +107,11 @@ type Sweeper struct {
 	// which ticks on every sweep including the archiver's.
 	firstMiss map[string]firstMiss
 	sweepPass int64
+
+	// drives is the evidence about storage folders at a drive's root, taken afresh by each pass's
+	// measurement under lock. isVolumeRoot is isVolumeRoot, a seam for the tests.
+	drives       *libraryDrives
+	isVolumeRoot func(string) bool
 }
 
 type firstMiss struct {
@@ -137,6 +142,7 @@ func NewSweeper(opts SweeperOptions) *Sweeper {
 		heldBefore: opts.AdoptedRowsHeldBefore,
 		firstMiss:  map[string]firstMiss{},
 	}
+	s.isVolumeRoot = isVolumeRoot
 	if s.publisher == nil {
 		s.publisher = noPublisher{}
 	}
@@ -483,6 +489,13 @@ func (s *Sweeper) measureStoredBytes(ctx context.Context) (storedBytes, error) {
 	if err != nil {
 		return storedBytes{}, err
 	}
+	clips, err := s.store.FindAllClips(ctx)
+	if err != nil {
+		return storedBytes{}, err
+	}
+	// Every row goes in, read-only folders' too: a file there is as good evidence as any of which drive
+	// holds a letter.
+	s.drives = newLibraryDrives(s.isVolumeRoot, matches, clips)
 	for _, m := range matches {
 		if strings.TrimSpace(m.VideoPath) == "" {
 			continue
@@ -505,10 +518,6 @@ func (s *Sweeper) measureStoredBytes(ctx context.Context) (storedBytes, error) {
 		out.ambiguous = out.ambiguous || stat.ambiguous
 		out.total += stat.bytes
 		out.counted[key] = stat.bytes
-	}
-	clips, err := s.store.FindAllClips(ctx)
-	if err != nil {
-		return storedBytes{}, err
 	}
 	for _, clip := range clips {
 		if strings.TrimSpace(clip.VideoPath) == "" {
@@ -599,7 +608,8 @@ type fileStat struct {
 	ambiguous bool // the stat failed otherwise, so bytes is only the row's size
 }
 
-// statFileBytes measures one stored file. Not-found with its folder present means the file is gone.
+// statFileBytes measures one stored file. Not-found with its folder present means the file is gone,
+// though for a folder at a drive's root only once libraryDrives shows the drive is the library's.
 // Any other failure is ambiguous: the row's size is returned for the total, but flagged so nothing is
 // deleted against it.
 func (s *Sweeper) statFileBytes(path string, dbSize *int64) fileStat {
@@ -619,7 +629,7 @@ func (s *Sweeper) statFileBytes(path string, dbSize *int64) fileStat {
 		return fileStat{bytes: size}
 	}
 	if errors.Is(err, fs.ErrNotExist) {
-		if driveReachable(path) {
+		if s.drives.reachable(path) {
 			return fileStat{missing: true}
 		}
 		return fileStat{bytes: fallback, ambiguous: true}
@@ -633,7 +643,7 @@ func (s *Sweeper) statFileBytes(path string, dbSize *int64) fileStat {
 // every storage root. The last can't be deleted here, so counting it would only make the pass evict
 // everything else it can reach while chasing bytes it is not allowed to free.
 func (s *Sweeper) unmanaged(path string) bool {
-	if !driveReachable(path) {
+	if !s.drives.reachable(path) {
 		return true
 	}
 	current := s.settings.Get()
