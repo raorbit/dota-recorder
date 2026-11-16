@@ -11,10 +11,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
 	"github.com/wailsapp/wails/v3/pkg/services/notifications"
+	"github.com/wailsapp/wails/v3/pkg/w32"
 
 	"github.com/raorbit/dota-recorder-go/internal/appinfo"
 	"github.com/raorbit/dota-recorder-go/internal/procs"
@@ -345,12 +347,20 @@ func (s *Shell) OpenWindow() {
 }
 
 // rememberPlacement records where the window is, for the one that replaces it. A maximised or
-// minimised window keeps the rectangle remembered before, which is the one to restore it to.
+// minimised window is remembered at the place it restores to, so one maximised on another display
+// comes back on that display. A window Win32 can't be asked about keeps the rectangle remembered
+// before.
 func (s *Shell) rememberPlacement(window *application.WebviewWindow) {
-	maximised := window.IsMaximised()
+	p, ok := readPlacement(window)
 	var bounds *rect
-	if !maximised && !window.IsMinimised() {
-		if b := window.Bounds(); b.Width > 0 && b.Height > 0 {
+	var maximised bool
+	if ok {
+		var physical rect
+		physical, maximised = normalBounds(p)
+		// Converted the way Wails converts GetWindowRect for Bounds, so the rectangle is in the units
+		// a window is created in and the work areas are measured in.
+		b := s.app.Screen.PhysicalToDipRect(application.Rect{X: physical.X, Y: physical.Y, Width: physical.Width, Height: physical.Height})
+		if b.Width > 0 && b.Height > 0 {
 			bounds = &rect{X: b.X, Y: b.Y, Width: b.Width, Height: b.Height}
 		}
 	}
@@ -361,6 +371,44 @@ func (s *Shell) rememberPlacement(window *application.WebviewWindow) {
 	if bounds != nil {
 		s.savedBounds = bounds
 	}
+}
+
+// readPlacement asks Win32 where the window is, where it restores to and which display it is on.
+// All in one go on the UI thread, where the window's messages are handled, so its state can't change
+// between the calls.
+func readPlacement(window *application.WebviewWindow) (placement, bool) {
+	type result struct {
+		p  placement
+		ok bool
+	}
+	r := application.InvokeSyncWithResult(func() result {
+		hwnd := w32.HWND(uintptr(window.NativeWindow()))
+		if hwnd == 0 {
+			return result{}
+		}
+		wp := w32.WINDOWPLACEMENT{Length: uint32(unsafe.Sizeof(w32.WINDOWPLACEMENT{}))}
+		if !w32.GetWindowPlacement(hwnd, &wp) {
+			return result{}
+		}
+		info := w32.MONITORINFO{CbSize: uint32(unsafe.Sizeof(w32.MONITORINFO{}))}
+		if !w32.GetMonitorInfo(w32.MonitorFromWindow(hwnd, w32.MONITOR_DEFAULTTONEAREST), &info) {
+			return result{}
+		}
+		current := w32.GetWindowRect(hwnd)
+		return result{p: placement{
+			showCmd: wp.ShowCmd,
+			flags:   wp.Flags,
+			normal:  fromRECT(wp.RcNormalPosition),
+			current: fromRECT(*current),
+			monitor: fromRECT(info.RcMonitor),
+			work:    fromRECT(info.RcWork),
+		}, ok: true}
+	})
+	return r.p, r.ok
+}
+
+func fromRECT(r w32.RECT) rect {
+	return rect{X: int(r.Left), Y: int(r.Top), Width: int(r.Right - r.Left), Height: int(r.Bottom - r.Top)}
 }
 
 // restoredPlacement returns where the next window goes: the last one's rectangle if it still lands
