@@ -201,7 +201,7 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, fmt.Errorf("%w: %s has no %s", ErrNoLegacyLibrary, opts.LegacyDataDir, settingsFileName)
 	}
-	fields, old, err := parseLegacySettingsFile(original)
+	fields, old, err := parseLegacySettingsFile(original, opts.Logger)
 	if err != nil {
 		return MergeResult{}, err
 	}
@@ -778,8 +778,10 @@ func verifyMerged(ctx context.Context, conn *sql.Conn, orphansBefore int) error 
 }
 
 // parseLegacySettingsFile reads 0.1.x's settings.json both as its raw fields, which are written back
-// untouched but for the two folder lists, and as settings.
-func parseLegacySettingsFile(content []byte) (map[string]json.RawMessage, *settings.Settings, error) {
+// untouched but for the two folder lists, and as settings. Those are read as 0.1.x reads them, so the
+// folders and caps the merge works with are the ones 0.1.x uses, even beside a key in an archive drive
+// that only differs from one of its own in case.
+func parseLegacySettingsFile(content []byte, logger *slog.Logger) (map[string]json.RawMessage, *settings.Settings, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(content, &fields); err != nil {
 		return nil, nil, fmt.Errorf("read the 0.1.x settings: %w", err)
@@ -792,11 +794,11 @@ func parseLegacySettingsFile(content []byte) (map[string]json.RawMessage, *setti
 				ErrUnreadableSettings, key)
 		}
 	}
-	var old settings.Settings
-	if err := json.Unmarshal(content, &old); err != nil {
+	old, err := settings.Decode(content, logger.With("file", "0.1.x settings.json"))
+	if err != nil {
 		return nil, nil, fmt.Errorf("read the 0.1.x settings: %w", err)
 	}
-	return fields, &old, nil
+	return fields, old, nil
 }
 
 // readOwnSettings reads this app's settings as a plain file. Loading them the way the app does could

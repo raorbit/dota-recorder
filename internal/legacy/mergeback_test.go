@@ -536,6 +536,26 @@ func TestAMergeBackThatFailsPartWayLeaves01xAsItWas(t *testing.T) {
 	}
 }
 
+// The budget is worked out from the archive drives as 0.1.x reads them: a key in one that only differs
+// from its own in case is one 0.1.x never reads, and a cap in quotes is one it does.
+func TestMergeBackReadsThe01xArchiveDrivesAs01xReadsThem(t *testing.T) {
+	s := newSoaked(t)
+	fields := s.old.legacyFields(t)
+	fields["storageLocations"] = []map[string]any{{"id": "a", "path": s.old.archiveDir, "capGb": "500", "capGB": 40}}
+	s.old.writeSettings(t, fields)
+	opts := s.mergeOptions()
+	opts.DiskSpace = func(string) (uint64, uint64, error) { return 1 << 30, 1000 << 30, nil }
+
+	result, err := MergeBack(ctx, opts)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Budget.ArchiveBytes != 500<<30 {
+		t.Errorf("the archive drive's budget = %d GB, want 0.1.x's 500", result.Budget.ArchiveBytes>>30)
+	}
+}
+
 // 0.1.x's JSON reader fails on a key it doesn't declare and then replaces the whole file with its
 // backup or its defaults. A file that already has one is not what 0.1.x is running on.
 func TestMergeBackRefusesA01xSettingsFileThat01xCantRead(t *testing.T) {

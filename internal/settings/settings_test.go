@@ -527,18 +527,50 @@ func TestAKeyThatOnlyDiffersFromASettingInCaseIsIgnored(t *testing.T) {
 	}
 }
 
-// A value of the wrong type used to cost the whole file: the app ran on its defaults, a 50 GB cap and
-// no archive drives, account or token, and its next save wrote them over the file.
-func TestAValueOfTheWrongTypeKeepsItsDefaultAndLeavesTheRestOfTheFile(t *testing.T) {
+// 0.1.x's Jackson reads a whole number in quotes, or a number with a fraction, into a number field, so
+// a hand edit that wrote either is the value 0.1.x uses, at the top and inside a list alike.
+func TestNumbersAreReadAsJacksonReadsThem(t *testing.T) {
 	dir := t.TempDir()
 	writeSettings(t, dir, `{
-		"fps": "sixty",
-		"audioSources": {"id": "not a list"},
-		"retentionCapGb": " 400 ",
-		"accountId": "96828122",
-		"storageLocations": [{"id": "a", "path": "D:\\archive", "capGb": 500}],
-		"gsiAuthToken": "tok-1",
-		"autoClipOnRampage": "40"
+		"retentionCapGb": 400.0,
+		"accountId": " 96828122 ",
+		"clipPaddingSeconds": 1e1,
+		"fps": 59.9,
+		"storageLocations": [{"id": "a", "path": "D:/archive", "capGb": "500"}, {"id": "b", "path": "E:/more", "capGb": 3e2}],
+		"audioSources": [{"id": "x", "kind": "application", "target": "::dota2.exe", "label": "Dota 2", "volume": "80"}]
+	}`)
+	writeBackup(t, dir, `{"retentionCapGb": 7}`)
+
+	store := load(t, dir)
+
+	got := store.Get()
+	if got.RetentionCapGB != 400 || got.AccountID == nil || *got.AccountID != 96828122 || got.ClipPaddingSeconds != 10 || got.FPS != 59 {
+		t.Errorf("cap %d GB, account %v, clip padding %d, fps %d, want 400, 96828122, 10 and 59 cut from 59.9",
+			got.RetentionCapGB, got.AccountID, got.ClipPaddingSeconds, got.FPS)
+	}
+	want := []StorageLocation{{ID: "a", Path: "D:/archive", CapGB: 500}, {ID: "b", Path: "E:/more", CapGB: 300}}
+	if !slices.Equal(got.StorageLocations, want) {
+		t.Errorf("archive drives = %+v, want %+v", got.StorageLocations, want)
+	}
+	if source := byID(t, store, "x"); source.Volume != 80 {
+		t.Errorf("volume = %d, want 80", source.Volume)
+	}
+}
+
+// writeBackup leaves content as settings.json's backup.
+func writeBackup(t *testing.T, dir, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, fileName+bakSuffix), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Inside an archive drive or an audio source, too, a key counts only under its exact name.
+func TestAKeyInAListThatOnlyDiffersInCaseIsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{
+		"storageLocations": [{"id": "a", "path": "D:/archive", "capGb": 500, "capGB": 40, "PATH": "C:/"}],
+		"audioSources": [{"id": "x", "kind": "input", "volume": 80, "Volume": 5, "MUTED": true}]
 	}`)
 	logger, logged := capturedLog()
 
@@ -547,26 +579,74 @@ func TestAValueOfTheWrongTypeKeepsItsDefaultAndLeavesTheRestOfTheFile(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := store.Get()
-	if got.FPS != 30 || got.AutoClipOnRampage || len(got.AudioSources) != 3 {
-		t.Errorf("fps %d, auto clip %v and %d audio sources, want the defaults for what didn't fit", got.FPS,
-			got.AutoClipOnRampage, len(got.AudioSources))
+	if got := store.Get().StorageLocations; len(got) != 1 || got[0].CapGB != 500 || got[0].Path != "D:/archive" {
+		t.Errorf("archive drives = %+v, want 0.1.x's cap of 500 and its path", got)
 	}
-	// 0.1.x reads a whole number in quotes as the number.
-	if got.RetentionCapGB != 400 || got.AccountID == nil || *got.AccountID != 96828122 {
-		t.Errorf("cap %d GB and account %v, want the quoted numbers read as 0.1.x reads them", got.RetentionCapGB, got.AccountID)
+	if source := byID(t, store, "x"); source.Volume != 80 || source.Muted {
+		t.Errorf("audio source = %+v, want volume 80 and not muted", source)
 	}
-	if len(got.StorageLocations) != 1 || got.StorageLocations[0].CapGB != 500 || got.GSIAuthToken != "tok-1" {
-		t.Errorf("archive drives %v and token %q, want the file's", got.StorageLocations, got.GSIAuthToken)
-	}
-	for _, key := range []string{"key=fps", "key=audioSources", "key=autoClipOnRampage"} {
+	for _, key := range []string{"key=storageLocations[0].capGB", "key=storageLocations[0].PATH", "key=audioSources[0].Volume", "key=audioSources[0].MUTED"} {
 		if !strings.Contains(logged.String(), key) {
 			t.Errorf("%s wasn't logged: %s", key, logged)
 		}
 	}
-	if strings.Contains(logged.String(), "sixty") || strings.Contains(logged.String(), "key=retentionCapGb") {
-		t.Errorf("the log holds a value, or a key that was read: %s", logged)
+}
+
+// A value that doesn't fit its setting, even read as Jackson reads numbers, makes the file one 0.1.x
+// can't read either. Dropping that setting alone could drop the archive drives, and then the sweeper
+// deletes what it would have moved, so the app falls back to the backup as 0.1.x does, and to the
+// defaults only when that is unreadable too. A key that only differs from a setting in case never
+// makes a file unreadable: it is left out.
+func TestAValueThatDoesntFitMakesTheFileUnreadable(t *testing.T) {
+	cases := map[string]struct{ content, key string }{
+		"a word for a number":         {`{"retentionCapGb": 400, "fps": "sixty"}`, "fps"},
+		"a word in an archive drive":  {`{"retentionCapGb": 400, "storageLocations": [{"id": "a", "path": "D:/a", "capGb": "lots"}]}`, "storageLocations[0].capGb"},
+		"an object for a list":        {`{"retentionCapGb": 400, "audioSources": {"id": "not a list"}}`, "audioSources"},
+		"a quoted fraction":           {`{"retentionCapGb": "400.5"}`, "retentionCapGb"},
+		"a list for a switch":         {`{"retentionCapGb": 400, "autoClipOnRampage": [true]}`, "autoClipOnRampage"},
+		"a number too large to count": {`{"retentionCapGb": 1e40}`, "retentionCapGb"},
 	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			for _, backup := range []bool{true, false} {
+				dir := t.TempDir()
+				writeSettings(t, dir, c.content)
+				if backup {
+					writeBackup(t, dir, `{"retentionCapGb": 300, "gsiAuthToken": "tok-1", "storageLocations": [{"id": "b", "path": "E:/b", "capGb": 90}]}`)
+				}
+				logger, logged := capturedLog()
+
+				store, err := Load(dir, testVideoDir, logger)
+
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := store.Get()
+				switch {
+				case backup && (got.RetentionCapGB != 300 || got.GSIAuthToken != "tok-1" || len(got.StorageLocations) != 1):
+					t.Errorf("cap %d GB, token %q, archives %v, want the backup's", got.RetentionCapGB, got.GSIAuthToken, got.StorageLocations)
+				case !backup && (got.RetentionCapGB != 50 || len(got.StorageLocations) != 0):
+					t.Errorf("cap %d GB, archives %v, want the defaults with no backup to read", got.RetentionCapGB, got.StorageLocations)
+				}
+				if !strings.Contains(logged.String(), c.key+" doesn't fit") || strings.Contains(logged.String(), "sixty") ||
+					strings.Contains(logged.String(), "lots") {
+					t.Errorf("the log doesn't name %s, or holds its value: %s", c.key, logged)
+				}
+			}
+		})
+	}
+
+	t.Run("a case variant with any value", func(t *testing.T) {
+		dir := t.TempDir()
+		writeSettings(t, dir, `{"retentionCapGb": 400, "retentionCapGB": {"not": "a number"}, "storageLocations": [{"capGb": 5, "CAPGB": "lots"}]}`)
+		writeBackup(t, dir, `{"retentionCapGb": 300}`)
+
+		got := load(t, dir).Get()
+
+		if got.RetentionCapGB != 400 || len(got.StorageLocations) != 1 || got.StorageLocations[0].CapGB != 5 {
+			t.Errorf("cap %d GB and archives %v, want the file's own", got.RetentionCapGB, got.StorageLocations)
+		}
+	})
 }
 
 func TestCapBytesSaturatesInsteadOfWrapping(t *testing.T) {

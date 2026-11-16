@@ -3,6 +3,7 @@
 package settings
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -172,7 +173,8 @@ func Load(dir, defaultVideoDir string, logger *slog.Logger) (*Store, error) {
 	return store, nil
 }
 
-// readOrNil parses a settings file, or returns nil when it is absent, unreadable or not a JSON object.
+// readOrNil parses a settings file, or returns nil when it is absent or unreadable, which has Load
+// try the backup and then the defaults, as 0.1.x does with a file it can't read.
 func readOrNil(path string, logger *slog.Logger) *Settings {
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -180,90 +182,158 @@ func readOrNil(path string, logger *slog.Logger) *Settings {
 	}
 	parsed, err := Decode(content, logger.With("file", filepath.Base(path)))
 	if err != nil {
+		logger.Warn("settings: unreadable", "file", filepath.Base(path), "reason", err)
 		return nil
 	}
 	return parsed
 }
 
 // Decode reads the content of a settings.json over the defaults, so a key the file doesn't have keeps
-// its default. Only content that isn't a JSON object is an error.
+// its default. It returns an error, naming the key, for a file 0.1.x couldn't read either.
 //
-// A key counts only when it is exactly one of the settings, as 0.1.x's reader has it. encoding/json
-// matches keys ignoring case and lets the last one win, so a hand edit that left "retentionCapGB": 40
-// beside "retentionCapGb": 400 would have this app sweep to 40 GB where 0.1.x keeps 400, and write 40
-// back. A value of the wrong type costs only its own setting, which keeps its default: decoding the
-// file as a whole, one stray value lost every setting, the archive drives, the account and the GSI
-// token among them, and the next save wrote the defaults over the file. Each key left out is logged
-// by name, never with its value, which can be a token.
+// It reads keys and numbers the way 0.1.x's Jackson does, in the settings and in each archive drive
+// and audio source alike. A key counts only under its exact name: encoding/json matches keys ignoring
+// case and lets the last one win, so a hand edit that left "retentionCapGB": 40 beside
+// "retentionCapGb": 400 had this app sweep to 40 GB where 0.1.x keeps 400. Such a key is left out and
+// logged, and never makes the file unreadable. A number setting also takes a whole number in quotes,
+// and a number with a fraction, cut to a whole one, as Jackson takes them, so a hand edit that wrote
+// "500" or 400.0 is the cap 0.1.x uses. Any other value that doesn't fit its setting makes the whole
+// file unreadable, as it does in 0.1.x, so the caller falls back to the backup: dropped on its own, a
+// setting could be the archive drives, and with none the sweeper deletes what it would have moved.
+// Errors and logs name keys, never values, which can be tokens.
 func Decode(content []byte, logger *slog.Logger) (*Settings, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(content, &fields); err != nil {
-		return nil, err
-	}
 	parsed := defaults()
-	value := reflect.ValueOf(&parsed).Elem()
-	for _, key := range slices.Sorted(maps.Keys(fields)) {
-		index, declared := declaredKeys[key]
-		if !declared {
-			// Any other key is one this build doesn't have, a newer 0.1.x's say, and is left out
-			// as it always was.
-			for name := range declaredKeys {
-				if strings.EqualFold(key, name) {
-					logger.Warn("settings: ignored a key that only differs from a setting's in letter case",
-						"key", key, "setting", name)
-					break
-				}
-			}
-			continue
-		}
-		if !decodeField(fields[key], value.Field(index)) {
-			logger.Warn("settings: ignored a value that doesn't fit its setting, which keeps its default", "key", key)
-		}
+	if err := decodeInto(content, reflect.ValueOf(&parsed).Elem(), "", logger); err != nil {
+		return nil, err
 	}
 	return &parsed, nil
 }
 
-// declaredKeys maps each key of the settings file to its field in Settings.
-var declaredKeys = func() map[string]int {
+// unreadableError names the key whose value made a settings file unreadable, and never the value.
+type unreadableError struct{ key string }
+
+func (e unreadableError) Error() string {
+	if e.key == "" {
+		return "it isn't a JSON object"
+	}
+	return fmt.Sprintf("the value of %s doesn't fit that setting", e.key)
+}
+
+// decodeInto decodes raw into v, which holds the value to start from, under the rules of Decode. key
+// is where v is in the file, for the logs and errors. A null leaves a number, a string or a struct as
+// it was and empties a list or a pointer, as encoding/json does.
+func decodeInto(raw json.RawMessage, v reflect.Value, key string, logger *slog.Logger) error {
+	if string(bytes.TrimSpace(raw)) == "null" {
+		if kind := v.Kind(); kind == reflect.Slice || kind == reflect.Pointer {
+			v.SetZero()
+		}
+		return nil
+	}
+	switch v.Kind() {
+	case reflect.Struct:
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(raw, &fields) != nil {
+			return unreadableError{key}
+		}
+		declared := jsonKeys(v.Type())
+		for _, name := range slices.Sorted(maps.Keys(fields)) {
+			index, ok := declared[name]
+			if !ok {
+				// Any other key is one this build doesn't have, a newer 0.1.x's say, and is left out as
+				// it always was.
+				for setting := range declared {
+					if strings.EqualFold(name, setting) {
+						logger.Warn("settings: ignored a key that only differs from a setting's in letter case",
+							"key", within(key, name), "setting", setting)
+						break
+					}
+				}
+				continue
+			}
+			if err := decodeInto(fields[name], v.Field(index), within(key, name), logger); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Slice:
+		var elements []json.RawMessage
+		if json.Unmarshal(raw, &elements) != nil {
+			return unreadableError{key}
+		}
+		decoded := reflect.MakeSlice(v.Type(), len(elements), len(elements))
+		for i, element := range elements {
+			if err := decodeInto(element, decoded.Index(i), fmt.Sprintf("%s[%d]", key, i), logger); err != nil {
+				return err
+			}
+		}
+		v.Set(decoded)
+		return nil
+	case reflect.Pointer:
+		decoded := reflect.New(v.Type().Elem())
+		if err := decodeInto(raw, decoded.Elem(), key, logger); err != nil {
+			return err
+		}
+		v.Set(decoded)
+		return nil
+	case reflect.Int, reflect.Int64:
+		n, ok := jacksonInteger(raw)
+		if !ok || v.OverflowInt(n) {
+			return unreadableError{key}
+		}
+		v.SetInt(n)
+		return nil
+	default:
+		decoded := reflect.New(v.Type())
+		if json.Unmarshal(raw, decoded.Interface()) != nil {
+			return unreadableError{key}
+		}
+		v.Set(decoded.Elem())
+		return nil
+	}
+}
+
+// jsonKeys maps each key a struct's JSON has to its field.
+func jsonKeys(t reflect.Type) map[string]int {
 	keys := map[string]int{}
-	fields := reflect.TypeFor[Settings]()
-	for i := range fields.NumField() {
-		if name, _, _ := strings.Cut(fields.Field(i).Tag.Get("json"), ","); name != "" && name != "-" {
+	for i := range t.NumField() {
+		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "" && name != "-" {
 			keys[name] = i
 		}
 	}
 	return keys
-}()
+}
 
-// decodeField decodes raw into field, changing it only when the whole value decodes. It starts from
-// the field's current value, so a null leaves a number or a string as it was, as encoding/json does.
-func decodeField(raw json.RawMessage, field reflect.Value) bool {
-	decode := func(raw []byte) bool {
-		decoded := reflect.New(field.Type())
-		decoded.Elem().Set(field)
-		if json.Unmarshal(raw, decoded.Interface()) != nil {
-			return false
-		}
-		field.Set(decoded.Elem())
-		return true
+// within is the key name has inside the value at key.
+func within(key, name string) string {
+	if key == "" {
+		return name
 	}
-	if decode(raw) {
-		return true
+	return key + "." + name
+}
+
+// jacksonInteger reads a number setting's value as 0.1.x's Jackson does: a JSON number, cut toward
+// zero to a whole one when it has a fraction (its ACCEPT_FLOAT_AS_INT), or a whole number in quotes.
+func jacksonInteger(raw json.RawMessage) (int64, bool) {
+	var quoted string
+	if json.Unmarshal(raw, &quoted) == nil {
+		n, err := strconv.ParseInt(strings.TrimSpace(quoted), 10, 64)
+		return n, err == nil
 	}
-	// 0.1.x reads a whole number in quotes as that number, so a cap a hand edit quoted works there,
-	// and here it must not fall back to the 50 GB default.
-	var text string
-	if json.Unmarshal(raw, &text) != nil {
-		return false
+	var number json.Number
+	if json.Unmarshal(raw, &number) != nil {
+		return 0, false
 	}
-	text = strings.TrimSpace(text)
-	if _, err := strconv.ParseInt(text, 10, 64); err != nil {
-		return false
+	if n, err := number.Int64(); err == nil {
+		return n, true
 	}
-	return decode([]byte(text))
+	f, err := number.Float64()
+	if err != nil || f >= 1<<63 || f < -(1<<63) {
+		return 0, false
+	}
+	return int64(f), true
 }
 
 // backfill repairs what a legacy or hand-edited file can leave out or zero.

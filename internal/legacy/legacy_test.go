@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -259,13 +260,10 @@ func TestImportCopiesTheUsersChoicesAndNothingThatBelongsToEachApp(t *testing.T)
 	}
 }
 
-// 0.1.x reads its keys exactly, so the import must too: a hand-added "retentionCapGB" is a key 0.1.x
-// never read, and taken here it would have this app sweep to a cap 0.1.x never had. A value of the
-// wrong type costs only its own setting, not the import.
-func TestImportReadsThe01xSettingsAs01xReadsThem(t *testing.T) {
-	old := newOldInstall(t)
-	opts := old.options(t)
-	content, err := os.ReadFile(filepath.Join(old.dataDir, settingsFileName))
+// legacyFields returns 0.1.x's settings.json as fields, for a test to change.
+func (o *oldInstall) legacyFields(t *testing.T) map[string]any {
+	t.Helper()
+	content, err := os.ReadFile(filepath.Join(o.dataDir, settingsFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,41 +271,97 @@ func TestImportReadsThe01xSettingsAs01xReadsThem(t *testing.T) {
 	if err := json.Unmarshal(content, &fields); err != nil {
 		t.Fatal(err)
 	}
+	return fields
+}
+
+// 0.1.x reads its keys exactly, in its archive drives too, so the import must: a hand-added
+// "retentionCapGB" is a key 0.1.x never read, and taken here it would have this app sweep to a cap
+// 0.1.x never had. A number 0.1.x reads in quotes is read here too, so the archive drive it is in still
+// becomes read-only.
+func TestImportReadsThe01xSettingsAs01xReadsThem(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	fields := old.legacyFields(t)
 	fields["retentionCapGB"] = "40"
-	fields["clipPaddingSeconds"] = "twelve"
+	fields["storageLocations"] = []map[string]any{{"id": "a", "path": old.archiveDir, "capGb": "500", "PATH": `C:\`}}
 	old.writeSettings(t, fields)
 
-	if _, err := Import(ctx, opts); err != nil {
+	result, err := Import(ctx, opts)
+
+	if err != nil {
 		t.Fatal(err)
 	}
-
 	got := loadImportedSettings(t, opts)
 	if got.RetentionCapGB != 80 || got.Resolution != "2560x1440" || got.AccountID == nil {
 		t.Errorf("cap %d GB, resolution %q, account %v, want 0.1.x's 80 and the rest of its file", got.RetentionCapGB,
 			got.Resolution, got.AccountID)
 	}
-	if got.ClipPaddingSeconds != 8 {
-		t.Errorf("clip padding = %d, want this app's default for a value 0.1.x couldn't read either", got.ClipPaddingSeconds)
+	if !slices.Contains(result.ReadOnlyDirs, old.archiveDir) || slices.Contains(result.ReadOnlyDirs, `C:\`) {
+		t.Errorf("read-only folders = %v, want 0.1.x's archive drive and not the case variant's", result.ReadOnlyDirs)
+	}
+}
+
+// A value 0.1.x can't read either makes the whole file unreadable, as in 0.1.x. Dropping that
+// setting alone could drop an archive drive, which then would be neither read-only to this app nor
+// checked against its own folders, so the import refuses and names the key.
+func TestImportRefusesA01xSettingsFileWithAValueThatDoesntFit(t *testing.T) {
+	cases := map[string]func(fields map[string]any, old *oldInstall){
+		"clipPaddingSeconds": func(fields map[string]any, _ *oldInstall) { fields["clipPaddingSeconds"] = "twelve" },
+		"storageLocations[0].capGb": func(fields map[string]any, old *oldInstall) {
+			fields["storageLocations"] = []map[string]any{{"id": "a", "path": old.archiveDir, "capGb": "twelve"}}
+		},
+	}
+	for key, change := range cases {
+		t.Run(key, func(t *testing.T) {
+			old := newOldInstall(t)
+			opts := old.options(t)
+			fields := old.legacyFields(t)
+			change(fields, old)
+			old.writeSettings(t, fields)
+
+			_, err := Import(ctx, opts)
+
+			if err == nil || !strings.Contains(err.Error(), key) || strings.Contains(err.Error(), "twelve") {
+				t.Fatalf("err = %v, want a refusal that names %s and not its value", err, key)
+			}
+			if _, err := os.Stat(filepath.Join(opts.DataDir, databaseName)); err == nil {
+				t.Error("a refused import put a database in place")
+			}
+		})
 	}
 }
 
 // The merge-back reads which folders are this app's from its settings, as the app reads them. A key
 // that only differs from "videoDir" in case would otherwise send it to a folder the app never used,
-// and every recording it made would be left out of 0.1.x's library.
+// and every recording it made would be left out of 0.1.x's library. A file the app can't read sends
+// it to the backup, as it does the app.
 func TestTheMergeBackReadsThisAppsSettingsAsTheAppReadsThem(t *testing.T) {
-	dir := t.TempDir()
-	content := `{"videoDir": "D:\\Dota2RecGo", "VideoDir": "E:\\Elsewhere", "storageLocations": "not a list"}`
-	if err := os.WriteFile(filepath.Join(dir, settingsFileName), []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	cases := map[string]struct{ content, backup string }{
+		"a case variant": {`{"videoDir": "D:/Dota2RecGo", "VideoDir": "E:/Elsewhere"}`, ""},
+		"a value that doesn't fit": {`{"videoDir": "E:/Elsewhere", "storageLocations": "not a list"}`,
+			`{"videoDir": "D:/Dota2RecGo"}`},
 	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, settingsFileName), []byte(c.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if c.backup != "" {
+				if err := os.WriteFile(filepath.Join(dir, settingsFileName+".bak"), []byte(c.backup), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
 
-	own, err := readOwnSettings(dir, `C:\default`, quietLog())
+			own, err := readOwnSettings(dir, `C:\default`, quietLog())
 
-	if err != nil {
-		t.Fatal(err)
-	}
-	if own.VideoDir != `D:\Dota2RecGo` || len(own.StorageLocations) != 0 {
-		t.Errorf("video folder %q, archives %v, want the one the app records into", own.VideoDir, own.StorageLocations)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if own.VideoDir != "D:/Dota2RecGo" {
+				t.Errorf("video folder %q, want the one the app records into", own.VideoDir)
+			}
+		})
 	}
 }
 
