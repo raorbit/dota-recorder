@@ -22,9 +22,10 @@ import {
   retryEnrichment as apiRetryEnrichment,
   toStatus,
   StatusSocket,
-  type MatchDeleteOutcome,
   type MatchSummary,
   type Clip,
+  type ClipDeleteOutcome,
+  type DeleteFailure,
   type BucketCounts,
   type Status,
   type DiskWarning,
@@ -37,15 +38,21 @@ import {
   applyMatchesDeleted,
   applyMatchVideosDeleted,
   applyRecordingsDeleted,
+  applyRecordingsOutcome,
   applyClipDeleted,
   applyClipsDeleted,
-  type DeleteSlice,
+  idsListed,
+  matchDeleteDone,
 } from '../lib/library-delete';
 export type { Bucket } from './buckets';
 
 export type ResultFilter = 'all' | 'wins' | 'losses';
 
 type LoadState = 'idle' | 'loading' | 'ready' | 'error';
+
+// What a clip delete came to, for the player's strip: what the core said, or 'failed' when it refused
+// or didn't answer (the banner then says why).
+export type ClipDeleteResult = ClipDeleteOutcome | 'failed';
 
 const EMPTY_COUNTS: BucketCounts = {
   ranked: 0,
@@ -66,13 +73,30 @@ export interface LibraryState {
   readonly counts: BucketCounts;
   readonly status: Status | null;
   readonly loadState: LoadState;
+  // Recordings and clips this window has a delete request in flight for. The core answers one within
+  // about half a minute (it waits that long for its maintenance lock, then queues the delete), and the
+  // tables dim these rows ("Deleting…") and offer no second delete for them meanwhile. A row leaves
+  // its set when the request settles: done, queued (it moves to the queued set below), refused, or
+  // timed out.
+  readonly deletingMatchIds: ReadonlySet<number>;
+  readonly deletingClipIds: ReadonlySet<number>;
+  // Recordings and clips the core is still deleting: a delete it queued behind its maintenance lock (an
+  // archive pass holds it), done once that frees however long that takes and whether or not this
+  // window is still open, or one still running. The core lists them in its status, so a window opened
+  // later shows them too, and a request answered 'queued' adds its row until the next status does.
+  // Shown as being deleted, like the in-flight ones, until the core's match.deleted / clip.deleted
+  // frame says the delete is done (dropping or stubbing the row), or a status no longer lists it. A
+  // dropped socket leaves them as they are.
+  readonly queuedMatchIds: ReadonlySet<number>;
+  readonly queuedClipIds: ReadonlySet<number>;
   // The latest low-disk warning: pushed by the core's "error" frame (scope "disk") and seeded from
   // GET /status (storage.lowDisk) on mount/reconnect, or null when none is outstanding. Backs the
   // in-app banner only; the OS notification is the Electron main process's (it outlives the window).
   // Cleared via setDiskWarning(null) when the banner is dismissed.
   readonly diskWarning: DiskWarning | null;
   // Why the last recording or clip delete failed, or null. Backs the delete-failure banner; cleared
-  // when the banner is dismissed or another delete starts.
+  // when the banner is dismissed or another delete starts. A delete the core queued isn't a failure: it
+  // is done once the lock frees, or its delete.failed frame says why not.
   readonly deleteError: string | null;
   // Latest app-update snapshot pushed by the Electron main process (electron-updater), or null
   // outside Electron / before the first push. Drives the Settings update row + the Sidebar
@@ -113,14 +137,23 @@ export interface LibraryState {
   // survives as a videoless stub row (the clips need their parent); a clipless one drops entirely.
   // The four delete actions never reject: a failure lands in deleteError and reloads the list.
   readonly deleteMatch: (id: number) => Promise<void>;
-  // Bulk-delete several recordings at once (the table's multi-select). Deletes each server-side,
+  // Bulk-delete several recordings at once (the table's multi-select). Sends every delete at once,
   // then applies the same rule to all survivors and refreshes counts in one shot.
   readonly deleteMatches: (ids: readonly number[]) => Promise<void>;
-  // Permanently delete one clip (the Clips bucket's right-click delete).
-  readonly deleteClip: (id: number) => Promise<void>;
+  // Permanently delete one clip (the Clips bucket's right-click delete, and the player strip's). Says
+  // what it came to, so the player can tell a delete done from one the core queued or one that failed.
+  readonly deleteClip: (id: number) => Promise<ClipDeleteResult>;
   // Bulk-delete several clips at once (the Clips bucket's multi-select), mirroring deleteMatches:
-  // each deletes server-side, then one state update + one counts refresh for all of them.
+  // every delete at once, then one state update + one counts refresh for all of them.
   readonly deleteClips: (ids: readonly number[]) => Promise<void>;
+  // The core's word that a recording or clip delete is done (its match.deleted / clip.deleted frame),
+  // wherever it was asked for: drops (or, for a recording, possibly stubs) the row at once and takes
+  // it off the queued set. For a delete the core queued, nothing else says it is done.
+  readonly recordingDeleteDone: (id: number, outcome: 'deleted' | 'stubbed' | null) => void;
+  readonly clipDeleteDone: (id: number) => void;
+  // The core's word that a delete it queued failed (its delete.failed frame): the banner says so, the
+  // row is no longer marked, and a reload reconciles with what the core holds.
+  readonly queuedDeleteFailed: (failure: DeleteFailure) => void;
   readonly setDeleteError: (message: string | null) => void;
   readonly setDiskWarning: (warning: DiskWarning | null) => void;
   readonly setUpdate: (update: UpdateState | null) => void;
@@ -136,14 +169,72 @@ export interface LibraryState {
 // store state) so it never triggers a re-render.
 let loadToken = 0;
 
-// Whether a delete gave up on its timeout (the client names that error TimeoutError). It waits up to
-// that timeout for the core's maintenance lock, so one that ran out means the core held the lock (or
-// hung) the whole time, and the next delete in a bulk run would only wait as long behind it: the
-// bulk deletes stop there instead of stalling a timeout per row.
+// The frames that said a delete is over (match.deleted / clip.deleted, or delete.failed), numbered in
+// the order they came, by row. The core can be done with a delete it answered 'queued' before the
+// request that asked for it has settled (a bulk run settles all at once, and the lock may free at any
+// moment), its frame and its status already in: marking the row as queued then would leave it showing
+// "Deleting…" until the next status. A delete run counts the frames from when it starts, and a row
+// whose delete has been over since is not marked again. Module-scoped like loadToken.
+let finishSeq = 0;
+const matchFinishedAt = new Map<number, number>();
+const clipFinishedAt = new Map<number, number>();
+
+// The ids in `queued` whose delete was not over by a frame that came after `startedAt`.
+function stillQueued(
+  queued: ReadonlySet<number>,
+  finishedAt: ReadonlyMap<number, number>,
+  startedAt: number,
+): number[] {
+  return [...queued].filter((id) => (finishedAt.get(id) ?? -1) <= startedAt);
+}
+
+// One of the deleting* or queued* sets, `from`, with `ids` added or taken out. Always a new set, never
+// `from` changed in place, so a table reading it re-renders.
+function withIds(from: ReadonlySet<number>, ids: Iterable<number>): ReadonlySet<number> {
+  const next = new Set(from);
+  for (const id of ids) next.add(id);
+  return next;
+}
+
+function withoutIds(from: ReadonlySet<number>, ids: Iterable<number>): ReadonlySet<number> {
+  const next = new Set(from);
+  for (const id of ids) next.delete(id);
+  return next;
+}
+
+// Whether a delete gave up on its timeout (the client names that error TimeoutError). The core
+// answers a delete within about half a minute even while its maintenance lock is held, so one that ran
+// out means the core hung. That is reported like a refusal, but the core may still have the delete,
+// so the row stays marked for as long as the core's status lists it.
 function isRequestTimeout(err: unknown): boolean {
   return (
     typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'TimeoutError'
   );
+}
+
+// The queued sets a status gives: the core's own list of the deletes it has and hasn't finished (none
+// from an older core). A set stays as it is when the list matches it, so the status every five seconds
+// re-renders nothing.
+function queuedFromStatus(
+  s: Pick<LibraryState, 'queuedMatchIds' | 'queuedClipIds'>,
+  status: Status,
+): Pick<LibraryState, 'queuedMatchIds' | 'queuedClipIds'> {
+  const deletes = status.snapshot.deletes;
+  return {
+    queuedMatchIds: idsListed(s.queuedMatchIds, deletes?.matchIds ?? []),
+    queuedClipIds: idsListed(s.queuedClipIds, deletes?.clipIds ?? []),
+  };
+}
+
+// The delete-failure banner's message for a delete of `total` recordings or clips that failed with
+// `errors`, as state to merge into the update that ends the delete: none when nothing failed.
+function failureReport(
+  kind: 'recording' | 'clip',
+  errors: readonly unknown[],
+  total: number,
+): { readonly deleteError?: string } {
+  if (errors.length === 0) return {};
+  return { deleteError: deleteFailureMessage(kind, errors.length, total, errors[0]) };
 }
 
 export const useLibraryStore = create<LibraryState>((set, get) => {
@@ -158,12 +249,130 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     if (get().loadState === 'loading') set({ loadState: 'ready' });
   };
 
-  // A delete that failed: say why in the banner, and reload in the background so the list shows what
-  // the core actually holds rather than what this window last believed. Silent, so an open player
-  // isn't torn down by the spinner. The reload refreshes the counts too.
-  const reportDeleteFailure = (message: string): void => {
-    set({ deleteError: message });
-    void get().load({ silent: true });
+  // Sends every recording's delete at once, so each reaches the core even if this window closes
+  // before the answers come; the core makes at most one of them wait for its maintenance lock and
+  // queues the rest straight away. One that fails doesn't stop the others. What they did lands in ONE
+  // update with one counts refresh. Pessimistic: each row is mirrored only once the SERVER said which
+  // branch it took (it decides stub-vs-delete from the clip table under its maintenance lock; our own
+  // clips list can lag it by the ~200ms clip.created reload window, so guessing locally can drop a row
+  // the server stubbed). Only a missing outcome (older core) falls back to the local guess, and a
+  // delete the core queued is mirrored once its match.deleted frame says what it did. Every row is in
+  // deletingMatchIds from the start until the whole run is done, and one the core queued is then in
+  // queuedMatchIds. A failure is said in the banner (and reconciled with a silent reload, so the list
+  // shows what the core actually holds rather than what this window last believed). Returns the
+  // failures.
+  const runMatchDeletes = async (ids: readonly number[]): Promise<readonly unknown[]> => {
+    set((s) => ({ deletingMatchIds: withIds(s.deletingMatchIds, ids), deleteError: null }));
+    const startedAt = finishSeq;
+    const removed = new Set<number>();
+    const stubbed = new Set<number>();
+    const unknown = new Set<number>(); // no outcome in the response (older core) -> local guess
+    const queued = new Set<number>();
+    const refused = new Set<number>();
+    const errors: unknown[] = [];
+    const answers = await Promise.allSettled(ids.map((id) => apiDeleteMatch(id)));
+    answers.forEach((answer, i) => {
+      const id = ids[i];
+      if (answer.status === 'rejected') {
+        errors.push(answer.reason);
+        if (!isRequestTimeout(answer.reason)) refused.add(id);
+        return;
+      }
+      const outcome = answer.value;
+      (outcome === 'deleted'
+        ? removed
+        : outcome === 'stubbed'
+          ? stubbed
+          : outcome === 'queued'
+            ? queued
+            : unknown
+      ).add(id);
+    });
+    const done = new Set([...removed, ...stubbed, ...unknown]);
+    // A coalesced match.* frame fires load() every ~200ms, so a load() that fetched the list BEFORE
+    // these deletes committed server-side may still be in flight; invalidate it so it can't resurrect
+    // a just-deleted row (and so it doesn't leave the table wedged on the spinner).
+    if (done.size > 0) invalidatePendingLoad();
+    set((s) => ({
+      ...(done.size > 0
+        ? applyRecordingsDeleted(
+            applyMatchesDeleted(applyMatchVideosDeleted(s, stubbed), removed),
+            unknown,
+          )
+        : {}),
+      deletingMatchIds: withoutIds(s.deletingMatchIds, ids),
+      // Done or refused, the core no longer has the delete; queued, it does until its frame (unless
+      // that came already). One that timed out is left to the core's status, which lists it for as
+      // long as the core still has it.
+      queuedMatchIds: withIds(
+        withoutIds(s.queuedMatchIds, [...done, ...refused]),
+        stillQueued(queued, matchFinishedAt, startedAt),
+      ),
+      ...failureReport('recording', errors, ids.length),
+    }));
+    // Reconcile a failed or timed-out delete with the server's list: one that did land must not leave
+    // its row listed. Started only after invalidatePendingLoad above, which would drop it as stale. It
+    // refreshes the counts too.
+    if (errors.length > 0) {
+      void get().load({ silent: true });
+    } else if (done.size > 0) {
+      try {
+        set({ counts: await fetchBucketCounts() });
+      } catch {
+        /* leave the stale badge; the next load() reconciles */
+      }
+    }
+    return errors;
+  };
+
+  // The clip twin of runMatchDeletes: a clip delete that is done drops the row (clearing a clip
+  // auto-play that pointed at it). Returns the failures and the clips the core queued.
+  const runClipDeletes = async (
+    ids: readonly number[],
+  ): Promise<{ readonly errors: readonly unknown[]; readonly queued: ReadonlySet<number> }> => {
+    set((s) => ({ deletingClipIds: withIds(s.deletingClipIds, ids), deleteError: null }));
+    const startedAt = finishSeq;
+    const removed = new Set<number>();
+    const queued = new Set<number>();
+    const refused = new Set<number>();
+    const errors: unknown[] = [];
+    const answers = await Promise.allSettled(ids.map((id) => apiDeleteClip(id)));
+    answers.forEach((answer, i) => {
+      const id = ids[i];
+      if (answer.status === 'rejected') {
+        errors.push(answer.reason);
+        if (!isRequestTimeout(answer.reason)) refused.add(id);
+        return;
+      }
+      (answer.value === 'queued' ? queued : removed).add(id);
+    });
+    if (removed.size > 0) invalidatePendingLoad();
+    set((s) => ({
+      ...(removed.size > 0 ? applyClipsDeleted(s, removed) : {}),
+      deletingClipIds: withoutIds(s.deletingClipIds, ids),
+      queuedClipIds: withIds(
+        withoutIds(s.queuedClipIds, [...removed, ...refused]),
+        stillQueued(queued, clipFinishedAt, startedAt),
+      ),
+      ...failureReport('clip', errors, ids.length),
+    }));
+    if (errors.length > 0) {
+      void get().load({ silent: true });
+    } else if (removed.size > 0) {
+      try {
+        set({ counts: await fetchBucketCounts() });
+      } catch {
+        /* leave the stale badge; the next load() reconciles */
+      }
+    }
+    return { errors, queued };
+  };
+
+  // A load() in flight may have fetched the list before a delete the core just announced as done;
+  // keep it from bringing the row back (the frame's own reload follows). Not the first load, though:
+  // dropping that one would show an empty library until the reload lands.
+  const invalidateLoadForFrame = (): void => {
+    if (get().loadState !== 'loading') invalidatePendingLoad();
   };
 
   return {
@@ -172,6 +381,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     counts: EMPTY_COUNTS,
     status: null,
     loadState: 'idle',
+    deletingMatchIds: new Set<number>(),
+    deletingClipIds: new Set<number>(),
+    queuedMatchIds: new Set<number>(),
+    queuedClipIds: new Set<number>(),
     diskWarning: null,
     deleteError: null,
     update: null,
@@ -198,7 +411,10 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
         selectedClipId: clip.id,
         clipPlayToken: s.clipPlayToken + 1,
       })),
-    setStatus: (status) => set({ status }),
+    // A status (a frame, or GET /status) also says which deletes the core still has; a dropped socket
+    // (null) leaves the queued sets as they are, since the core most likely still has those.
+    setStatus: (status) =>
+      set((s) => (status === null ? { status } : { status, ...queuedFromStatus(s, status) })),
     setDeleteError: (deleteError) => set({ deleteError }),
     setDiskWarning: (diskWarning) => set({ diskWarning }),
     setUpdate: (update) => set({ update }),
@@ -255,143 +471,60 @@ export const useLibraryStore = create<LibraryState>((set, get) => {
     },
 
     // Delete a recording (never its clips — the server leaves a videoless stub row when clips
-    // exist, else drops the row). Pessimistic: delete server-side FIRST, then mirror the branch the
-    // SERVER reports it took (its decision is made from the clip table under its maintenance lock;
-    // our own clips list can lag it by the ~200ms clip.created reload window, so guessing locally can
-    // drop a row the server stubbed). Only a missing outcome (older core) falls back to the local
-    // guess. A failure is reported here (banner + reload) rather than rethrown.
+    // exist, else drops the row). See runMatchDeletes. A failure is reported there (banner + reload)
+    // rather than rethrown.
     deleteMatch: async (id) => {
-      set({ deleteError: null });
-      let outcome: MatchDeleteOutcome | null;
-      try {
-        outcome = await apiDeleteMatch(id);
-      } catch (err) {
-        reportDeleteFailure(deleteFailureMessage('recording', 1, 1, err));
-        return;
-      }
-      // A coalesced match.* frame fires load() every ~200ms, so a load() that fetched the list BEFORE
-      // this delete committed server-side may still be in flight; invalidate it so it can't resurrect
-      // the just-deleted row (and so it doesn't leave the table wedged on the spinner).
-      invalidatePendingLoad();
-      const deleted = new Set([id]);
-      set((s) =>
-        outcome === 'stubbed'
-          ? applyMatchVideosDeleted(s, deleted)
-          : outcome === 'deleted'
-            ? applyMatchesDeleted(s, deleted)
-            : applyRecordingsDeleted(s, deleted),
-      );
-      try {
-        set({ counts: await fetchBucketCounts() });
-      } catch {
-        /* leave the stale badge; the next load() reconciles */
-      }
+      await runMatchDeletes([id]);
     },
 
-    // Bulk-delete (table multi-select). Deletes each server-side first — sequentially, bounded by the
-    // small selection size — then applies the server-reported branches for all survivors in ONE state
-    // update and refreshes counts once (rather than the per-row count fetch deleteMatch does). A
-    // single failed delete is skipped so the rest still go, then reported once (banner + reload). A
-    // delete that timed out stops the rest, which count as not deleted (see isRequestTimeout).
+    // Bulk-delete (table multi-select): every delete at once, past any that fails. See
+    // runMatchDeletes.
     deleteMatches: async (ids) => {
-      set({ deleteError: null });
-      const removed = new Set<number>();
-      const stubbed = new Set<number>();
-      const unknown = new Set<number>(); // no outcome in the response (older core) -> local guess
-      let failed = 0;
-      let firstFailure: unknown = null;
-      for (const [index, id] of ids.entries()) {
-        try {
-          const outcome = await apiDeleteMatch(id);
-          (outcome === 'deleted' ? removed : outcome === 'stubbed' ? stubbed : unknown).add(id);
-        } catch (err) {
-          if (failed === 0) firstFailure = err;
-          if (isRequestTimeout(err)) {
-            failed += ids.length - index;
-            break;
-          }
-          failed++;
-        }
-      }
-      const succeeded = removed.size + stubbed.size + unknown.size;
-      if (succeeded > 0) {
-        invalidatePendingLoad();
-        set((s) => {
-          let next: DeleteSlice = applyMatchVideosDeleted(s, stubbed);
-          next = applyMatchesDeleted(next, removed);
-          return applyRecordingsDeleted(next, unknown);
-        });
-      }
-      if (failed > 0) {
-        reportDeleteFailure(deleteFailureMessage('recording', failed, ids.length, firstFailure));
-        return;
-      }
-      if (succeeded === 0) return;
-      try {
-        set({ counts: await fetchBucketCounts() });
-      } catch {
-        /* leave the stale badge; the next load() reconciles */
-      }
+      await runMatchDeletes(ids);
     },
 
-    // Permanently delete one clip (the Clips bucket's right-click delete). Pessimistic like
-    // deleteMatch: server-side first, then drop the row locally (clearing a clip auto-play that
-    // pointed at it) and refresh the Clips badge. The player's own strip follows the clip.deleted
-    // frame the core publishes. A failure is reported here (banner + reload) rather than rethrown.
+    // Permanently delete one clip (the Clips bucket's right-click delete, and the player strip's), as
+    // deleteMatch does a recording, and say what it came to.
     deleteClip: async (id) => {
-      set({ deleteError: null });
-      try {
-        await apiDeleteClip(id);
-      } catch (err) {
-        reportDeleteFailure(deleteFailureMessage('clip', 1, 1, err));
-        return;
-      }
-      invalidatePendingLoad();
-      set((s) => applyClipDeleted(s, id));
-      try {
-        set({ counts: await fetchBucketCounts() });
-      } catch {
-        /* leave the stale badge; the next load() reconciles */
-      }
+      const { errors, queued } = await runClipDeletes([id]);
+      if (errors.length > 0) return 'failed';
+      return queued.has(id) ? 'queued' : 'deleted';
     },
 
-    // Bulk clip delete (the Clips bucket's multi-select). Mirrors deleteMatches: each delete runs
-    // server-side first — sequentially, bounded by the small selection size — then all removals land
-    // in ONE state update with a single counts refresh. A failed delete is skipped so the rest still
-    // go, then reported once (banner + reload); one that timed out stops the rest, as in
-    // deleteMatches.
+    // Bulk clip delete (the Clips bucket's multi-select), as deleteMatches.
     deleteClips: async (ids) => {
-      set({ deleteError: null });
-      const removed = new Set<number>();
-      let failed = 0;
-      let firstFailure: unknown = null;
-      for (const [index, id] of ids.entries()) {
-        try {
-          await apiDeleteClip(id);
-          removed.add(id);
-        } catch (err) {
-          if (failed === 0) firstFailure = err;
-          if (isRequestTimeout(err)) {
-            failed += ids.length - index;
-            break;
-          }
-          failed++;
-        }
-      }
-      if (removed.size > 0) {
-        invalidatePendingLoad();
-        set((s) => applyClipsDeleted(s, removed));
-      }
-      if (failed > 0) {
-        reportDeleteFailure(deleteFailureMessage('clip', failed, ids.length, firstFailure));
-        return;
-      }
-      if (removed.size === 0) return;
-      try {
-        set({ counts: await fetchBucketCounts() });
-      } catch {
-        /* leave the stale badge; the next load() reconciles */
-      }
+      await runClipDeletes(ids);
+    },
+
+    recordingDeleteDone: (id, outcome) => {
+      const done = new Set([id]);
+      matchFinishedAt.set(id, ++finishSeq);
+      invalidateLoadForFrame();
+      set((s) => ({
+        ...applyRecordingsOutcome(s, done, outcome),
+        queuedMatchIds: withoutIds(s.queuedMatchIds, done),
+      }));
+    },
+
+    clipDeleteDone: (id) => {
+      clipFinishedAt.set(id, ++finishSeq);
+      invalidateLoadForFrame();
+      set((s) => ({
+        ...applyClipDeleted(s, id),
+        queuedClipIds: withoutIds(s.queuedClipIds, [id]),
+      }));
+    },
+
+    queuedDeleteFailed: (failure) => {
+      const recording = failure.kind === 'match';
+      (recording ? matchFinishedAt : clipFinishedAt).set(failure.id, ++finishSeq);
+      set((s) => ({
+        deleteError: deleteFailureMessage(recording ? 'recording' : 'clip', 1, 1, failure.message),
+        ...(recording
+          ? { queuedMatchIds: withoutIds(s.queuedMatchIds, [failure.id]) }
+          : { queuedClipIds: withoutIds(s.queuedClipIds, [failure.id]) }),
+      }));
+      void get().load({ silent: true });
     },
 
     load: async (opts) => {
@@ -489,6 +622,13 @@ export function startLibrary(): () => void {
     useLibraryStore.getState().setDiskWarning(warning);
   });
 
+  // A delete the core queued and then could not do: no request is left to say so, so its frame does,
+  // in the same delete-failure banner. The core keeps one no window got for the next to connect, so a
+  // window opened after the failure (one closed to the tray meanwhile) hears of it too.
+  const offDeleteFailed = socket.onDeleteFailed((failure) => {
+    useLibraryStore.getState().queuedDeleteFailed(failure);
+  });
+
   // Beyond `status` frames, the socket forwards library-mutating events (match.recorded /
   // match.enriched / match.enrichFailed / match.deleted AND retention.swept) via onEvent. Any of them
   // re-loads the list + counts so an enriched row jumps Unsorted -> its real bucket, a swept or
@@ -513,15 +653,24 @@ export function startLibrary(): () => void {
       void useLibraryStore.getState().load({ silent: true });
     }, 200);
   };
-  const off = subscribeToMatchEvents(socket, scheduleReload);
+  // A match.deleted frame also drops (or stubs) its row at once, before that reload: for a delete the
+  // core queued it is the only word the delete is done, and the row would otherwise sit there, no
+  // longer marked as being deleted, until the reload landed.
+  const off = subscribeToMatchEvents(socket, (evt) => {
+    const done = matchDeleteDone(evt);
+    if (done !== null) useLibraryStore.getState().recordingDeleteDone(done.id, done.outcome);
+    scheduleReload();
+  });
 
   // Clip lifecycle frames mutate the library too: a new/finished clip changes the
   // Clips bucket list + count. Subscribe to ALL matches (key 0) and reuse the same
   // coalesced reload — load() now refetches clips + counts alongside the match list.
   // clip.progress fires often during generation; only created/ready change membership,
-  // so skip progress to avoid a reload per percent tick.
+  // so skip progress to avoid a reload per percent tick. A clip.deleted drops its row at once too,
+  // as a match.deleted does.
   const offClips = socket.onClipEvent(0, (evt) => {
     if (evt.type === 'clip.progress') return;
+    if (evt.type === 'clip.deleted') useLibraryStore.getState().clipDeleteDone(evt.payload.clipId);
     scheduleReload();
   });
 
@@ -531,6 +680,7 @@ export function startLibrary(): () => void {
     offStatus();
     offConn();
     offDisk();
+    offDeleteFailed();
     off();
     offClips();
     offUpdate?.();
@@ -545,6 +695,9 @@ export function startLibrary(): () => void {
 // counts. A newly-enriched row thus leaves Unsorted for its real bucket and the
 // badge counts update in one shot. load() replaces (not increments) state, so
 // duplicate frames for the same id are naturally idempotent — no double-counting.
-function subscribeToMatchEvents(socket: StatusSocket, onMatchEvent: () => void): () => void {
-  return socket.onEvent(() => onMatchEvent());
+function subscribeToMatchEvents(
+  socket: StatusSocket,
+  onMatchEvent: (evt: { readonly type: string; readonly payload: unknown }) => void,
+): () => void {
+  return socket.onEvent((evt) => onMatchEvent(evt));
 }

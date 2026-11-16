@@ -6,7 +6,6 @@ import {
   fetchPauses,
   fetchClips,
   createClip,
-  deleteClip,
   setClipStarred,
   clipStreamUrl,
   clipThumbUrl,
@@ -16,7 +15,6 @@ import {
 import { bucketLabelOf } from '../store/buckets';
 import { heroDisplayName } from '../data/heroes';
 import { clipLabel } from '../lib/clip-format';
-import { deleteFailureMessage } from '../lib/delete-labels';
 import { markerSeekTarget, shouldShowVodOverlay } from '../lib/marker-overlay';
 import { SPACE_OWNING_TARGETS, shouldSpaceTogglePlayback } from '../lib/playback-hotkeys';
 import {
@@ -171,10 +169,13 @@ export function VideoPlayer({
   // resurrect the just-mutated state. The matchId `cancelled` guard still handles selection changes.
   const clipFetchTokenRef = useRef(0);
 
-  // Refresh the library list/counts after a clip delete so the "Clips" bucket + badge stay in sync
-  // immediately (the clip.deleted frame also lands, but the local reload is instant).
+  // Refresh the library list/counts after a clip star toggle so the "Clips" bucket shows it at once
+  // (the local reload doesn't wait for any frame).
   const reloadLibrary = useLibraryStore((s) => s.load);
-  const setDeleteError = useLibraryStore((s) => s.setDeleteError);
+  // A strip clip delete goes through the library store, like the Clips bucket's: the store reports a
+  // failure in the banner, and drops the clip from the Clips bucket and its badge when the delete
+  // lands.
+  const deleteClip = useLibraryStore((s) => s.deleteClip);
 
   const matchId = match?.id ?? null;
 
@@ -645,31 +646,23 @@ export function VideoPlayer({
   // through the right-click menu's armed confirm. If the deleted clip was playing, fall
   // back to the full VOD.
   async function onDeleteClip(clip: Clip): Promise<void> {
-    setDeleteError(null); // as the store's deletes do: the banner speaks for the latest attempt
-    try {
-      await deleteClip(clip.id);
-      if (activeClipId === clip.id) {
-        setActiveClipId(null);
-        // Same transient as playFullVod: null the clip's media duration so the parent-VOD overlay
-        // stays hidden until the reloaded VOD reports its real duration, rather than positioning
-        // markers against the deleted clip's duration for the render(s) before metadata loads.
-        setMediaDurationS(null);
-      }
-      // Bump so an in-flight clip fetch (e.g. a clip.* refresh issued before this delete) can't
-      // resolve afterward and resurrect the just-deleted clip with pre-delete data.
-      clipFetchTokenRef.current++;
-      setClips((prev) => prev.filter((c) => c.id !== clip.id));
-      // The strip above is player-local; refresh the store so the library "Clips" bucket list and the
-      // sidebar badge drop the deleted clip immediately (the core also publishes a clip.deleted frame,
-      // which the store follows too, but this local reload doesn't wait for the round-trip). Silent,
-      // so the library's rows stay on screen meanwhile.
-      void reloadLibrary({ silent: true });
-    } catch (err) {
-      // Leave the row, which the core still has, and say why in the delete-failure banner. The silent
-      // reload refreshes the Clips bucket in case the clip went some other way meanwhile.
-      setDeleteError(deleteFailureMessage('clip', 1, 1, err));
-      void reloadLibrary({ silent: true });
+    const result = await deleteClip(clip.id);
+    // Queued in the core behind its maintenance lock: the row stays until the core does the delete,
+    // and its clip.deleted frame then leaves the clip and refreshes the strip (the clip socket above),
+    // as for a delete asked for from the Clips bucket. Failed: the row stays for a retry, and the
+    // banner says why.
+    if (result !== 'deleted') return;
+    if (activeClipId === clip.id) {
+      setActiveClipId(null);
+      // Same transient as playFullVod: null the clip's media duration so the parent-VOD overlay
+      // stays hidden until the reloaded VOD reports its real duration, rather than positioning
+      // markers against the deleted clip's duration for the render(s) before metadata loads.
+      setMediaDurationS(null);
     }
+    // Bump so an in-flight clip fetch (e.g. a clip.* refresh issued before this delete) can't
+    // resolve afterward and resurrect the just-deleted clip with pre-delete data.
+    clipFetchTokenRef.current++;
+    setClips((prev) => prev.filter((c) => c.id !== clip.id));
   }
 
   // Star/unstar a clip: a starred clip is exempt from the retention sweep. Optimistic flip with revert
@@ -1096,7 +1089,7 @@ export function VideoPlayer({
             role="menuitem"
             onClick={() => {
               if (clipMenuDeleteArmed) {
-                // onDeleteClip reports its own failure (the banner; the strip row stays for a retry).
+                // The store reports a failure (the banner; the strip row stays for a retry).
                 void onDeleteClip(clipMenu.clip);
                 closeClipMenu();
               } else {
