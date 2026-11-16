@@ -281,8 +281,10 @@ func (c *Core) Status() bridge.StatusSnapshot {
 	return c.status.Snapshot()
 }
 
-// Shutdown stops OBS, then everything else. A recording still running is left to the journal, and the
-// next launch finalizes it. Stop the listeners first, so no frame arrives at a closing database.
+// Shutdown stops the background loops and waits a moment for them, gives the deletes still queued a
+// little time to run while the database is open, then ends OBS, and closes the job object and the database last.
+// A recording still running is left to the journal, and the next launch finalizes it. Stop the
+// listeners first, so no frame arrives at a closing database.
 func (c *Core) Shutdown() {
 	c.cancel()
 	// A WebSocket outlives its listener, and its window would otherwise wait on a dead recorder.
