@@ -211,7 +211,10 @@ releases the row and its orphan scan puts the copy's row back on the file instea
 release once that file exists, so it runs once whichever app boots first. It waits for a later boot
 only while a recording that crashed with no file is still in the journal and the video folder had no
 floor when the boot began, since linking that recording may reach back past where the folder's floor
-will be.
+will be. That wait has no bound (a video folder on a drive that mounts after sign-in can't be read at
+any boot), so until the release has run in a process, recovery holds the rows it would look at, and
+the sweeper and the archiver neither delete nor move them. They still count against the caps, as
+starred rows do.
 
 ## What the window can't do for itself
 

@@ -341,8 +341,11 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      or archiver can treat such a row, maybe the user's own OBS recording, as one of its own. The
      one exception: if that launch finds a recording that crashed with no file still in the
      journal and the video folder has no floor yet, the release waits for the launch that recovers
-     it. The Go app also keeps a few rows 0.1.x would release: one whose file may be the only whole
-     original of an archived copy that is cut short or can't be read;
+     it. That launch may never come (a video folder on a drive that mounts after sign-in can't be
+     read at any launch), so while the release waits, the sweeper and the archiver leave those rows
+     alone: they neither delete nor move them, though the rows still count against the caps, as
+     starred ones do. The Go app also keeps a few rows 0.1.x would release: one whose file may be
+     the only whole original of an archived copy that is cut short or can't be read;
    - 0.1.x's journal may hold a recording that was live when it was last killed: crash recovery
      handles that already, and it is the same code path as any crash.
 6. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
