@@ -88,6 +88,8 @@ beforeEach(() => {
     queuedClipIds: new Set<number>(),
     diskWarning: null,
     deleteError: null,
+    selectedMatchId: null,
+    selectedClipId: null,
   });
   fetchMock = vi.fn(answerAsCore);
   vi.stubGlobal('fetch', fetchMock);
@@ -348,13 +350,19 @@ interface CoreLibrary {
 // the delete, which a test plays by dropping the row from its CoreLibrary and sending the frame.
 const QUEUED = Symbol('queued');
 
+// A DELETE the core queues only after waiting its half minute for the maintenance lock: answered
+// QUEUED once the test releases it (see heldQueue).
+interface HeldQueue {
+  readonly queuedOnRelease: Promise<void>;
+}
+
 // Stubs fetch with a core holding `core`. A DELETE drops its row there first, as the core does once
 // it has its maintenance lock, and is then answered with whatever `answer` returns for its URL; one
-// answered QUEUED drops nothing yet and gets the core's 202. Returns the URLs of the DELETEs sent, in
-// order.
+// answered QUEUED (at once, or held) drops nothing yet and gets the core's 202. Returns the URLs of
+// the DELETEs sent, in order.
 function serveLibrary(
   core: CoreLibrary,
-  answer: (url: string) => Promise<unknown> | typeof QUEUED,
+  answer: (url: string) => Promise<unknown> | typeof QUEUED | HeldQueue,
 ): string[] {
   const deletes: string[] = [];
   fetchMock.mockImplementation((url: unknown, init?: { method?: string }) => {
@@ -362,13 +370,9 @@ function serveLibrary(
     if (init?.method === 'DELETE') {
       deletes.push(u);
       const answered = answer(u);
-      if (answered === QUEUED) {
-        return Promise.resolve({
-          ok: true,
-          status: 202,
-          json: async () => ({ outcome: 'queued' }),
-        });
-      }
+      const queued = { ok: true, status: 202, json: async () => ({ outcome: 'queued' }) };
+      if (answered === QUEUED) return Promise.resolve(queued);
+      if ('queuedOnRelease' in answered) return answered.queuedOnRelease.then(() => queued);
       core.matches = core.matches.filter((m) => !u.endsWith(`/matches/${m.id}`));
       core.clips = core.clips.filter((c) => !u.endsWith(`/clips/${c.id}`));
       return answered;
@@ -403,6 +407,14 @@ function heldDelete(): { answer: Promise<unknown>; release: () => void } {
   let release!: () => void;
   const answer = new Promise<void>((resolve) => (release = resolve)).then(deleted);
   return { answer, release };
+}
+
+// A DELETE the core waits on for its maintenance lock and then queues, answered when the test releases
+// it. Its row stays in the core's list meanwhile.
+function heldQueue(): { answer: HeldQueue; release: () => void } {
+  let release!: () => void;
+  const queuedOnRelease = new Promise<void>((resolve) => (release = resolve));
+  return { answer: { queuedOnRelease }, release };
 }
 
 const matchIds = (): number[] => useLibraryStore.getState().matches.map((m) => m.id);
@@ -720,7 +732,7 @@ describe('a delete the core queues', () => {
     teardown();
   });
 
-  it('marks every row of a bulk delete as deleting until the whole run is done', async () => {
+  it('drops each row of a bulk delete as its answer comes', async () => {
     const held = heldDelete();
     serveLibrary({ matches: [{ id: 7 }, { id: 8 }, { id: 9 }], clips: [] }, (url) =>
       url.endsWith('/matches/8') ? held.answer : deleted(),
@@ -730,14 +742,135 @@ describe('a delete the core queues', () => {
 
     const run = useLibraryStore.getState().deleteMatches([7, 8]);
     await flush();
-    // 7 is done and 8 still waits: both stay marked until the run lands in one update.
-    expect(deletingMatches()).toEqual([7, 8]);
-    expect(matchIds()).toEqual([7, 8, 9]);
+    // 7 is done and goes at once; 8 still waits on the core's lock and stays marked.
+    expect(deletingMatches()).toEqual([8]);
+    expect(matchIds()).toEqual([8, 9]);
 
     held.release();
     await run;
     expect(deletingMatches()).toEqual([]);
     expect(matchIds()).toEqual([9]);
+    teardown();
+  });
+
+  it('leaves a recording made since alone when the rest of a bulk delete is answered', async () => {
+    // 8, the newest, is deleted at once and its frame drops it. 7 waits half a minute for the core's
+    // lock, and meanwhile a new recording takes id 8 and is opened in the player.
+    const held = heldQueue();
+    const core: CoreLibrary = { matches: [{ id: 8 }, { id: 7 }], clips: [] };
+    serveLibrary(core, (url) => (url.endsWith('/matches/7') ? held.answer : deleted()));
+    const teardown = startLibrary();
+    await flush();
+    const ws = FakeWebSocket.instances[0];
+
+    const run = useLibraryStore.getState().deleteMatches([8, 7]);
+    await flush();
+    ws.emitMessage({ type: 'match.deleted', payload: { id: 8, outcome: 'deleted' } });
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+    expect(matchIds()).toEqual([7]);
+
+    core.matches = [{ id: 8, videoPath: 'C:/vods/new-8.mp4' }, ...core.matches];
+    ws.emitMessage({ type: 'match.recorded', payload: { id: 8 } });
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+    useLibraryStore.getState().selectMatch(8);
+
+    held.release();
+    await run;
+    await flush();
+
+    // The new 8 stays listed, with its video, and open in the player.
+    expect(useLibraryStore.getState().matches).toEqual([
+      expect.objectContaining({ id: 8, videoPath: 'C:/vods/new-8.mp4' }),
+      expect.objectContaining({ id: 7 }),
+    ]);
+    expect(useLibraryStore.getState().selectedMatchId).toBe(8);
+    expect(deletingMatches()).toEqual([]);
+    expect(queuedMatches()).toEqual([7]);
+    teardown();
+  });
+
+  it('leaves a clip cut since alone when the rest of a bulk delete is answered', async () => {
+    // As above for clips: 5 is deleted at once, 4 waits for the lock, and meanwhile an auto clip (a
+    // rampage) takes id 5 and is played.
+    const held = heldQueue();
+    const core: CoreLibrary = {
+      matches: [{ id: 1 }],
+      clips: [5, 4].map((id) => ({ id, parentMatchId: 1 })),
+    };
+    serveLibrary(core, (url) => (url.endsWith('/clips/4') ? held.answer : deleted()));
+    const teardown = startLibrary();
+    await flush();
+    const ws = FakeWebSocket.instances[0];
+
+    const run = useLibraryStore.getState().deleteClips([5, 4]);
+    await flush();
+    ws.emitMessage({ type: 'clip.deleted', payload: { clipId: 5, parentMatchId: 1 } });
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+    expect(clipIds()).toEqual([4]);
+
+    const cut = { id: 5, parentMatchId: 1 };
+    core.clips = [cut, ...core.clips];
+    ws.emitMessage({ type: 'clip.created', payload: cut });
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+    useLibraryStore.getState().selectClip(useLibraryStore.getState().clips[0]);
+
+    held.release();
+    await run;
+    await flush();
+
+    expect(clipIds()).toEqual([5, 4]);
+    expect(useLibraryStore.getState().selectedClipId).toBe(5);
+    expect(deletingClips()).toEqual([]);
+    expect(queuedClips()).toEqual([4]);
+    teardown();
+  });
+
+  it('leaves a row made since alone when a delete is answered only after its frame', async () => {
+    // The core did recording 8's and clip 5's deletes and sent their frames, but their answers are
+    // read here only once a new recording and a new clip have taken those ids.
+    const heldRecording = heldDelete();
+    const heldClip = heldDelete();
+    const core: CoreLibrary = {
+      matches: [{ id: 8 }, { id: 1 }],
+      clips: [{ id: 5, parentMatchId: 1 }],
+    };
+    serveLibrary(core, (url) =>
+      url.endsWith('/matches/8') ? heldRecording.answer : heldClip.answer,
+    );
+    const teardown = startLibrary();
+    await flush();
+    const ws = FakeWebSocket.instances[0];
+
+    const recording = useLibraryStore.getState().deleteMatch(8);
+    const clip = useLibraryStore.getState().deleteClip(5);
+    await flush();
+    ws.emitMessage({ type: 'match.deleted', payload: { id: 8, outcome: 'deleted' } });
+    ws.emitMessage({ type: 'clip.deleted', payload: { clipId: 5, parentMatchId: 1 } });
+    expect(matchIds()).toEqual([1]);
+    expect(clipIds()).toEqual([]);
+
+    core.matches = [{ id: 8 }, { id: 1 }];
+    core.clips = [{ id: 5, parentMatchId: 1 }];
+    ws.emitMessage({ type: 'match.recorded', payload: { id: 8 } });
+    ws.emitMessage({ type: 'clip.created', payload: { id: 5, parentMatchId: 1 } });
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+    expect(matchIds()).toEqual([8, 1]);
+    expect(clipIds()).toEqual([5]);
+
+    heldRecording.release();
+    heldClip.release();
+    await recording;
+    await expect(clip).resolves.toBe('deleted');
+
+    expect(matchIds()).toEqual([8, 1]);
+    expect(clipIds()).toEqual([5]);
+    expect(deletingMatches()).toEqual([]);
+    expect(deletingClips()).toEqual([]);
     teardown();
   });
 
