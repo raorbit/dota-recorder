@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
 func newSweepFixture(t *testing.T) *fixture {
@@ -590,6 +591,103 @@ func TestARecordingOnAnUnpluggedDriveIsNeverOrphaned(t *testing.T) {
 	}
 	if got := f.match(offline).VideoPath; got != offlineFile {
 		t.Fatalf("a recording on an unplugged drive must never be orphaned, path = %q", got)
+	}
+}
+
+// asDriveRoot has a sweeper, and an archiver built on it, take dir for a drive's root, as `E:\` is.
+func asDriveRoot(s *Sweeper, dir string) *Sweeper {
+	s.isVolumeRoot = func(d string) bool { return settings.NormalizePath(d) == settings.NormalizePath(dir) }
+	return s
+}
+
+func TestOnlyADrivesRootIsAVolumeRoot(t *testing.T) {
+	for dir, want := range map[string]bool{
+		`E:\`: true, `E:`: true, `e:/`: true, `\\nas\share\`: true, `\\nas\share`: true,
+		`E:\Videos`: false, `E:\Videos\`: false, `\\nas\share\videos`: false, `videos`: false, ``: false,
+	} {
+		if got := isVolumeRoot(dir); got != want {
+			t.Errorf("isVolumeRoot(%q) = %v, want %v", dir, got, want)
+		}
+	}
+}
+
+// The archive drive at a drive's root is unplugged and a USB stick takes its letter: the folder is
+// there, the archived files aren't. Nothing shows the drive is the library's, so every row keeps its
+// path, starred or not, for when the real drive is back.
+func TestRecordingsAtADriveRootKeepTheirRowsWhenAnotherDriveTakesItsLetter(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(50)
+	archive := f.addArchive("e", 10)
+	thumbs := filepath.Join(archive, "thumbs")
+	starred := f.seedMatch(archive, thumbs, "1-a.mp4", "1-a.jpg", 1024, 1024, 1_000, true)
+	unstarred := f.seedMatch(archive, thumbs, "2-b.mp4", "2-b.jpg", 1024, 1024, 2_000, false)
+	clip := f.seedClip(archive, thumbs, unstarred, "clip-1-c.mp4", "clip-1-c.jpg", 1024, 1024, 3_000, false)
+	before := map[int64]store.Match{starred: f.match(starred), unstarred: f.match(unstarred)}
+	if err := os.RemoveAll(archive); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(archive, 0o755); err != nil { // the stick's own root
+		t.Fatal(err)
+	}
+	sweeper := asDriveRoot(f.sweeper(), archive)
+
+	f.sweep(sweeper)
+	f.now.Add(31 * 60_000)
+	f.sweep(sweeper)
+
+	for id, was := range before {
+		if row := f.match(id); row.VideoPath != was.VideoPath || row.ThumbPath != was.ThumbPath {
+			t.Errorf("row %d = %+v, its paths must be kept", id, row)
+		}
+	}
+	if !f.clipExists(clip) {
+		t.Error("the clip's row must be kept")
+	}
+}
+
+// One archived file still there shows the drive is the library's, so a file gone from it was deleted
+// by hand and its row is caught up as on any other folder.
+func TestAFileGoneFromADriveRootHoldingAnotherOfTheLibrarysFilesIsReconciled(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(50)
+	archive := f.addArchive("e", 10)
+	gone := f.seedMatch(archive, archive, "1-a.mp4", "1-a.jpg", 1024, 1024, 1_000, false)
+	kept := f.seedMatch(archive, archive, "2-b.mp4", "2-b.jpg", 1024, 1024, 2_000, false)
+	for _, name := range []string{"1-a.mp4", "1-a.jpg"} {
+		if err := os.Remove(filepath.Join(archive, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sweeper := asDriveRoot(f.sweeper(), archive)
+
+	f.sweep(sweeper)
+	f.now.Add(31 * 60_000)
+	f.sweep(sweeper)
+
+	if row := f.match(gone); row.VideoPath != "" {
+		t.Fatalf("row = %+v, the file deleted by hand should be reconciled", row)
+	}
+	if f.match(kept).VideoPath != filepath.Join(archive, "2-b.mp4") {
+		t.Fatal("the recording still there should be untouched")
+	}
+}
+
+// With no other file of the library under a drive's root, nothing tells that drive from a stand-in,
+// so a lone recording the user deleted by hand keeps its row.
+func TestALoneFileGoneFromADriveRootKeepsItsRow(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(50)
+	archive := f.addArchive("e", 10)
+	file := filepath.Join(archive, "1-a.mp4")
+	lone := f.insertMatch(file, "", ptr(1024), false, 1_000)
+	sweeper := asDriveRoot(f.sweeper(), archive)
+
+	f.sweep(sweeper)
+	f.now.Add(31 * 60_000)
+	f.sweep(sweeper)
+
+	if got := f.match(lone).VideoPath; got != file {
+		t.Fatalf("path = %q, the row must be kept", got)
 	}
 }
 

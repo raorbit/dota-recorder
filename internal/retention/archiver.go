@@ -210,6 +210,8 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 		})
 	}
 
+	drives := newLibraryDrives(a.sweeper.isVolumeRoot, matches, clips)
+
 	const active = 0
 	used := make([]int64, len(locations))
 	var queue []movable
@@ -239,7 +241,7 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 	for used[active] > locations[active].capBytes && len(queue) > 0 {
 		mv := queue[0]
 		queue = queue[1:]
-		target := a.firstWithHeadroom(locations, used, mv.size)
+		target := a.firstWithHeadroom(locations, used, mv.size, drives)
 		if target < 0 {
 			// A smaller file later in the queue may still fit, so keep draining.
 			unplaced++
@@ -275,9 +277,15 @@ func starredRank(m movable) int {
 }
 
 // firstWithHeadroom returns the first archive drive whose cap and real free space both fit size, or -1.
-func (a *Archiver) firstWithHeadroom(locations []location, used []int64, size int64) int {
+// An archive folder at a drive's root whose archived files are all missing is passed over, since the
+// drive holding its letter now may be another one (see libraryDrives).
+func (a *Archiver) firstWithHeadroom(locations []location, used []int64, size int64, drives *libraryDrives) int {
 	for i := 1; i < len(locations); i++ {
 		if used[i]+size > locations[i].capBytes {
+			continue
+		}
+		if !drives.usableDestination(locations[i].dir) {
+			a.log.Debug("retention: an archive drive's root holds none of its archived files, leaving it alone", "dir", locations[i].dir)
 			continue
 		}
 		free, _, err := a.diskSpace(locations[i].dir)
