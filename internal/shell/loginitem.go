@@ -14,6 +14,8 @@ const runKeyPath = `Software\Microsoft\Windows\CurrentVersion\Run`
 type runKey interface {
 	Set(name, command string) error
 	Delete(name string) error
+	// Has reports whether the key holds an entry by that name.
+	Has(name string) (bool, error)
 }
 
 // loginCommand is what Windows runs at sign-in. The flag starts the app in the tray, so signing in
@@ -44,6 +46,21 @@ func applyLoginItem(key runKey, name, command string, enabled bool) error {
 	return nil
 }
 
+// switchLoginItem is applyLoginItem for a change the user asked for, and returns whether the app now
+// starts at sign-in, which is what the Run key holds whether or not the change took. A write that
+// failed leaves the key as it was, so when it can't even be read the answer is the old state, the
+// opposite of the one asked for.
+func switchLoginItem(key runKey, name, command string, enabled bool) (bool, error) {
+	err := applyLoginItem(key, name, command, enabled)
+	if err == nil {
+		return enabled, nil
+	}
+	if has, readErr := key.Has(name); readErr == nil {
+		return has, err
+	}
+	return !enabled, err
+}
+
 // userRunKey is the real Run key of the signed-in user.
 type userRunKey struct{}
 
@@ -67,4 +84,19 @@ func (userRunKey) Delete(name string) error {
 		return err
 	}
 	return nil
+}
+
+func (userRunKey) Has(name string) (bool, error) {
+	key, err := registry.OpenKey(registry.CURRENT_USER, runKeyPath, registry.QUERY_VALUE)
+	if err != nil {
+		return false, err
+	}
+	defer key.Close()
+	if _, _, err := key.GetValue(name, nil); err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
