@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useLibraryStore, type Bucket } from '../store/library';
 import { BUCKET_LABELS } from '../store/buckets';
 import { stopRecording, type BucketCounts, type Status } from '../api/client';
+import { DRY_RUN_MARKER, isDryRun } from '../lib/dry-run';
 import './sidebar.css';
 
 export type SettingsTab = 'recording' | 'gsi' | 'general';
@@ -83,6 +84,8 @@ export function Sidebar({
   const setBucket = useLibraryStore((s) => s.setBucket);
   // An update that's downloaded and waiting to install lights an accent dot on the version pill.
   const updateReady = useLibraryStore((s) => s.update?.status === 'downloaded');
+  // A dry run never records, and a later plain launch only brings its window up.
+  const dryRun = useLibraryStore((s) => isDryRun(s.update));
 
   const card = deriveStatus(status);
 
@@ -167,6 +170,11 @@ export function Sidebar({
         <div className="sb-status-text" data-state={card.state}>
           {card.text}
         </div>
+        {dryRun && (
+          <div className="sb-status-dryrun" role="status">
+            {DRY_RUN_MARKER}
+          </div>
+        )}
         {/* Persists after the recording ends (the core keeps the flag until the next recording
             arms): during a black match the user is in fullscreen Dota and only sees the app
             afterwards, so a warning gated on 'recording' would never be seen. */}

@@ -71,6 +71,20 @@
   color: var(--accent);
 }
 
+/* Dry-run marker: a dry run (dotarec.exe --dry-run) watches matches without recording them, for as
+   long as it runs, so it is said in the status card rather than only in Settings. */
+.sb-status-dryrun {
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--gold);
+  background: rgba(217, 164, 65, 0.12);
+  color: var(--gold);
+  font-family: var(--font-body);
+  font-size: 12px;
+  line-height: 1.35;
+  border-radius: 2px;
+}
+
 /* Black-capture alert: shown under the status card when the game capture sampled black
    (the "recording, but a black screen" failure the black-frame guard detects). Stays up
    after the recording ends, until the next recording arms. */
