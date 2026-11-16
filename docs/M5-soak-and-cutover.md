@@ -86,6 +86,19 @@ is still empty. What it guarantees:
   does. Any other value that doesn't fit its setting makes the file unreadable: the import refuses
   and names the key. The Go app reads its own `settings.json` the same way, and falls back to
   `settings.json.bak` for an unreadable one, and to its defaults only when that is unreadable too.
+- **0.1.x's one-time release comes with the library.** A 0.1.x with the adoption floors has
+  released, once, the unstarred recordings earlier versions adopted before any floor existed, and
+  written `orphan-adoption-release.json` (step 2 of the cut-over). The import copies that file into
+  the Go app's data folder as it is, its `"retry"` list included, so the Go app's first start
+  doesn't run the release again on the copy and list fewer of 0.1.x's recordings than 0.1.x does.
+  A different one the Go app had already written, for the library the import replaces, is kept
+  beside it as `orphan-adoption-release.json.before-import.<date>-<time>`. The Go app's
+  `orphan-adoption-floors.json` is its own and is left alone. Where 0.1.x has no such file yet (it
+  is older than raorbit/dota-recorder#111, or hasn't started since it was updated), the import
+  says so: if the Go app has none either, its first start runs the release on the imported library
+  and those recordings leave the Go library, their files staying where they are, while 0.1.x keeps
+  listing them until it has been updated and started once; if the Go app already has one, it doesn't run it again, and may
+  go on listing recordings that 0.1.x later leaves out. Either way no file is touched.
 - A recording 0.1.x is in the middle of is left out, so the Go app's crash recovery can't claim it.
 - It refuses if the Go library already has recordings, or if the Go app records into a folder 0.1.x
   also uses.

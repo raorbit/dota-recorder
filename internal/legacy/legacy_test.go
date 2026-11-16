@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -859,5 +860,162 @@ func TestTheFoldersAreReadOnlyBeforeTheDatabaseArrives(t *testing.T) {
 
 	if len(readOnlyAtSwap) != 3 {
 		t.Fatalf("read-only folders when the database was swapped = %v, want all three already saved", readOnlyAtSwap)
+	}
+}
+
+// 0.1.x's record of its one-time release comes with the library it was run on. Without it, this
+// app's first start would run the release again on the copy with no cutoff, and list fewer of
+// 0.1.x's recordings than 0.1.x does. The record is copied byte for byte, "retry" list and all, and
+// one this app wrote for the library the import sets aside is kept beside it. The floors are this
+// app's own and are left alone.
+func TestImportCarriesThe01xRecordOfItsRelease(t *testing.T) {
+	const legacyRecord = `{"version":1,"releasedAtMs":1794866826428,"rows":2,"retry":[1]}`
+	const ownRecord = "{\n  \"version\": 1,\n  \"releasedAtMs\": 1794000000000,\n  \"rows\": 0\n}"
+	const floors = `{"version":1,"floors":{}}`
+	cases := map[string]struct {
+		legacy, own string // "" for none
+		floors      bool
+		replace     bool
+		want        ReleaseImport
+		wantRecord  string // this app's record afterwards, "" for none
+		previous    bool
+	}{
+		"into a data folder that never booted": {legacy: legacyRecord, want: ReleaseCopied, wantRecord: legacyRecord},
+		"beside floors this app saved":         {legacy: legacyRecord, floors: true, want: ReleaseCopied, wantRecord: legacyRecord},
+		"over this app's own record":           {legacy: legacyRecord, own: ownRecord, replace: true, want: ReleaseCopied, wantRecord: legacyRecord, previous: true},
+		"over the same record":                 {legacy: legacyRecord, own: legacyRecord, replace: true, want: ReleaseCopied, wantRecord: legacyRecord},
+		"when neither has one":                 {want: ReleaseLeftToThisApp},
+		"when only this app has one":           {own: ownRecord, replace: true, want: ReleaseOwnKept, wantRecord: ownRecord},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			old := newOldInstall(t)
+			opts := old.options(t)
+			opts.Replace = c.replace
+			record := filepath.Join(opts.DataDir, ReleaseMarkerName)
+			write := func(path, content string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.legacy != "" {
+				write(filepath.Join(old.dataDir, ReleaseMarkerName), c.legacy)
+			}
+			if c.replace {
+				ownLibrary(t, opts)
+			}
+			if c.own != "" {
+				write(record, c.own)
+			}
+			if c.floors {
+				write(filepath.Join(opts.DataDir, "orphan-adoption-floors.json"), floors)
+			}
+			before := folderState(t, old.dataDir)
+
+			result, err := Import(ctx, opts)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.Release != c.want {
+				t.Errorf("release = %v, want %v", result.Release, c.want)
+			}
+			content, err := os.ReadFile(record)
+			switch {
+			case c.wantRecord == "" && !errors.Is(err, os.ErrNotExist):
+				t.Errorf("this app has a record %q (%v), want none", content, err)
+			case c.wantRecord != "" && string(content) != c.wantRecord:
+				t.Errorf("this app's record = %q (%v), want %q", content, err, c.wantRecord)
+			}
+			if c.previous {
+				if want := record + ".before-import.20261109-200000"; result.PreviousReleaseMarker != want {
+					t.Errorf("this app's own record went to %q, want %q", result.PreviousReleaseMarker, want)
+				}
+				if kept, _ := os.ReadFile(result.PreviousReleaseMarker); string(kept) != c.own {
+					t.Errorf("this app's own record was kept as %q", kept)
+				}
+			} else if result.PreviousReleaseMarker != "" {
+				t.Errorf("kept %s, though there was nothing different to keep", result.PreviousReleaseMarker)
+			}
+			if c.floors {
+				if got, _ := os.ReadFile(filepath.Join(opts.DataDir, "orphan-adoption-floors.json")); string(got) != floors {
+					t.Errorf("this app's floors changed to %q", got)
+				}
+			}
+			if after := folderState(t, old.dataDir); !reflect.DeepEqual(after, before) {
+				t.Error("the import changed the 0.1.x folder")
+			}
+		})
+	}
+}
+
+// A failed import leaves this app's record of the release as it was, with the database it goes with.
+func TestAFailedImportPutsThisAppsRecordOfTheReleaseBack(t *testing.T) {
+	const legacyRecord = `{"version":1,"releasedAtMs":1794866826428,"rows":0}`
+	const ownRecord = `{"version":1,"releasedAtMs":1794000000000,"rows":3}`
+	failures := map[string]string{
+		"the record can't be written":            ReleaseMarkerName + ".merging",
+		"the old database can't be set aside":    databaseName,
+		"the new database can't be put in place": ".importing",
+	}
+	for name, failingSuffix := range failures {
+		for _, own := range []string{"", ownRecord} {
+			t.Run(fmt.Sprintf("%s, own record %v", name, own != ""), func(t *testing.T) {
+				old := newOldInstall(t)
+				opts := old.options(t)
+				opts.Replace = true
+				ownLibrary(t, opts)
+				if err := os.WriteFile(filepath.Join(old.dataDir, ReleaseMarkerName), []byte(legacyRecord), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				record := filepath.Join(opts.DataDir, ReleaseMarkerName)
+				if own != "" {
+					if err := os.WriteFile(record, []byte(own), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				failRename(t, failingSuffix)
+
+				_, err := Import(ctx, opts)
+
+				if err == nil {
+					t.Fatal("the import succeeded although a rename failed")
+				}
+				content, readErr := os.ReadFile(record)
+				if own == "" && !errors.Is(readErr, os.ErrNotExist) {
+					t.Errorf("the copy of 0.1.x's record stayed: %q (%v)", content, readErr)
+				}
+				if own != "" && string(content) != own {
+					t.Errorf("this app's record = %q (%v), want its own back", content, readErr)
+				}
+				if leftovers, _ := filepath.Glob(record + ".before-import.*"); len(leftovers) != 0 {
+					t.Errorf("a copy of the record was left: %v", leftovers)
+				}
+			})
+		}
+	}
+}
+
+// A record that is there but can't be read stops the import before it changes anything.
+func TestImportRefusesARecordOfTheReleaseItCantRead(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	// A folder where the file should be can't be read as one.
+	if err := os.Mkdir(filepath.Join(old.dataDir, ReleaseMarkerName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	before := folderState(t, opts.DataDir)
+
+	_, err := Import(ctx, opts)
+
+	if err == nil || !strings.Contains(err.Error(), ReleaseMarkerName) {
+		t.Fatalf("err = %v, want it to name the record", err)
+	}
+	if after := folderState(t, opts.DataDir); !reflect.DeepEqual(after, before) {
+		t.Error("a refused import changed this app's folder")
 	}
 }

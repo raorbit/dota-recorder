@@ -140,6 +140,24 @@ func run(args []string) error {
 	if result.BackupPath != "" {
 		fmt.Printf("The previous database is at %s\n", result.BackupPath)
 	}
+	switch result.Release {
+	case legacy.ReleaseCopied:
+		if result.PreviousReleaseMarker != "" {
+			fmt.Printf("This app's own %s, from the library set aside, is at %s\n",
+				legacy.ReleaseMarkerName, result.PreviousReleaseMarker)
+		}
+	case legacy.ReleaseLeftToThisApp:
+		fmt.Printf("0.1.x hasn't yet run its one-time release of the recordings it adopted before its adoption "+
+			"floors (there is no %s in %s), so this app's first start runs it on the imported library: the "+
+			"unstarred recordings 0.1.x adopted from its folders leave this app's library, and their files stay "+
+			"where they are. Until a 0.1.x built with raorbit/dota-recorder#111 has started once and done the "+
+			"same, this app lists fewer of 0.1.x's recordings than 0.1.x does.\n", legacy.ReleaseMarkerName, source)
+	case legacy.ReleaseOwnKept:
+		fmt.Printf("0.1.x hasn't yet run its one-time release of the recordings it adopted before its adoption "+
+			"floors (there is no %s in %s). This app has already run it, on the library it had before this "+
+			"import, and doesn't run it again, so once a 0.1.x built with raorbit/dota-recorder#111 has started and done it, this app "+
+			"may list recordings that 0.1.x no longer does.\n", legacy.ReleaseMarkerName, source)
+	}
 	fmt.Println("These folders are now read-only to this app (played from, never deleted, moved or budgeted):")
 	for _, dir := range result.ReadOnlyDirs {
 		fmt.Println("  " + dir)
