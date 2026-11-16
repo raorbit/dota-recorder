@@ -86,14 +86,19 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 ; Downloads, where any web page can leave a cmd.exe or a taskkill.exe (installer_windows_test.go
 ; holds the line). After /c, cmd drops the first and last quote of the line it is given, which is why
 ; each such line is wrapped in one more pair.
+;
+; Every cmd also gets /d, which skips the AutoRun commands cmd otherwise runs from the registry
+; before anything else. Anything the user runs can set HKCU's, and without /d the firewall step's cmd
+; would run them with the administrator rights the prompt just granted, before either netsh call.
+; /d doesn't change how cmd reads the quotes after /c.
 !macro AddFirewallRule
   DetailPrint "Scoping the OBS control port (${OBS_WS_PORT}) to loopback (may prompt for administrator)..."
-  ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c ""$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT} & "$SYSDIR\netsh.exe" advfirewall firewall add rule name="${FIREWALL_RULE}" dir=in action=block protocol=TCP localport=${OBS_WS_PORT}"' SW_HIDE
+  ExecShellWait "runas" "$SYSDIR\cmd.exe" '/d /c ""$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT} & "$SYSDIR\netsh.exe" advfirewall firewall add rule name="${FIREWALL_RULE}" dir=in action=block protocol=TCP localport=${OBS_WS_PORT}"' SW_HIDE
 !macroend
 
 !macro RemoveFirewallRule
   DetailPrint "Removing the OBS control port firewall rule..."
-  ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c ""$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT}"' SW_HIDE
+  ExecShellWait "runas" "$SYSDIR\cmd.exe" '/d /c ""$SYSDIR\netsh.exe" advfirewall firewall delete rule name="${FIREWALL_RULE}" protocol=TCP localport=${OBS_WS_PORT}"' SW_HIDE
 !macroend
 
 ; Windows 11 ships the WebView2 runtime. An older Windows 10 may not have it, and without it the
@@ -120,14 +125,14 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 
 ; Sets $0 to 0 while the app runs.
 !macro FindRunningApp
-  nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\tasklist.exe" ${OWN_APP} /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXE}" >nul"'
+  nsExec::Exec '"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\tasklist.exe" ${OWN_APP} /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXE}" >nul"'
   Pop $0
 !macroend
 
 ; Without /F, taskkill asks the app's windows to close. Wails quits when its hidden one is closed, the
 ; way the tray's Quit does, so a recording is finished and the database closed. /F ends it outright.
 !macro EndRunningApp FORCE
-  nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\taskkill.exe" ${FORCE} ${OWN_APP}"'
+  nsExec::Exec '"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\taskkill.exe" ${FORCE} ${OWN_APP}"'
   Pop $0
 !macroend
 
