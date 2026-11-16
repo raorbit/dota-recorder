@@ -524,6 +524,72 @@ func TestTheUnfinishedCopyOfTheRecordingTheSweepEvictsGoesInTheSamePass(t *testi
 	}
 }
 
+// archiveByHand moves a seeded match's video and thumbnail from the video folder into archive under
+// the archiver's names and repoints its row there, as a finished move would. It returns the video.
+func (f *archiveFixture) archiveByHand(id int64, video, thumb, archive string) string {
+	f.t.Helper()
+	movedVideo := filepath.Join(archive, prefixed(id, video))
+	movedThumb := filepath.Join(archive, "thumbs", prefixed(id, thumb))
+	if err := os.MkdirAll(filepath.Dir(movedThumb), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.Rename(f.at(video), movedVideo); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(f.videoDir, "thumbs", thumb), movedThumb); err != nil {
+		f.t.Fatal(err)
+	}
+	if _, err := f.db.UpdateVideoPath(ctx, id, movedVideo, movedThumb); err != nil {
+		f.t.Fatal(err)
+	}
+	return movedVideo
+}
+
+// A run that ended mid-copy onto hdd1 left "<id>-<name>.partial" there. With hdd1 unplugged at the
+// next boot, a pass moved the recording to hdd2 instead, so its row points at "<id>-<name>" on hdd2 by
+// the time hdd1 is back and first cleared. The copy is named for the row's own file, which is whole
+// on hdd2, so it goes.
+func TestTheUnfinishedCopyOfARecordingArchivedElsewhereGoesOnceItsDriveIsBack(t *testing.T) {
+	f := newArchiveFixture(t)
+	first := f.addArchive("hdd1", 10)
+	second := f.addArchive("hdd2", 10)
+	f.setCapGB(50)
+	const name = "2026-11-14 20-01-02"
+	match := f.seedIn(f.videoDir, name+".mp4", name+".jpg", 1024, 1_000, false)
+	archived := f.archiveByHand(match, name+".mp4", name+".jpg", second)
+	archivedThumb := filepath.Join(second, "thumbs", prefixed(match, name+".jpg"))
+	video := plantFile(t, filepath.Join(first, prefixed(match, name+".mp4")+partialSuffix))
+	thumb := plantFile(t, filepath.Join(first, "thumbs", prefixed(match, name+".jpg")+partialSuffix))
+	// Such a copy of an archived recording that is gone may be all that is left of it, so it stays.
+	lost := f.seedIn(f.videoDir, "lost.mp4", "lost.jpg", 1024, 2_000, false)
+	if err := os.Remove(f.archiveByHand(lost, "lost.mp4", "lost.jpg", second)); err != nil {
+		t.Fatal(err)
+	}
+	lostCopy := plantFile(t, filepath.Join(first, prefixed(lost, "lost.mp4")+partialSuffix))
+	// A row in the video folder whose own name starts with its id: the archiver's copy of it would be
+	// "<id>-<id>-...", so "<id>-....partial" is not one.
+	early := f.seedIn(f.videoDir, "early.mp4", "early.jpg", 1024, 3_000, false)
+	earlyVideo := f.at(prefixed(early, "early.mp4"))
+	if err := os.Rename(f.at("early.mp4"), earlyVideo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.UpdateVideoPath(ctx, early, earlyVideo, filepath.Join(f.videoDir, "thumbs", "early.jpg")); err != nil {
+		t.Fatal(err)
+	}
+	notOurs := plantFile(t, filepath.Join(first, prefixed(early, "early.mp4")+partialSuffix))
+
+	f.archive(f.archiver(f.sweeper()))
+
+	if exists(video) || exists(thumb) {
+		t.Fatal("the unfinished copies of the recording archived on hdd2 should be deleted")
+	}
+	for _, path := range []string{archived, archivedThumb, lostCopy, notOurs, earlyVideo} {
+		if !exists(path) {
+			t.Errorf("%s should be kept", path)
+		}
+	}
+}
+
 // An archive folder can be the user's own, a whole drive even, and other tools give their in-flight
 // files the same suffix. Only the exact copy this archiver writes for a row whose own file is still in
 // place may go; anything that merely looks like one stays.
