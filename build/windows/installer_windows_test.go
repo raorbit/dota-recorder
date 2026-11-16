@@ -101,3 +101,106 @@ func TestTheInstallerReadsItsArgumentsThroughTheProbedMacro(t *testing.T) {
 		}
 	}
 }
+
+// The probe tests the macros, so the installer has to find and end the app through them.
+func TestTheInstallerFindsTheAppThroughTheProbedMacros(t *testing.T) {
+	body, err := os.ReadFile("installer.nsi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(body)
+	for _, want := range []string{`!include "running-app.nsh"`, "!insertmacro FindRunningApp", "!insertmacro EndRunningApp"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("installer.nsi has no %s", want)
+		}
+	}
+	for _, own := range []string{`\tasklist.exe`, `\taskkill.exe`} {
+		if strings.Contains(strings.ToLower(script), own) {
+			t.Errorf("installer.nsi runs %s itself, which the probe doesn't cover; do it in running-app.nsh", own[1:])
+		}
+	}
+}
+
+// standInEnv makes this test binary, copied under the name the running-app probe looks for, wait to be
+// found and ended instead of running the tests.
+const standInEnv = "DOTAREC_PROBE_STAND_IN"
+
+// The installer finds the app, and ends it, by its image name and this account's name, with tasklist
+// and taskkill run straight rather than through a cmd. The probe is built from the installer's macros
+// with the app's name pointed at a stand-in, a copy of this test binary, so this runs the real tasklist
+// and taskkill against a real process.
+func TestTheInstallerFindsAndEndsTheAppThisUserRuns(t *testing.T) {
+	makensis := findMakensis(t)
+	dir := t.TempDir()
+	const standInName = "dotarec-probe-stand-in.exe"
+	probe := filepath.Join(dir, "probe.exe")
+	script := filepath.Join("testdata", "running-app-probe.nsi")
+	if out, err := exec.Command(makensis, "-V2", "-DOUT="+probe, "-DPRODUCT_EXE="+standInName, script).CombinedOutput(); err != nil {
+		t.Fatalf("compile the probe: %v\n%s", err, out)
+	}
+	result := filepath.Join(dir, "result.txt")
+	runProbe := func() string {
+		t.Helper()
+		if err := os.Remove(result); err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if out, err := exec.CommandContext(ctx, probe).CombinedOutput(); err != nil {
+			t.Fatalf("run the probe: %v\n%s", err, out)
+		}
+		got, err := os.ReadFile(result)
+		if err != nil {
+			t.Fatalf("the probe wrote no result: %v", err)
+		}
+		return string(got)
+	}
+
+	if got := runProbe(); got != "not found" {
+		t.Fatalf("with no stand-in running the installer decided %q, want %q", got, "not found")
+	}
+
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standIn := filepath.Join(dir, standInName)
+	if err := os.WriteFile(standIn, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(standIn, "-test.run=^TestRunningAppStandIn$")
+	cmd.Env = append(os.Environ(), standInEnv+"=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-exited
+	})
+
+	if got, want := runProbe(), "found, taskkill exited 0"; got != want {
+		t.Fatalf("with the stand-in running the installer decided %q, want %q", got, want)
+	}
+	select {
+	case <-exited:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stand-in still runs after taskkill /F")
+	}
+}
+
+// TestRunningAppStandIn is the stand-in the running-app probe looks for, when standInEnv is set.
+func TestRunningAppStandIn(t *testing.T) {
+	if os.Getenv(standInEnv) == "" {
+		return
+	}
+	time.Sleep(time.Minute)
+}

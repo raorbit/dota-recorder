@@ -38,6 +38,9 @@ SetCompressor /SOLID lzma
   !define FFMPEG_SOURCE "..\ffmpeg"
 !endif
 
+; FindRunningApp and EndRunningApp: the app as this user runs it.
+!include "running-app.nsh"
+
 Name "${PRODUCT_NAME}"
 OutFile "..\..\bin\Dota-2-Recorder-Go-Setup-${VERSION}.exe"
 RequestExecutionLevel user
@@ -81,7 +84,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 ; to the port rather than the install path, so it stays valid across updates, and the "runas" verb
 ; would raise a UAC prompt even under /S.
 ;
-; Every program the installer starts is named by its full path, here and in StopRunningApp. Windows
+; Every program the installer starts is named by its full path, here and in running-app.nsh. Windows
 ; looks for a bare name in the installer's own folder first, and a downloaded installer sits in
 ; Downloads, where any web page can leave a cmd.exe or a taskkill.exe (scriptcheck_windows_test.go
 ; holds the line). After /c, cmd drops the first and last quote of the line it is given, which is why
@@ -117,23 +120,6 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
     File "MicrosoftEdgeWebview2Setup.exe"
     ExecWait '"$PLUGINSDIR\MicrosoftEdgeWebview2Setup.exe" /silent /install'
   ${EndIf}
-!macroend
-
-; The app as this user runs it. Each Windows account has its own install, so an installer must never
-; wait for another account's copy, let alone end it. cmd fills in %USERNAME%.
-!define OWN_APP '/FI "IMAGENAME eq ${PRODUCT_EXE}" /FI "USERNAME eq %USERNAME%"'
-
-; Sets $0 to 0 while the app runs.
-!macro FindRunningApp
-  nsExec::Exec '"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\tasklist.exe" ${OWN_APP} /NH | "$SYSDIR\find.exe" /I "${PRODUCT_EXE}" >nul"'
-  Pop $0
-!macroend
-
-; Without /F, taskkill asks the app's windows to close. Wails quits when its hidden one is closed, the
-; way the tray's Quit does, so a recording is finished and the database closed. /F ends it outright.
-!macro EndRunningApp FORCE
-  nsExec::Exec '"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\taskkill.exe" ${FORCE} ${OWN_APP}"'
-  Pop $0
 !macroend
 
 ; The exe can't be replaced or removed while it runs. Closing it ends a recording in progress, so with
