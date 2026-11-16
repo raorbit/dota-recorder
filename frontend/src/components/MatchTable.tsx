@@ -26,6 +26,8 @@ import { clipLabel } from '../lib/clip-format';
 import { deleteMenuLabel, deleteBlockedLabel, clipDeleteMenuLabel } from '../lib/delete-labels';
 import { canRetryEnrichment } from '../lib/enrich-retry';
 import { deletableIds, deletingRows } from '../lib/library-delete';
+import { menuTargetIds } from '../lib/row-menu';
+import { keepListed, withoutSelected } from '../lib/row-selection';
 import './match-table.css';
 
 function matchesResultFilter(match: MatchSummary, filter: ResultFilter): boolean {
@@ -340,6 +342,13 @@ function ClipTable(): React.JSX.Element {
   };
 
   const visible = useMemo(() => clips.filter((c) => clipMatchesSearch(c, search)), [clips, search]);
+  // The clips still listed, for the row menu and the selection.
+  const listedClipIds = useMemo(() => new Set(clips.map((c) => c.id)), [clips]);
+  // A clip that left the list (deleted here, from the player's strip, or by a sweep) leaves the
+  // selection too, before a clip cut next can take its id (see keepListed).
+  useEffect(() => {
+    setSelectedIds((prev) => keepListed(prev, (id) => listedClipIds.has(id)));
+  }, [listedClipIds]);
 
   // Row selection, mirroring the match table's onRowSelect: shift = range from the anchor over the
   // CURRENT visible order; Ctrl/Cmd = toggle one; plain = single-select AND open in the player.
@@ -430,11 +439,9 @@ function ClipTable(): React.JSX.Element {
       {rowMenu &&
         (() => {
           // The menu acts on the whole multi-selection when the right-clicked row is part of it;
-          // otherwise just that row (openRowMenu already collapsed the selection to it).
-          const ids =
-            selectedIds.size > 0 && selectedIds.has(rowMenu.clip.id)
-              ? [...selectedIds]
-              : [rowMenu.clip.id];
+          // otherwise just that row (openRowMenu already collapsed the selection to it). Either way,
+          // only on clips still listed (see menuTargetIds).
+          const ids = menuTargetIds(selectedIds, rowMenu.clip.id, (id) => listedClipIds.has(id));
           const count = ids.length;
           const idSet = new Set(ids);
           const targets = clips.filter((c) => idSet.has(c.id));
@@ -484,6 +491,7 @@ function ClipTable(): React.JSX.Element {
                   // list.
                   if (count === 1) {
                     void deleteClip(rowMenu.clip.id);
+                    setSelectedIds((prev) => withoutSelected(prev, rowMenu.clip.id));
                   } else {
                     void deleteClips(deletable);
                     setSelectedIds(new Set<number>());
@@ -762,6 +770,11 @@ export function MatchTable(): React.JSX.Element {
 
   // Look up a match by id for the bulk menu actions (reveal / copy id over the whole selection).
   const matchById = useMemo(() => new Map(matches.map((m) => [m.id, m])), [matches]);
+  // A recording that left the list (deleted here, or by a sweep) leaves the selection too, before a
+  // match recorded next can take its id (see keepListed).
+  useEffect(() => {
+    setSelectedIds((prev) => keepListed(prev, (id) => matchById.has(id)));
+  }, [matchById]);
 
   // Clips live in their own table, not the matches list — render the dedicated
   // clip view for that bucket. (Hooks above still run; the branch is on render only.)
@@ -972,12 +985,10 @@ export function MatchTable(): React.JSX.Element {
       {rowMenu &&
         (() => {
           // The menu acts on the whole multi-selection when the right-clicked row is part of it;
-          // otherwise just that row (openRowMenu already collapsed the selection to it). `count` drives
-          // the labels and which item set renders.
-          const ids =
-            selectedIds.size > 0 && selectedIds.has(rowMenu.match.id)
-              ? [...selectedIds]
-              : [rowMenu.match.id];
+          // otherwise just that row (openRowMenu already collapsed the selection to it). Either way,
+          // only on recordings still listed (see menuTargetIds). `count` drives the labels and which
+          // item set renders.
+          const ids = menuTargetIds(selectedIds, rowMenu.match.id, (id) => matchById.has(id));
           const count = ids.length;
           const targets = ids
             .map((id) => matchById.get(id))
@@ -1037,6 +1048,7 @@ export function MatchTable(): React.JSX.Element {
                   // list.
                   if (count === 1) {
                     void deleteMatch(rowMenu.match.id);
+                    setSelectedIds((prev) => withoutSelected(prev, rowMenu.match.id));
                   } else {
                     void deleteMatches(deletable);
                     setSelectedIds(new Set<number>());
