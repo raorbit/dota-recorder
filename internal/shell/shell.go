@@ -231,10 +231,9 @@ func (s *Shell) onStarted(*application.ApplicationEvent) {
 // creating a window keeps the UI thread pumping those messages, so a burst of launches leaves each
 // side waiting on the other: no window, a dead tray, and every later launch hung.
 func (s *Shell) onSecondInstance(data application.SecondInstanceData) {
-	if dryRunRefused(data.Args, s.dryRun) {
-		// The launch exits either way, so the user would otherwise believe a dry run had started.
-		s.log.Warn("shell: a launch asked for a dry run, but the app already running records")
-		go s.toast(dryRunToastID, "Already running and recording", appinfo.ProductName+" is already running and records matches itself, so it didn't start a dry run. Quit it from the tray first.")
+	if t, ok := secondLaunchToast(data.Args, s.dryRun); ok {
+		s.log.Warn("shell: a later launch asked for the other mode", "args", data.Args, "dryRun", s.dryRun)
+		go s.toast(t.id, t.title, t.body)
 	}
 	if slices.Contains(data.Args, HiddenFlag) {
 		return
@@ -242,13 +241,32 @@ func (s *Shell) onSecondInstance(data application.SecondInstanceData) {
 	go s.OpenWindow()
 }
 
-// dryRunToastID is the toast saying a dry-run launch was turned away.
-const dryRunToastID = "dry-run-refused"
+// launchToast is a toast's id and text.
+type launchToast struct{ id, title, body string }
 
-// dryRunRefused reports a later launch asking for a dry run while this app records. It can't become
-// one without quitting, and it must not quietly carry on as if it had.
-func dryRunRefused(args []string, dryRun bool) bool {
-	return !dryRun && slices.Contains(args, DryRunFlag)
+// secondLaunchToast is what a later launch is told when the app already running isn't the kind it
+// asked for. The launch exits either way, so without a word the user would believe it had started
+// the app the way they asked, and the running app can't switch between recording and a dry run
+// without quitting.
+func secondLaunchToast(args []string, dryRun bool) (launchToast, bool) {
+	asksForDryRun := slices.Contains(args, DryRunFlag)
+	switch {
+	case asksForDryRun && !dryRun:
+		return launchToast{
+			id:    "dry-run-refused",
+			title: "Already running and recording",
+			body:  appinfo.ProductName + " is already running and records matches itself, so it didn't start a dry run. Quit it from the tray first.",
+		}, true
+	case !asksForDryRun && dryRun:
+		// From the Start menu, say. The dry run never starts OBS, so matches would go on being
+		// journaled with no video while the user believes they are recorded.
+		return launchToast{
+			id:    "still-a-dry-run",
+			title: "Running as a dry run, not recording",
+			body:  "Quit it from the tray and start it again to record.",
+		}, true
+	}
+	return launchToast{}, false
 }
 
 // OpenWindow brings the window to the front, creating it if none exists. Call it off the UI thread.
