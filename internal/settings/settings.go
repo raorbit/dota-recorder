@@ -450,7 +450,7 @@ func (s *Store) Try(mutate func(*Settings) error) error {
 func (s *Store) save(updated *Settings) error {
 	previous, err := os.ReadFile(s.file)
 	if err == nil {
-		if err := os.WriteFile(s.file+bakSuffix, previous, 0o644); err != nil {
+		if err := writeFileDurably(s.file+bakSuffix, previous); err != nil {
 			return fmt.Errorf("back up settings: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -465,7 +465,8 @@ func (s *Store) writePrimary(updated *Settings) error {
 		return fmt.Errorf("encode settings: %w", err)
 	}
 	tmp := s.file + tmpSuffix
-	if err := os.WriteFile(tmp, content, 0o644); err != nil {
+	if err := writeFileDurably(tmp, content); err != nil {
+		os.Remove(tmp)
 		return fmt.Errorf("write settings: %w", err)
 	}
 	if err := os.Rename(tmp, s.file); err != nil {
@@ -473,4 +474,24 @@ func (s *Store) writePrimary(updated *Settings) error {
 		return fmt.Errorf("replace settings: %w", err)
 	}
 	return nil
+}
+
+// writeFileDurably writes content to path and has Windows put it on the disk before the file is
+// closed. Renamed into place before its bytes are written, a file can come back empty after a power
+// cut, and with the backup torn the same way Load falls back to the defaults: a 50 GB cap and no
+// archive drives, so the sweeper deletes what it would have archived.
+func writeFileDurably(path string, content []byte) error {
+	out, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := out.Write(content); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }

@@ -253,6 +253,25 @@ func TestSaveLeavesNoTempFileAndParses(t *testing.T) {
 	}
 }
 
+func TestAShorterSaveLeavesNothingOfTheLongerFilesBefore(t *testing.T) {
+	// Both files are written in place of what was there, and a tail left from a longer one would make
+	// them unreadable.
+	dir := t.TempDir()
+	store := load(t, dir)
+	long := strings.Repeat("x", 4096)
+	update(t, store, func(s *Settings) { s.Resolution = long })
+	update(t, store, func(s *Settings) { s.Resolution = long + "-again" })
+	update(t, store, func(s *Settings) { s.Resolution = "short" })
+	update(t, store, func(s *Settings) { s.Resolution = "shorter" })
+
+	if backup := read(t, filepath.Join(dir, fileName+bakSuffix)); strings.Contains(backup, "xxxx") || !json.Valid([]byte(backup)) {
+		t.Fatalf("backup = %.200s", backup)
+	}
+	if got := load(t, dir).Get().Resolution; got != "shorter" {
+		t.Fatalf("resolution = %q", got)
+	}
+}
+
 func TestSaveWritesOneDeepBackupOfThePreviousVersion(t *testing.T) {
 	dir := t.TempDir()
 	store := load(t, dir)
