@@ -20,6 +20,7 @@ import { SPACE_OWNING_TARGETS, shouldSpaceTogglePlayback } from '../lib/playback
 import {
   shouldShowNoVideoPlaceholder,
   libraryEventRemovesVideo,
+  afterStripClipDelete,
   releaseVideo,
 } from '../lib/video-availability';
 import { deletingRows } from '../lib/library-delete';
@@ -141,6 +142,8 @@ export function VideoPlayer({
   const [activeClipId, setActiveClipId] = useState<number | null>(null);
   // Mirror of activeClipId for the clip-socket handler: the subscription effect is keyed on matchId
   // only, so its closure would otherwise see a stale activeClipId when a clip.deleted frame arrives.
+  // onDeleteClip reads it too, after a delete that may have waited half a minute for the core's
+  // maintenance lock.
   const activeClipIdRef = useRef<number | null>(null);
   // Right-click menu over a clip-strip row (null = closed) + its two-step delete arm. Deleting a clip
   // lives ONLY here (and in the library's right-click menus) — there is deliberately no always-visible
@@ -183,6 +186,8 @@ export function VideoPlayer({
   const deletingClips = deletingRows(deletingClipIds, queuedClipIds);
 
   const matchId = match?.id ?? null;
+  // Mirror of matchId for onDeleteClip, which resumes after its delete with the click's closure.
+  const matchIdRef = useRef<number | null>(matchId);
 
   // Self-contained per-selection fetch: markers + detail (for durationS + video
   // availability) + pauses in parallel via allSettled. Video availability comes
@@ -372,6 +377,10 @@ export function VideoPlayer({
   useEffect(() => {
     activeClipIdRef.current = activeClipId;
   }, [activeClipId]);
+
+  useEffect(() => {
+    matchIdRef.current = matchId;
+  }, [matchId]);
 
   // After the <video> src swaps to a selected clip's stream, load + start it. Keyed on
   // activeClipId so it fires once per selection, after React has rendered the new src
@@ -657,17 +666,26 @@ export function VideoPlayer({
     // as for a delete asked for from the Clips bucket. Failed: the row stays for a retry, and the
     // banner says why.
     if (result !== 'deleted') return;
-    if (activeClipId === clip.id) {
+    // The delete can finish half a minute after the click, so go by what the player shows now (the
+    // refs), not by this closure's activeClipId: the user may have played another clip or opened
+    // another match meanwhile.
+    const { dropFromStrip, leaveClip } = afterStripClipDelete(clip, {
+      matchId: matchIdRef.current,
+      activeClipId: activeClipIdRef.current,
+    });
+    if (leaveClip) {
       setActiveClipId(null);
       // Same transient as playFullVod: null the clip's media duration so the parent-VOD overlay
       // stays hidden until the reloaded VOD reports its real duration, rather than positioning
       // markers against the deleted clip's duration for the render(s) before metadata loads.
       setMediaDurationS(null);
     }
-    // Bump so an in-flight clip fetch (e.g. a clip.* refresh issued before this delete) can't
-    // resolve afterward and resurrect the just-deleted clip with pre-delete data.
-    clipFetchTokenRef.current++;
-    setClips((prev) => prev.filter((c) => c.id !== clip.id));
+    if (dropFromStrip) {
+      // Bump so an in-flight clip fetch (e.g. a clip.* refresh issued before this delete) can't
+      // resolve afterward and resurrect the just-deleted clip with pre-delete data.
+      clipFetchTokenRef.current++;
+      setClips((prev) => prev.filter((c) => c.id !== clip.id));
+    }
   }
 
   // Star/unstar a clip: a starred clip is exempt from the retention sweep. Optimistic flip with revert
