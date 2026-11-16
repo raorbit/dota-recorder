@@ -200,12 +200,30 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    of the app, and their files sit outside every folder it plays, deletes or budgets. Run it before
    steps 3 and 4 land, or from a checkout of the last coexisting release: the tool finds the Go
    app's folder through `internal/appinfo`, which step 4 changes, and checks that 0.1.x is closed
-   through `LegacyExecutable`, which step 3 removes. Update 0.1.x to 0.1.20 if it isn't, quit both
-   apps from their tray icons, and run:
+   through `LegacyExecutable`, which step 3 removes. In this order:
 
-   ```
-   go run ./tools/import-legacy -merge-back
-   ```
+   1. Update 0.1.x to the first release built with raorbit/dota-recorder#111 merged, the 2026-11
+      review fixes: the adoption floors, the one-time release of the recordings adopted before them
+      (c030050, with 21fbf53, ff372ef and b1d3e4b), and settings that keep unknown keys. That is an
+      ordinary 0.1.x release, not the final one of step 7, whose update feed points here.
+   2. Start it once, wait until its window shows the library, and quit it from its tray icon. On
+      that start it releases, once, the unstarred recordings earlier versions adopted from its
+      folders before any adoption floor existed, which may be the user's own OBS files: their rows
+      leave the library and the files stay where they are. Then it writes
+      `%APPDATA%\dota-recorder\orphan-adoption-release.json`, and never runs the release again
+      while that file is there.
+   3. Quit the Go app from its tray icon too, if it is running, and run:
+
+      ```
+      go run ./tools/import-legacy -merge-back
+      ```
+
+   The merge refuses until `orphan-adoption-release.json` is there. Run on the merged library, the
+   release would also take the recordings the Go app adopted after a crash in the soak: they are
+   in the Go app's folder, which 0.1.x only keeps as a previous one and never scans again, so they
+   would leave the library for good. If the merge says the file is missing after that start, 0.1.x
+   couldn't save its adoption floors or the release failed; its log says which. Start it and quit
+   it again, which retries, then run the merge again.
 
    What it does:
    - **It copies what the Go app made.** Each match whose file is in one of the Go app's folders
@@ -226,11 +244,11 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    - **It deletes nothing.** The Go app's folder is only read. 0.1.x's database and settings are
      kept beside the new ones as `dota-recorder.sqlite.before-merge` and
      `settings.json.before-merge`. A failure puts both back by itself.
-   - **It refuses** while the Go app is in the middle of a recording or a clip, while it is still
-     set to start at sign-in, and a second time while its backup is there. For unfinished work,
-     start `bin\dotarec.exe` from a tree where `task fetch` and `task build` have run (it uses the
-     same data folder as the installed build did), let it finish, quit it from the tray and run this
-     again.
+   - **It refuses** until 0.1.x has run its one-time release (above), while the Go app is in the
+     middle of a recording or a clip, while it is still set to start at sign-in, and a second time
+     while its backup is there. For unfinished work, start `bin\dotarec.exe` from a tree where
+     `task fetch` and `task build` have run (it uses the same data folder as the installed build
+     did), let it finish, quit it from the tray and run this again.
 
    To undo it, or to finish one that was interrupted, quit both apps and run
    `go run ./tools/import-legacy -undo-merge-back`. It moves the merged database aside as
@@ -239,7 +257,9 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    with its `-wal` and `-shm` files: the backup renamed into place beside the merged database's log
    has that log replayed into it, which corrupts it, and the backup moved without its own log loses
    the rows only that log held. The undo says how many matches 0.1.x recorded after the merge; they
-   stay in the `.after-merge` database.
+   stay in the `.after-merge` database. It doesn't run 0.1.x's one-time release again, and
+   `orphan-adoption-release.json` stays: the database it puts back is the one the merge found,
+   which the release had already run on.
 
    Before starting 0.1.x again, read what it printed. The soak's recordings now count against
    0.1.x's cap. If they take the library over it, 0.1.x's first sweep, which its archiver runs 30
@@ -280,6 +300,17 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      before the hand-over, and the Go app can still adopt a leftover from a recording 0.1.x was
      killed in. Without it the Go app's first launch sets every floor to now, and such a leftover
      stays on disk, unlisted, while its recovered row has no video;
+   - `orphan-adoption-release.json` may sit beside it: keep it too, and never clear it. A 0.1.x
+     with the adoption floors writes it once it has released the unstarred recordings earlier
+     versions adopted before any floor existed (rows only; the files stay where they are). The Go
+     app's crash recovery now runs the same one-time release itself, on a boot whose floors are
+     saved, after the journal is replayed and before the orphan scan, under the same file name,
+     place and contents (`{"version":1,"releasedAtMs":<epoch ms>,"rows":<rows released>}`), and
+     skips it while the file is there. So it is a no-op wherever a 0.1.x with the fix has started
+     once: on every machine that ran the soak, since step 2 waits for that, and wherever the
+     release of step 7 started before the hand-over reached it. Where 0.1.x's release never ran,
+     or failed or found its floors unsaved, the Go app's first launch does it, before its sweeper
+     or archiver can treat such a row, maybe the user's own OBS recording, as one of its own;
    - 0.1.x's journal may hold a recording that was live when it was last killed: crash recovery
      handles that already, and it is the same code path as any crash.
 6. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
@@ -296,10 +327,20 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 7. **Point existing installs at the new releases.** Ship a final 0.1.x release whose update feed is
    this repository: `publish.repo` in its `electron-builder.yml`, which becomes `app-update.yml` in
    the install. From then on the electron-updater inside it reads this repository's latest release.
-   Build it from a 0.1.x tree that has the 2026-11 review fixes (the adoption floors, settings that
-   tolerate unknown keys), so a user who rolls back can read what this app wrote.
-   What that takes, read from the source of electron-updater 6.8.9, the version 0.1.20's lockfile
-   pins:
+   Build it from a 0.1.x tree that has raorbit/dota-recorder#111, the 2026-11 review fixes, so a
+   user who rolls back can read what this app wrote, and so it carries these two:
+   - **The adoption floors and the one-time release** (c030050, with its follow-ups 21fbf53,
+     ff372ef and b1d3e4b). Its first start on an install that never had them saves the floors and
+     releases the unstarred recordings earlier versions adopted before them, then writes
+     `orphan-adoption-release.json` (step 5). The Go app's first launch does the same release when
+     that file isn't there, so a final release without these, or one whose release failed, still
+     doesn't hand the Go app's sweeper rows that may be the user's own OBS files. But build it with
+     them: the floors it saves are what lets the Go app adopt what 0.1.x was killed in (step 5).
+   - **Settings that keep unknown keys** and drop a key that only differs from a declared one in
+     letter case (398b3e7), which the Go app reads the way 0.1.x does.
+
+   What the hand-over takes, read from the source of electron-updater 6.8.9, the version 0.1.20's
+   lockfile pins:
    - **The repository public.** It reads `releases.atom`, `releases/latest` and
      `releases/download/<tag>/latest.yml` from github.com without signing in.
    - **A `latest.yml` on the latest release**, naming the installer, its size and its SHA-512 in
@@ -327,7 +368,8 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    clips as step 2 counted, which play, seek to their markers and keep the stars set in the Go
    window, besides 0.1.x's own. "Gone" includes the Go build of step 1: Installed apps and Startup
    apps don't list "Dota 2 Recorder (Go)", and after signing out and back in, Task Manager shows one
-   `dotarec.exe` and, once Dota starts, one `obs64.exe`.
+   `dotarec.exe` and, once Dota starts, one `obs64.exe`. And `%APPDATA%\dota-recorder` holds
+   `orphan-adoption-floors.json` and `orphan-adoption-release.json`, whichever app wrote them.
 9. **Retire.** Archive `dota-recorder` with a README pointer. Rename the repositories later if the
    original name is wanted back; the updater's feed (`appinfo.ReleaseRepo`) follows the rename.
 
