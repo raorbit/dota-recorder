@@ -24,9 +24,11 @@ import (
 //     fatal like the rest; with one set, Wails carries on. A panic in a method the window called is
 //     the exception: Wails turns it into a failed call and carries on either way.
 //
-// None of these runs OnShutdown. Without the handlers below the process ended mid-recording, with
-// OBS killed by the job object before it finalized the file, the database left open, and nothing
-// said to the user.
+// None of these runs OnShutdown. Without the handlers below the process just ended: the recorder's
+// background work was cut off wherever it was, the database was left open, and nothing was said to
+// the user. A live recording comes out as it does on a quit either way: OBS is ended (by the job
+// object without the shutdown, by Supervisor.Stop with it), and the next launch links its file from
+// the journal.
 //
 // Most of these run on the UI thread, which is then held until the process ends, so nothing here may
 // wait on it: the shutdown is the recorder's own and never calls into Wails, and the dialog gets a
@@ -80,9 +82,10 @@ func (s *Shell) onWailsPanic(details *application.PanicDetails) {
 	s.exitProcess(1)
 }
 
-// fail shuts the app down for a failure Wails ends the process after: a live recording is
-// finalized and the database closed, as on a quit. Then, unless the app was quitting anyway, the
-// user is told it has closed. It runs once; a second failure meanwhile waits for the first, then
+// fail shuts the app down for a failure Wails ends the process after, the same way a quit does: the
+// recorder's background work stops, OBS is ended, leaving a live recording for the next launch to
+// link from the journal, and the database is closed. Then, unless the app was quitting anyway, the
+// user is told it is closing. It runs once; a second failure meanwhile waits for the first, then
 // lets Wails end the process.
 func (s *Shell) fail(cause error) {
 	s.failOnce.Do(func() {
