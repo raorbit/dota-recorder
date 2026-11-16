@@ -347,7 +347,12 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      handles that already, and it is the same code path as any crash.
 6. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
    `QuietUninstallString` from the registry), removes the extra `_go` GSI cfg from Dota's folder,
-   removes 0.1.x's sign-in entry, and installs into the original location. Electron's login item
+   removes 0.1.x's sign-in entry, and installs into the original location. Its folder check
+   (`CheckInstallDir` in `build/windows/install-dir.nsh`, run before anything changes) must also
+   accept 0.1.x's install folder, which the user may have chosen and which holds
+   `Dota 2 Recorder.exe`, not `dotarec.exe`: 0.1.x records it as `InstallLocation` under
+   `HKCU\Software\<its GUID>`, not in its uninstall key, where the check and `InstallDirRegKey`
+   look today. Electron's login item
    and this app's `Run` value have different names; remove the old one. Two things about the
    order. electron-updater starts the installer first and quits 0.1.x after, so wait for
    `Dota 2 Recorder.exe` to go before running its uninstaller, the way `StopRunningApp` waits for
