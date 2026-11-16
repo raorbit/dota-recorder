@@ -114,6 +114,26 @@ func TestTheShutdownHookMarksTheAppAsQuitting(t *testing.T) {
 	}
 }
 
+// Wails' shutdown empties its list of windows for good, and a window added to it after that panics on
+// a goroutine nothing recovers, so a launch, a tray click or a toast click during a quit must not
+// make one. The shell here has no Wails at all: any call into it would panic.
+func TestNoWindowOpensOnceTheQuitHasBegun(t *testing.T) {
+	for name, quit := range map[string]func(*Shell){
+		"the shutdown":    (*Shell).beginShutdown,
+		"the tray's Quit": (*Shell).markQuitting,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &Shell{done: make(chan struct{}), log: slog.New(slog.DiscardHandler)}
+			quit(s)
+			s.OpenWindow()
+			s.onSecondInstance(application.SecondInstanceData{})
+			if s.addWindow(nil) {
+				t.Fatal("a window was handed to Wails after the quit began")
+			}
+		})
+	}
+}
+
 // The window can close a moment before the shutdown that closed it is seen, so the tray hint asks
 // again before it is shown.
 func TestTheTrayHintIsDroppedWhenTheAppQuitsJustAfterTheWindowCloses(t *testing.T) {

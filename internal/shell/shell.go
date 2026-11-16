@@ -94,8 +94,11 @@ type Shell struct {
 	status   func() (StatusReading, bool)
 	prefs    *update.Prefs
 
-	// quitting is set once the app is on its way out, whatever started the quit.
+	// quitting is set once the app is on its way out, whatever started the quit. It is only set with
+	// quitMu held, and a window is only handed to Wails with quitMu held, after a look at the flag:
+	// Wails' shutdown empties its list of windows for good, and a window added after that panics.
 	quitting atomic.Bool
+	quitMu   sync.Mutex
 	// done closes when the app shuts down.
 	done chan struct{}
 
@@ -193,8 +196,16 @@ func (s *Shell) shutdown() {
 // Wails starts to shut down; the end of the Windows session and the installer closing the app's
 // windows reach Wails directly, and this is where those are first seen.
 func (s *Shell) beginShutdown() {
-	s.quitting.Store(true)
+	s.markQuitting()
 	close(s.done)
+}
+
+// markQuitting sets the quitting flag. It runs on the UI thread at the start of Wails' shutdown, so
+// nothing may hold quitMu while waiting on that thread.
+func (s *Shell) markQuitting() {
+	s.quitMu.Lock()
+	defer s.quitMu.Unlock()
+	s.quitting.Store(true)
 }
 
 // wmEndSession is WM_ENDSESSION, which Windows sends once it has asked every app whether the session
@@ -304,10 +315,15 @@ func secondLaunchToast(args []string, dryRun bool) (launchToast, bool) {
 	return launchToast{}, false
 }
 
-// OpenWindow brings the window to the front, creating it if none exists. Call it off the UI thread.
+// OpenWindow brings the window to the front, creating it if none exists, unless the app has begun
+// to quit. Call it off the UI thread.
 func (s *Shell) OpenWindow() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.quitting.Load() {
+		s.log.Info("shell: not opening the window, the app is quitting")
+		return
+	}
 	if s.window != nil {
 		if s.window.IsMinimised() {
 			s.window.UnMinimise()
@@ -332,7 +348,12 @@ func (s *Shell) OpenWindow() {
 		options.InitialPosition = application.WindowXY
 		options.X, options.Y, options.Width, options.Height = bounds.X, bounds.Y, bounds.Width, bounds.Height
 	}
-	window := s.app.Window.NewWithOptions(options)
+	window := application.NewWindow(options)
+	if !s.addWindow(window) {
+		s.log.Info("shell: not opening the window, the app is quitting")
+		return
+	}
+	window.Run()
 	if maximised {
 		// Not through StartState: Wails maximises first and positions second, which leaves a
 		// maximised window pushed off the screen by the remembered offset. Maximising once the window
@@ -344,6 +365,20 @@ func (s *Shell) OpenWindow() {
 	window.RegisterHook(events.Common.WindowClosing, func(*application.WindowEvent) { s.rememberPlacement(window) })
 	window.OnWindowEvent(events.Common.WindowClosing, func(*application.WindowEvent) { s.onWindowClosing(window) })
 	s.window = window
+}
+
+// addWindow hands a new window to Wails unless the app has begun to quit, which is decided under
+// the lock the quitting flag is set under. Wails' NewWithOptions adds a window and runs it in one
+// call, and running it waits on the UI thread, where the shutdown that sets the flag runs: the lock
+// can't be held across that, so the window is added here and run once the lock is let go.
+func (s *Shell) addWindow(window *application.WebviewWindow) bool {
+	s.quitMu.Lock()
+	defer s.quitMu.Unlock()
+	if s.quitting.Load() {
+		return false
+	}
+	s.app.Window.Add(window)
+	return true
 }
 
 // rememberPlacement records where the window is, for the one that replaces it. A maximised or
@@ -516,6 +551,6 @@ func (s *Shell) watchStatus() {
 }
 
 func (s *Shell) quit() {
-	s.quitting.Store(true)
+	s.markQuitting()
 	s.app.Quit()
 }
