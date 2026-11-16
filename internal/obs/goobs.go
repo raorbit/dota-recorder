@@ -250,7 +250,13 @@ func call[T any](s *session, timeout time.Duration, request func() (T, error)) (
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		defer func() { <-s.gate }()
+		var result outcome
+		// The gate is released before the caller hears, so a request it sends straight after this one
+		// never finds the gate still held and reads as one that had to wait its turn.
+		defer func() {
+			<-s.gate
+			done <- result
+		}()
 		// A request that panicked may have left the library mid-request, so the session is dropped as
 		// for one that outlived the library's timeout, and the caller gets an error rather than the app
 		// ending. The gate is released either way.
@@ -259,7 +265,7 @@ func call[T any](s *session, timeout time.Duration, request func() (T, error)) (
 				s.log.Error("obs: a request panicked, dropping the connection", "panic", failure, "stack", string(debug.Stack()))
 				s.markLost()
 				s.closeConn()
-				done <- outcome{zero, fmt.Errorf("OBS request panicked: %v", failure)}
+				result = outcome{zero, fmt.Errorf("OBS request panicked: %v", failure)}
 			}
 		}()
 		value, err := request()
@@ -268,7 +274,7 @@ func call[T any](s *session, timeout time.Duration, request func() (T, error)) (
 			s.markLost()
 			s.closeConn()
 		}
-		done <- outcome{value, err}
+		result = outcome{value, err}
 	}()
 
 	select {
