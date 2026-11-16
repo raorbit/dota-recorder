@@ -61,6 +61,16 @@ const (
 
 	// logEvery spaces repeated lines out at the 10 Hz feed: one a minute, after the first.
 	logEvery = 600
+
+	// unconfirmedRunsBeforeX264 is how many runs of OBS in a row may accept a start and never start it
+	// before an auto-picked hardware encoder is switched to x264. The first one restarts OBS, which
+	// clears a dialog left open or a lost renderer; a fresh OBS failing the same way points at the
+	// encoder. So a run counts once however often it fails: while the healer refuses, since it spaces
+	// restarts out, the same OBS fails again, which says nothing new. A video folder OBS can't record
+	// into fails every run too. The fallback itself leaves the encoder alone while the folder is
+	// missing or its drive has under 50 MB free, which OBS refuses before any encoder opens; a folder
+	// that exists but can't be written to isn't told apart, and still counts toward x264.
+	unconfirmedRunsBeforeX264 = 2
 )
 
 var background = context.Background()
@@ -90,7 +100,11 @@ func (s State) String() string {
 }
 
 // ErrStartNotConfirmed means OBS took StartRecord and then did nothing: its outputs are disabled by a
-// dialog left open, or its renderer is gone. Unlike a rejected request, a fresh OBS fixes that.
+// dialog left open, or its renderer is gone, which a fresh OBS fixes, unlike a rejected request. Or it
+// can't open its encoder, which a fresh OBS alone doesn't fix: once a second run of OBS fails this way
+// the machine switches an auto-picked hardware encoder to x264 (see EncoderFallback). A video folder
+// that is missing or full fails the same way, before OBS opens any encoder; the fallback leaves the
+// encoder alone then.
 var ErrStartNotConfirmed = errors.New("OBS accepted StartRecord but never confirmed OUTPUT_STARTED")
 
 // RecordOutputStatus is a live snapshot of the record output. DurationMs and OutputBytes are nil when
@@ -164,6 +178,19 @@ type noRestarter struct{}
 
 func (noRestarter) RestartOBS(string) bool { return false }
 
+// EncoderFallback switches the recording encoder to x264 when OBS can't start recording with the
+// hardware encoder it was given. The OBS config writer implements it.
+type EncoderFallback interface {
+	// FallBackToX264 switches an auto-picked hardware encoder to x264 in the OBS profile for the rest of
+	// this process, and reports whether it did. A running OBS keeps the profile it loaded, so x264
+	// records from the next OBS launched.
+	FallBackToX264() bool
+}
+
+type noEncoderFallback struct{}
+
+func (noEncoderFallback) FallBackToX264() bool { return false }
+
 // Options wires a Machine.
 type Options struct {
 	Recorder  Recorder
@@ -173,6 +200,8 @@ type Options struct {
 	Publisher Publisher // optional
 	Clock     clock.Source
 	Restarter Restarter // optional
+	// EncoderFallback is optional. Without one the encoder is never switched.
+	EncoderFallback EncoderFallback
 	// AutoClipper is optional. Without one no highlight clips are cut.
 	AutoClipper AutoClipper
 	Logger      *slog.Logger
@@ -190,6 +219,7 @@ type Machine struct {
 	publisher Publisher
 	clock     clock.Source
 	restarter Restarter
+	encoder   EncoderFallback
 	clipper   AutoClipper
 	log       *slog.Logger
 	diff      func(prev, curr *gsi.Frame, state *taggerState, recordConfirmedNanos int64, durationS float64) []PendingMarker
@@ -209,6 +239,15 @@ type Machine struct {
 	renderProbed         bool
 	lastRenderProbeNanos int64
 	lastRenderBroken     bool
+
+	// unconfirmedRuns counts the runs of OBS in a row that accepted a start but never confirmed it: back
+	// to zero on a confirmed start, and after each time the encoder fallback is asked.
+	unconfirmedRuns int
+	// unconfirmedEpoch is the connection of the last run unconfirmedRuns counted, while
+	// unconfirmedRunCounted: from the first count until a confirmed start. Asking the fallback keeps
+	// them, so the run that asked can't count again as the first of the next streak.
+	unconfirmedEpoch      uint64
+	unconfirmedRunCounted bool
 }
 
 // New returns an idle Machine.
@@ -230,6 +269,10 @@ func New(opts Options) *Machine {
 	}
 	if m.restarter == nil {
 		m.restarter = noRestarter{}
+	}
+	m.encoder = opts.EncoderFallback
+	if m.encoder == nil {
+		m.encoder = noEncoderFallback{}
 	}
 	return m
 }
@@ -547,8 +590,10 @@ func (m *Machine) startRecording(frame gsi.Frame) {
 		// recording for the session.
 		m.setState(StateIdle)
 		if errors.Is(err, ErrStartNotConfirmed) {
-			m.log.Warn("fsm: recording not confirmed by OBS, restarting it", "err", err)
-			m.restartOBS("it accepted StartRecord but never started recording")
+			// Which connection took the request, read before anything else: the start held the OBS
+			// controller's lock through its wait, and a reconnect needs that lock, so this is the
+			// connection StartRecord went over.
+			m.startNotConfirmed(err, m.recorder.ConnectionEpoch())
 			return
 		}
 		m.log.Warn("fsm: recording not confirmed by OBS, staying idle", "err", err)
@@ -559,6 +604,8 @@ func (m *Machine) startRecording(frame gsi.Frame) {
 	confirmedNanos := m.clock.Nanos()
 	m.notConnectedCount = 0
 	m.notReadyCount = 0
+	m.unconfirmedRuns = 0
+	m.unconfirmedRunCounted = false
 
 	s := newSession()
 	s.surrogateID = newSurrogateID()
@@ -591,6 +638,36 @@ func (m *Machine) startRecording(frame gsi.Frame) {
 	m.session = s
 	m.setState(StateRecording)
 	m.log.Info("fsm: recording started", "session", s.surrogateID, "anchor", anchor)
+}
+
+// startNotConfirmed handles a start OBS accepted and never confirmed, which went over connection epoch.
+//
+// OBS took the request and did nothing: its outputs are disabled by a dialog left open, its renderer
+// is gone, or its encoder can't open. A fresh OBS fixes the first two, so OBS is restarted. The third
+// fails the fresh OBS too: OBS can offer a hardware encoder it can't open (it offers QSV on any Intel
+// GPU), and that one fails every record start. So once a second run of OBS in a row fails this way,
+// counting each run once (see unconfirmedRunsBeforeX264), an auto-picked hardware encoder is switched
+// to x264 in the profile first. The switch is written before the restart is asked for, because ending
+// OBS relaunches it at once and the relaunch reads the profile as it comes up; if the healer refuses
+// this restart for now, a later failure's restart relaunches OBS on x264 instead. The switch is one
+// way for the rest of the process, and the restart is the rate-limited one every failure asks for, so
+// this can't loop. Asking starts the count from zero, and the run that asked stays counted, so a
+// streak that goes on asks again every second new run of OBS, however often each run fails.
+//
+// Runs are told apart by their connection: a relaunched OBS is reached over a new one. A socket blip
+// to the same OBS makes a new connection too, which can only bring the switch early, never skip it.
+func (m *Machine) startNotConfirmed(err error, epoch uint64) {
+	m.log.Warn("fsm: recording not confirmed by OBS, restarting it", "err", err)
+	if !m.unconfirmedRunCounted || epoch != m.unconfirmedEpoch {
+		m.unconfirmedRuns++
+		m.unconfirmedEpoch = epoch
+		m.unconfirmedRunCounted = true
+	}
+	if m.unconfirmedRuns >= unconfirmedRunsBeforeX264 {
+		m.unconfirmedRuns = 0
+		m.encoder.FallBackToX264()
+	}
+	m.restartOBS("it accepted StartRecord but never started recording")
 }
 
 // callStart turns a panic from the OBS client into an error, so even that un-arms the machine.

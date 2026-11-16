@@ -188,6 +188,7 @@ func Start(opts Options) (*Core, error) {
 	} else {
 		c.live = newLiveOBS(opts, config, clk, c.hub, c.job, logger)
 		machineOptions.Recorder, machineOptions.Thumbs, machineOptions.Restarter = c.live.controller, c.live.thumbnails, c.live.healer
+		machineOptions.EncoderFallback = c.live.writer
 		c.machine = fsm.New(machineOptions)
 		c.live.attach(c.machine, heartbeat)
 		c.status = bridge.StatusSources{
