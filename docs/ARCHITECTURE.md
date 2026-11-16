@@ -171,8 +171,11 @@ and the sweeper then deleted every unstarred recording.
 
 Crash recovery adopts a recording no row points at, as a match with no metadata, only when there is
 some sign it is this app's. It must have a name the recorder writes, be quiet for two minutes, and
-be modified at or after its folder's adoption floor: the time a boot scan first read that folder,
-kept in `orphan-adoption-floors.json` in the data folder. So an upgrade never adopts older files,
+be modified at or after its folder's adoption floor, kept in `orphan-adoption-floors.json` in the
+data folder. A folder's first floor is set by the first boot scan that can read it: the later of
+that scan's start and just after the newest recorder-named file the folder already holds, so a
+clock running behind at that boot can't let the folder's older files in on a later one. A folder
+the boot can't read gets no floor until a boot that can. So an upgrade never adopts older files,
 and a folder newly chosen in Settings never adopts what it already held. A folder's floor is
 dropped at the first boot after it stops being a root (an unplugged archive drive still is one),
 so a folder chosen again starts from a fresh floor. One exception reaches back, for the link alone:
@@ -180,7 +183,10 @@ when the video folder gets its first floor while the journal holds an unfinished
 file, that boot may link the session's recording from five minutes before the session started, still
 within the session's own window, for instance after an install that killed the app mid-match. The
 stored floor stays the scan's, so the import of unclaimed orphans never takes the other files the
-user's own OBS wrote there since the crashed match. Without the floor, a
+user's own OBS wrote there since the crashed match. When the video folder can't be read at all (its
+drive isn't mounted yet), such a session stays in the journal for a boot that can read it, and
+until then the folder gets no new floor and adopts nothing, so the recording isn't imported as a
+row of its own, apart from its markers. Without the floor, a
 recording folder pointed at `Videos` adopted the user's own OBS recordings, which carry the same
 default names, and retention then deleted them. The asymmetry is the reason: a real leftover that
 isn't adopted only stays on disk. One gap is left: a personal OBS recording saved into the folder
