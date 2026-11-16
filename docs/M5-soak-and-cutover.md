@@ -217,8 +217,10 @@ them is mechanical, and the tests name most of them, so a missed one fails.
       that start it releases, once, the unstarred recordings earlier versions adopted from its
       folders before any adoption floor existed, which may be the user's own OBS files: their rows
       leave the library and the files stay where they are. Then it writes
-      `%APPDATA%\dota-recorder\orphan-adoption-release.json`, and never runs the release again
-      while that file is there.
+      `%APPDATA%\dota-recorder\orphan-adoption-release.json`, and while that file is there it
+      never runs the whole release again. A recording it held back only because a clip was still
+      being cut from it is listed in the file under `"retry"`, and decided again at every later
+      start until none waits, when the file is written again without the list.
    3. Quit the Go app from its tray icon too, if it is running, and run:
 
       ```
@@ -230,7 +232,15 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    in the Go app's folder, which 0.1.x only keeps as a previous one and never scans again, so they
    would leave the library for good. If the merge says the file is missing after that start, 0.1.x
    couldn't save its adoption floors or the release failed; its log says which. Start it and quit
-   it again, which retries, then run the merge again.
+   it again, which retries, then run the merge again. It also refuses while the file lists
+   recordings under `"retry"`: 0.1.x decides those again by their ids at its next start, and the
+   merge hands out new ids, one of which can be a listed one that a deleted match had, so a match
+   the merge brought in could be released with them, again for good. Start 0.1.x again, wait until
+   its window shows the library and it has finished any clip it is cutting, quit it from its tray
+   icon and run the merge again. A file that can't be read as 0.1.x's record of the release is
+   refused as well, since it can't say that nothing waits, and 0.1.x never rewrites it: move it out
+   of the folder, start 0.1.x once, which runs the release again on its own library and writes the
+   file anew, quit it and run the merge again.
 
    What it does:
    - **It copies what the Go app made.** Each match whose file is in one of the Go app's folders

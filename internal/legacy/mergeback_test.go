@@ -605,6 +605,78 @@ func TestMergeBackWaitsFor01xsOneTimeReleaseOfItsOldAdoptions(t *testing.T) {
 	}
 }
 
+// 0.1.x lists under "retry" the rows its release held back while a clip was cut from them, and
+// decides them again by id at its next start. The merge hands out fresh ids, so it waits until
+// nothing is listed, and a file that can't say so counts as not done.
+func TestMergeBackWaitsWhile01xStillHasRowsToDecideAgain(t *testing.T) {
+	cases := map[string]struct {
+		marker string
+		wants  []string // in the refusal; none when the merge goes ahead
+	}{
+		"rows listed":       {`{"version":1,"releasedAtMs":1794866826428,"rows":2,"retry":[4,9]}`, []string{"2 recordings", "Start 0.1.x again", "tray"}},
+		"no retry":          {`{"version":1,"releasedAtMs":1794866826428,"rows":0}`, nil},
+		"an empty retry":    {`{"version":1,"releasedAtMs":1794866826428,"rows":0,"retry":[]}`, nil},
+		"written by Go":     {"{\n  \"version\": 1,\n  \"releasedAtMs\": 1794866826428,\n  \"rows\": 3\n}", nil},
+		"cut short":         {`{"version":1,"releasedAt`, []string{"can't be read", "Move it out of the folder"}},
+		"empty":             {``, []string{"can't be read"}},
+		"not an object":     {`[1]`, []string{"can't be read"}},
+		"no rows":           {`{"version":1,"releasedAtMs":1794866826428}`, []string{"can't be read"}},
+		"another version":   {`{"version":2,"releasedAtMs":1794866826428,"rows":0}`, []string{"can't be read"}},
+		"retry not numbers": {`{"version":1,"releasedAtMs":1794866826428,"rows":0,"retry":["4"]}`, []string{"can't be read"}},
+		"retry not a list":  {`{"version":1,"releasedAtMs":1794866826428,"rows":0,"retry":4}`, []string{"can't be read"}},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := newSoaked(t)
+			marker := filepath.Join(s.old.dataDir, ReleaseMarkerName)
+			if err := os.WriteFile(marker, []byte(c.marker), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			before := folderState(t, s.old.dataDir)
+
+			result, err := MergeBack(ctx, s.mergeOptions())
+
+			if c.wants == nil {
+				if err != nil || result.Matches != 3 {
+					t.Fatalf("result %+v, err %v, want the merge to go ahead", result, err)
+				}
+				if content, _ := os.ReadFile(marker); string(content) != c.marker {
+					t.Errorf("the marker was changed to %q", content)
+				}
+				return
+			}
+			if !errors.Is(err, ErrReleasePending) {
+				t.Fatalf("err = %v, want ErrReleasePending", err)
+			}
+			for _, want := range c.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("the refusal doesn't say %q: %v", want, err)
+				}
+			}
+			if after := folderState(t, s.old.dataDir); !reflect.DeepEqual(after, before) {
+				t.Fatal("a refused merge changed the 0.1.x folder")
+			}
+		})
+	}
+
+	t.Run("once 0.1.x has decided them", func(t *testing.T) {
+		s := newSoaked(t)
+		marker := filepath.Join(s.old.dataDir, ReleaseMarkerName)
+		if err := os.WriteFile(marker, []byte(`{"version":1,"releasedAtMs":1,"rows":0,"retry":[3]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := MergeBack(ctx, s.mergeOptions()); !errors.Is(err, ErrReleasePending) {
+			t.Fatalf("err = %v, want ErrReleasePending", err)
+		}
+		if err := os.WriteFile(marker, []byte(`{"version":1,"releasedAtMs":1,"rows":1}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := MergeBack(ctx, s.mergeOptions()); err != nil || result.Matches != 3 {
+			t.Fatalf("result %+v, err %v", result, err)
+		}
+	})
+}
+
 // An older 0.1.x would be handed a database it doesn't know, and a newer schema has columns this
 // merge wouldn't copy.
 func TestMergeBackRefusesADatabaseAtAnotherSchemaVersion(t *testing.T) {

@@ -197,6 +197,9 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 			"before them), start it once, quit it from its tray icon when its window shows the library, and run "+
 			"this again. If the file is still missing, 0.1.x's log says why", ErrReleasePending, marker)
 	}
+	if err := checkReleaseDone(marker); err != nil {
+		return MergeResult{}, err
+	}
 	original, err := os.ReadFile(settingsPath)
 	if err != nil {
 		return MergeResult{}, fmt.Errorf("%w: %s has no %s", ErrNoLegacyLibrary, opts.LegacyDataDir, settingsFileName)
@@ -275,6 +278,48 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	opts.Logger.Info("legacy: merged this app's library into 0.1.x's", "matches", result.Matches,
 		"clips", result.Clips, "stars", result.Stars, "backup", backup)
 	return result, nil
+}
+
+// releaseMarker is the file 0.1.x writes once its release has run. It lists under retry the rows it
+// held back only because a clip was still being cut from them, and writes the file again without
+// the list once none waits.
+type releaseMarker struct {
+	Version      *int    `json:"version"`
+	ReleasedAtMs *int64  `json:"releasedAtMs"`
+	Rows         *int64  `json:"rows"`
+	Retry        []int64 `json:"retry"`
+}
+
+// checkReleaseDone refuses while 0.1.x's release marker lists rows it will decide again. 0.1.x does
+// that by id on its next start, and the merge hands out fresh ids: a deleted top id is handed out
+// again, so a merged row could take a listed id and be released, from a folder 0.1.x never scans,
+// out of the library for good. A file that can't be read as the marker refuses too, since it can't
+// say that nothing waits. It is only read.
+func checkReleaseDone(path string) error {
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("%w: read %s: %w", ErrReleasePending, path, err)
+	}
+	var marker releaseMarker
+	err = json.Unmarshal(content, &marker)
+	if err == nil && (marker.Version == nil || *marker.Version != 1 || marker.ReleasedAtMs == nil || marker.Rows == nil) {
+		err = errors.New(`it doesn't have the "version":1, "releasedAtMs" and "rows" 0.1.x writes`)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %s can't be read as 0.1.x's record of that release (%v), so it can't say whether "+
+			"0.1.x still has recordings to decide again, and 0.1.x never rewrites a file it can't read. Move it "+
+			"out of the folder, start 0.1.x once, which runs the release again on its own library and writes the "+
+			"file anew, quit it from its tray icon when its window shows the library, and run this again",
+			ErrReleasePending, path, err)
+	}
+	if len(marker.Retry) > 0 {
+		return fmt.Errorf("%w: %s lists %s 0.1.x held back from that release while a clip was being cut from "+
+			"them, and 0.1.x decides them again at its next start, by an id the merge could hand to one of this "+
+			"app's recordings. Start 0.1.x again, wait until its window shows the library and it has finished "+
+			"any clip it is cutting, quit it from its tray icon, and run this again. If the file still lists "+
+			"them, 0.1.x's log says why", ErrReleasePending, path, plural(len(marker.Retry), "recording", "recordings"))
+	}
+	return nil
 }
 
 // mergeRow is what the merge needs to know about a matches row.
