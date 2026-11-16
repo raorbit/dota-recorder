@@ -28,6 +28,25 @@ const (
 	// was measured landing at about 8 s, so this leaves room while still bounding a wedged OBS.
 	startConfirmTimeout = 15 * time.Second
 
+	// stopConfirmTimeout is how long one start attempt waits for OBS to report the previous recording's
+	// OUTPUT_STOPPED. OBS answers StopRecord at once but closes the file later, about 0.6 s in live runs
+	// for files from 0.4 to 2.2 GB, and rejects a StartRecord sent in between. It's kept short because
+	// the wait holds the state machine's lock and this one, which the stop button, the silence watchdog
+	// and the reconnect tick all need. An attempt that runs out sends nothing and fails, so the state
+	// machine stays idle and the next frame waits again.
+	stopConfirmTimeout = 2 * time.Second
+
+	// stopGiveUp is how long after a stop the starts keep waiting for its OUTPUT_STOPPED before sending
+	// StartRecord without it. A slow close gets this long, and past it the event is taken as lost, since
+	// a lost event must not end recording for good. OBS still rejects the StartRecord if it is in fact
+	// recording, and the next attempt's corrective stop deals with that.
+	stopGiveUp = 15 * time.Second
+
+	// stopSettle is the gap kept between OUTPUT_STOPPED and the next StartRecord, for the failure
+	// described on awaitOutputIdle. It's a margin picked from a handful of runs, not a figure OBS
+	// documents.
+	stopSettle = 200 * time.Millisecond
+
 	// audioIdleReleaseMS is how long after the last attach the captures stay while nothing records. A
 	// start that isn't ready re-attaches on every frame, so this only runs out once no match is arming.
 	audioIdleReleaseMS = 30_000
@@ -45,6 +64,10 @@ const (
 	renderProbeTempPrefix = "dotarec-render-probe-"
 )
 
+// errStillStopping fails a start attempt that sent nothing because OBS hasn't finished the stop
+// before it. It deliberately doesn't wrap fsm.ErrStartNotConfirmed, which would restart a healthy OBS.
+var errStillStopping = errors.New("OBS is still closing the previous recording")
+
 // sceneSetup is what the Controller needs from the scene configurer.
 type sceneSetup interface {
 	EnsureSceneReady(c client, attachAudio bool) (audioApplied bool, err error)
@@ -56,9 +79,9 @@ type clientRef struct {
 }
 
 // Controller drives OBS over obs-websocket. Connect, disconnect, start and stop share mu, so a
-// reconnect tick can't replace the client in the middle of a start that is waiting for OUTPUT_STARTED.
-// That's safe to hold across the wait because the socket reader never takes mu: it only flips health
-// flags and wakes the waiter.
+// reconnect tick can't replace the client in the middle of a start that is waiting for OUTPUT_STOPPED
+// or OUTPUT_STARTED. That's safe to hold across the waits because the socket reader never takes mu: it
+// only flips health flags and wakes the waiter.
 type Controller struct {
 	settings *settings.Store
 	health   *Health
@@ -69,6 +92,14 @@ type Controller struct {
 	log      *slog.Logger
 
 	startConfirmWait time.Duration
+	stopConfirmWait  time.Duration
+	stopGiveUpAfter  time.Duration
+	stopSettleFor    time.Duration
+
+	// closing is closed when shutdown begins, so a start waiting out the previous stop gives up rather
+	// than hold Close behind it.
+	closing     chan struct{}
+	closingOnce sync.Once
 
 	mu           sync.Mutex
 	current      atomic.Pointer[clientRef]
@@ -108,7 +139,9 @@ func NewController(opts ControllerOptions) *Controller {
 }
 
 func newController(store *settings.Store, health *Health, events *Events, scene sceneSetup, dial dialFunc, clk clock.Source, logger *slog.Logger) *Controller {
-	return &Controller{settings: store, health: health, events: events, scene: scene, dial: dial, clock: clk, log: logger, startConfirmWait: startConfirmTimeout}
+	return &Controller{settings: store, health: health, events: events, scene: scene, dial: dial, clock: clk, log: logger,
+		startConfirmWait: startConfirmTimeout, stopConfirmWait: stopConfirmTimeout, stopGiveUpAfter: stopGiveUp, stopSettleFor: stopSettle,
+		closing: make(chan struct{})}
 }
 
 var _ fsm.Recorder = (*Controller)(nil)
@@ -257,6 +290,7 @@ func (c *Controller) connect() error {
 	c.audioApplied = nil // a new connection, maybe a new OBS, has nothing applied yet
 	c.audioRetryAtNanos = 0
 	c.events.Reset()
+	c.events.cancelExpectedStop() // a stop sent on the old connection reports nothing on this one
 	return nil
 }
 
@@ -411,16 +445,28 @@ func (c *Controller) StartRecording() error {
 	// start, silently breaking this and every later match.
 	if c.health.IsRecording() {
 		c.log.Warn("obs: still flagged as recording at StartRecord, issuing a corrective StopRecord")
+		c.events.expectStopped()
 		_, stopErr := cl.StopRecord(requestTimeout)
 		switch {
 		case stopErr == nil:
+			// Stopped, and the wait below holds the start until OBS has closed the file.
 			c.health.SetRecording(false)
 		case !c.health.IsRecording():
+			// Its STOPPED may have landed before the wait was armed, so there is nothing to wait for.
+			c.events.cancelExpectedStop()
 			c.log.Info("obs: the corrective stop found no active output, proceeding")
 		default:
+			c.events.cancelExpectedStop()
 			// Keep the flag, so the next match retries this instead of skipping it forever.
 			return fmt.Errorf("corrective StopRecord before StartRecord failed: %w", stopErr)
 		}
+	}
+
+	// A recording that follows another straight away (a roll to the next match, a manual stop
+	// mid-match, the corrective stop above) gets here while OBS is still closing the previous file, and
+	// a StartRecord sent then is rejected at best.
+	if err := c.awaitPreviousStop(); err != nil {
+		return err
 	}
 
 	if err := cl.StartRecord(requestTimeout); err != nil {
@@ -445,9 +491,35 @@ func (c *Controller) StartRecording() error {
 // stopQuietly cleans up a start that was never confirmed. On any failure the flag is left, so the next
 // match's corrective stop fires.
 func (c *Controller) stopQuietly(cl client) {
+	// Armed like any other stop: when the healer declines to restart OBS, the next frame starts again
+	// on this same connection and must wait this stop out too.
+	c.events.expectStopped()
 	if _, err := cl.StopRecord(requestTimeout); err == nil {
 		c.health.SetRecording(false)
+		return
 	}
+	c.events.cancelExpectedStop()
+}
+
+// awaitPreviousStop holds a start until OBS has finished the stop before it. mu is held, which is safe
+// because the socket reader that delivers OUTPUT_STOPPED never takes it. errStillStopping is not a
+// start that went unconfirmed: nothing was sent, so the state machine just stays idle and the next
+// frame waits on the same stop.
+func (c *Controller) awaitPreviousStop() error {
+	switch c.events.awaitOutputIdle(c.stopConfirmWait, c.stopSettleFor, c.closing) {
+	case outputWaitCancelled:
+		return errors.New("shutting down while OBS finished the previous recording")
+	case outputStillStopping:
+		waited := c.events.stopExpectedFor()
+		if waited < c.stopGiveUpAfter {
+			// Sending nothing matters: retrying StartRecord frame after frame is what lands one on the
+			// instant the stop completes.
+			return errStillStopping
+		}
+		c.log.Warn("obs: OBS has not reported the previous recording stopped, sending StartRecord anyway", "since_stop", waited)
+		c.events.cancelExpectedStop()
+	}
+	return nil
 }
 
 // StopRecording returns the saved file's path, from the response or, failing that, the STOPPED event.
@@ -459,8 +531,12 @@ func (c *Controller) StopRecording() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	// The answer only means OBS took the request, and it is still closing the file. A start that
+	// follows at once waits for its OUTPUT_STOPPED.
+	c.events.expectStopped()
 	path, err := cl.StopRecord(requestTimeout)
 	if err != nil {
+		c.events.cancelExpectedStop()
 		return "", fmt.Errorf("OBS StopRecord failed: %w", err)
 	}
 	if strings.TrimSpace(path) == "" {
@@ -563,6 +639,8 @@ func (c *Controller) disconnectQuietly() {
 
 // Close ends the connection, for shutdown.
 func (c *Controller) Close() {
+	// Before the lock, which a start waiting out the previous stop holds.
+	c.closingOnce.Do(func() { close(c.closing) })
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.disconnectQuietly()
