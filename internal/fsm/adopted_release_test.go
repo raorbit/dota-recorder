@@ -1,6 +1,7 @@
 package fsm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -563,12 +564,12 @@ func TestTheReleaseMarkerIsTheFormatBothAppsKeep(t *testing.T) {
 	}
 }
 
-// 0.1.x writes the marker with Jackson's pretty printer, and both apps only look for the file: a marker
-// either app wrote, or one that can't be read, means the release was done.
+// 0.1.x writes the marker with Jackson's pretty printer: a marker either app wrote, with no rows left
+// to decide again, means the release was done.
 func TestAMarkerTheOtherAppWroteSkipsTheRelease(t *testing.T) {
 	for name, content := range map[string]string{
-		"0.1.x's":    "{\r\n  \"version\" : 1,\r\n  \"releasedAtMs\" : 1763100000000,\r\n  \"rows\" : 37\r\n}",
-		"unreadable": "not json",
+		"0.1.x's":                          "{\r\n  \"version\" : 1,\r\n  \"releasedAtMs\" : 1763100000000,\r\n  \"rows\" : 37\r\n}",
+		"0.1.x's with an empty retry list": "{\r\n  \"version\" : 1,\r\n  \"releasedAtMs\" : 1763100000000,\r\n  \"rows\" : 37,\r\n  \"retry\" : [ ]\r\n}",
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
@@ -743,6 +744,168 @@ func TestWithNoReleaseOwedRetentionIsHeldOffNothing(t *testing.T) {
 			recovery.Run(ctx)
 			if got := recovery.AdoptedRowsHeldBefore(); got != math.MinInt64 {
 				t.Errorf("held before %d after the boot, want nothing held", got)
+			}
+		})
+	}
+}
+
+// releaseMarkerFrom writes the marker as 0.1.x does, with Jackson's pretty printer.
+func (f *fixture) releaseMarkerFrom(releasedAtMs int64, rows int, retry ...int64) string {
+	f.t.Helper()
+	content := fmt.Sprintf("{\r\n  \"version\" : 1,\r\n  \"releasedAtMs\" : %d,\r\n  \"rows\" : %d", releasedAtMs, rows)
+	if len(retry) > 0 {
+		ids := make([]string, len(retry))
+		for i, id := range retry {
+			ids[i] = fmt.Sprint(id)
+		}
+		content += ",\r\n  \"retry\" : [ " + strings.Join(ids, ", ") + " ]"
+	}
+	content += "\r\n}"
+	writeFile(f.t, f.releaseMarkerPath(), content)
+	return content
+}
+
+func (f *fixture) clipsCut(parentID int64) {
+	f.t.Helper()
+	if _, err := f.raw().ExecContext(ctx, `UPDATE clips SET status = 'ready' WHERE parent_match_id = ?`, parentID); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+func (f *fixture) wantMarker(releasedAtMs int64, rows int, retry ...int64) {
+	f.t.Helper()
+	marker := f.releaseMarker()
+	want := map[string]string{"version": "1", "releasedAtMs": fmt.Sprint(releasedAtMs), "rows": fmt.Sprint(rows)}
+	if len(retry) > 0 {
+		content, _ := json.Marshal(retry)
+		want["retry"] = string(content)
+	}
+	got := map[string]string{}
+	for key, value := range marker {
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, value); err != nil {
+			f.t.Fatal(err)
+		}
+		got[key] = compact.String()
+	}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		f.t.Fatalf("marker = %v, want %v", got, want)
+	}
+}
+
+// 0.1.x kept a row back from its release while a clip was being cut from it, and listed it in the
+// marker's retry list. The marker is there, but the release isn't done: until the clip is cut the row
+// waits, held from retention until the boot has looked, with the marker as it was, and the first boot
+// after the clip is cut decides it again by the same rules and drops the list.
+func TestARowTheOtherAppKeptForAClipBeingCutIsDecidedAgainOnceItIsCut(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	releasedAt := time.Now().Add(-24 * time.Hour).UnixMilli()
+	personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo())
+	cutting := f.adoptedBeforeTheFloors(personal, aMonthAgo())
+	f.clipStillToCut(cutting)
+	content := f.releaseMarkerFrom(releasedAt, 3, cutting)
+
+	waiting := f.newRecovery()
+	if !f.keptRow(cutting).AdoptedBefore(waiting.AdoptedRowsHeldBefore()) {
+		t.Fatal("the row in the retry list should be held from retention until the boot has looked")
+	}
+	waiting.Run(ctx)
+
+	if row := f.keptRow(cutting); row.VideoPath != personal {
+		t.Fatalf("the row = %+v, want it kept on its file while the clip is cut", row)
+	}
+	if got, err := os.ReadFile(f.releaseMarkerPath()); err != nil || string(got) != content {
+		t.Errorf("marker = %q, %v, want it as it was while the row waits", got, err)
+	}
+	f.clipsCut(cutting)
+
+	f.newRecovery().Run(ctx)
+
+	if row := f.keptRow(cutting); row.VideoPath != "" {
+		t.Errorf("the row = %+v, want its video dropped, kept for its clip", row)
+	}
+	wantUntouched(t, personal)
+	f.wantMarker(releasedAt, 4)
+}
+
+// The release here does the same: a row it keeps only for a clip being cut goes in the retry list, and
+// a later boot takes it up.
+func TestTheReleaseListsARowItKeepsForAClipBeingCutAndALaterBootTakesItUp(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo())
+	bare := f.adoptedBeforeTheFloors(personal, aMonthAgo())
+	other := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-02 18-30-12.mkv"), "the user's own too"), longAgo())
+	cutting := f.adoptedBeforeTheFloors(other, aMonthAgo())
+	f.clipStillToCut(cutting)
+
+	f.newRecovery().Run(ctx)
+
+	f.wantReleased(bare)
+	var releasedAt int64
+	if err := json.Unmarshal(f.releaseMarker()["releasedAtMs"], &releasedAt); err != nil {
+		t.Fatal(err)
+	}
+	f.wantMarker(releasedAt, 1, cutting)
+	f.clipsCut(cutting)
+
+	f.newRecovery().Run(ctx)
+
+	if row := f.keptRow(cutting); row.VideoPath != "" {
+		t.Errorf("the row = %+v, want its video dropped", row)
+	}
+	wantUntouched(t, personal, other)
+	f.wantMarker(releasedAt, 2)
+}
+
+// An id in the retry list whose row was created after the release is another row under a reused id,
+// so it is left alone, and the list, with nothing left in it, is dropped.
+func TestARetryIDARowCreatedSinceTheReleaseReusesIsLeftAlone(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	releasedAt := aMonthAgo() - 24*60*60_000
+	reused := f.adoptedBeforeTheFloors(
+		modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "a crash orphan"), longAgo()), aMonthAgo())
+	f.releaseMarkerFrom(releasedAt, 3, reused)
+
+	f.newRecovery().Run(ctx)
+
+	if row := f.keptRow(reused); row.VideoPath == "" {
+		t.Errorf("the row = %+v, want it kept", row)
+	}
+	f.wantMarker(releasedAt, 3)
+}
+
+// A marker that is there but can't be read may hold rows still to decide, so it releases nothing and
+// retention stays off the adopted rows, and the file is left for the user or the other app to mend.
+func TestAMarkerThatCannotBeReadReleasesNothingAndKeepsRetentionOff(t *testing.T) {
+	for name, content := range map[string]string{
+		"not json":                  "not json",
+		"no releasedAtMs":           `{"version":1,"rows":0}`,
+		"a fractional releasedAtMs": `{"version":1,"releasedAtMs":1763100000000.5,"rows":0}`,
+		"a quoted row count":        `{"version":1,"releasedAtMs":1763100000000,"rows":"0"}`,
+		"a retry that isn't ids":    `{"version":1,"releasedAtMs":1763100000000,"rows":0,"retry":["7"]}`,
+		"a retry that isn't a list": `{"version":1,"releasedAtMs":1763100000000,"rows":0,"retry":7}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			videos := f.chooseVideoDir("Videos")
+			row := f.adoptedBeforeTheFloors(
+				modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo()), aMonthAgo())
+			writeFile(t, f.releaseMarkerPath(), content)
+
+			recovery := f.newRecovery()
+			recovery.Run(ctx)
+
+			if !f.keptRow(row).AdoptedBefore(recovery.AdoptedRowsHeldBefore()) {
+				t.Error("the row should stay held from retention while the marker can't be read")
+			}
+			if got, err := os.ReadFile(f.releaseMarkerPath()); err != nil || string(got) != content {
+				t.Errorf("marker = %q, %v, want it untouched", got, err)
+			}
+			if !strings.Contains(f.logs.text(), "could not read the record of the release") {
+				t.Errorf("no warning logged:\n%s", f.logs.text())
 			}
 		})
 	}
