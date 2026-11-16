@@ -202,10 +202,16 @@ The floors only stop new adoptions. Rows that 0.1.x versions from before them al
 plain matches with no metadata, may be the user's own OBS recordings, and retention would still
 delete or move them. So the first boot with saved floors releases them once: an unstarred adopted
 row older than its folder's floor leaves the library and its file stays where it is (a row with
-clips keeps itself and its clips and drops only its video). This app's own residue, the source of a
-whole archived copy whose row stays, and a row with a clip still being cut are kept. The boot
-writes `orphan-adoption-release.json` in the data folder after the change commits, and either app
-skips the release once that file exists, so it runs once whichever app boots first.
+clips keeps itself and its clips and drops only its video). This app's own residue, the source of an
+archived copy whose row stays, and a row with a clip still being cut are kept. The source is kept
+when its copy reads whole, and also when the copy is cut short or can't be read: that file may be
+the match's only whole original, and this app never moves a row back onto an original (0.1.x
+releases the row and its orphan scan puts the copy's row back on the file instead). The boot writes
+`orphan-adoption-release.json` in the data folder after the change commits, and either app skips the
+release once that file exists, so it runs once whichever app boots first. It waits for a later boot
+only while a recording that crashed with no file is still in the journal and the video folder had no
+floor when the boot began, since linking that recording may reach back past where the folder's floor
+will be.
 
 ## What the window can't do for itself
 

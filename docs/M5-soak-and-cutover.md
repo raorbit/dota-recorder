@@ -335,7 +335,11 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      once: on every machine that ran the soak, since step 2 waits for that, and wherever the
      release of step 7 started before the hand-over reached it. Where 0.1.x's release never ran,
      or failed or found its floors unsaved, the Go app's first launch does it, before its sweeper
-     or archiver can treat such a row, maybe the user's own OBS recording, as one of its own;
+     or archiver can treat such a row, maybe the user's own OBS recording, as one of its own. The
+     one exception: if that launch finds a recording that crashed with no file still in the
+     journal and the video folder has no floor yet, the release waits for the launch that recovers
+     it. The Go app also keeps a few rows 0.1.x would release: one whose file may be the only whole
+     original of an archived copy that is cut short or can't be read;
    - 0.1.x's journal may hold a recording that was live when it was last killed: crash recovery
      handles that already, and it is the same code path as any crash.
 6. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
