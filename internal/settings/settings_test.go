@@ -462,10 +462,19 @@ func TestASavedFileHoldsOnlyKeysThatZeroOneXDeclares(t *testing.T) {
 	requireOnlyLegacyKeysInFile(t, filepath.Join(dir, fileName))
 }
 
-// capturedLog is a logger whose output the test reads back.
+// capturedLog is a logger whose output the test reads back. It leaves out the time, whose digits
+// could hold a value a test checks the log never shows.
 func capturedLog() (*slog.Logger, *strings.Builder) {
 	var out strings.Builder
-	return slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelWarn})), &out
+	return slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{
+		Level: slog.LevelWarn,
+		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+			if len(groups) == 0 && attr.Key == slog.TimeKey {
+				return slog.Attr{}
+			}
+			return attr
+		},
+	})), &out
 }
 
 // 0.1.x reads keys exactly. A hand edit can leave "retentionCapGB" beside the real "retentionCapGb",
@@ -495,6 +504,10 @@ func TestAKeyThatOnlyDiffersFromASettingInCaseIsIgnored(t *testing.T) {
 			}
 			if !strings.Contains(logged.String(), "level=WARN") || !strings.Contains(logged.String(), "setting="+c.setting) {
 				t.Errorf("the ignored key wasn't logged: %s", logged)
+			}
+			// A time could hold 40 or 2000 itself.
+			if strings.Contains(logged.String(), slog.TimeKey+"=") {
+				t.Fatalf("the captured log has the time in it, so the value checks below could match it: %s", logged)
 			}
 			for _, value := range []string{"40", "2000", "tok-"} {
 				if strings.Contains(logged.String(), value) {
