@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/raorbit/dota-recorder-go/internal/procs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 )
 
@@ -39,7 +40,13 @@ type ConfigWriter struct {
 	version   string
 	log       *slog.Logger
 
-	mu          sync.Mutex
+	// diskSpace reads the free space OBS checks before a record start. A test swaps it to fake a
+	// nearly full drive.
+	diskSpace func(path string) (free, total uint64, err error)
+
+	mu sync.Mutex
+	// autoEncoder is the probe's pick for this process, and x264 once FallBackToX264 found OBS can't
+	// open that one.
 	autoEncoder string
 }
 
@@ -63,6 +70,7 @@ func NewConfigWriter(opts ConfigWriterOptions) *ConfigWriter {
 		sourceDir: opts.SourceDir,
 		version:   opts.Version,
 		log:       opts.Logger,
+		diskSpace: procs.DiskSpace,
 	}
 }
 
@@ -118,7 +126,7 @@ func generatePassword() string {
 
 // resolveEncoder returns the user's choice, or the GPU probe's for a blank "auto". The probe's answer
 // is cached for this process but never saved, so the UI keeps showing Auto and a swapped GPU re-probes
-// on the next launch.
+// on the next launch. FallBackToX264 replaces the cached answer, so every later write keeps x264.
 func (w *ConfigWriter) resolveEncoder(s *settings.Settings) string {
 	if strings.TrimSpace(s.Encoder) != "" {
 		return s.Encoder
@@ -130,6 +138,93 @@ func (w *ConfigWriter) resolveEncoder(s *settings.Settings) string {
 		}
 	}
 	return w.autoEncoder
+}
+
+// obsMinFreeBytes is the free space below which OBS 32.1.2 turns a record start down: 50 MB
+// (MBYTES_LEFT_STOP_REC, in MiB, in OBSBasic_Recording.cpp).
+const obsMinFreeBytes = 50 << 20
+
+// FallBackToX264 switches an auto-picked hardware encoder to x264 for the rest of this process and
+// rewrites basic.ini, for an encoder OBS offers but can't open. OBS offers QSV on any Intel GPU, and
+// AMF after a check that never opens an encode session, while its own x264 fallback only replaces an
+// encoder it didn't register. When the one it offers then fails to open, every record start shows an
+// error dialog in OBS and never starts the output, restart or not; some drivers crash OBS there
+// instead. The state machine asks once a second run of OBS in a row fails that way, or as soon as an
+// OBS crashed while it started recording. The profile names the one token as both the recording and
+// the streaming encoder, and the default Stream quality records with the latter, so both switch. A
+// running OBS keeps the profile it loaded, so x264 records from the next OBS launched: the caller's
+// restart, or the supervisor's relaunch of an OBS that crashed.
+//
+// Nothing is switched while the video folder is missing (an unplugged drive), or its drive has under
+// obsMinFreeBytes free. OBS turns a start down for either before it opens any encoder, on every run,
+// so it looks just like an encoder that can't open, and switching then would only CPU-encode every
+// match for the rest of the process once the folder is back. That is logged instead, and the next call
+// checks again. A folder that exists but OBS can't write into (read-only media, changed permissions,
+// Controlled Folder Access) isn't told apart: OBS opens the encoder before it fails to create the
+// file, so those starts still bring the switch.
+//
+// Only Auto is switched. An encoder picked in Settings is the user's: it's kept, and the failure
+// logged. Settings aren't touched, so the UI keeps showing Auto, and the next launch probes the GPU
+// again, since a driver update may have fixed the encoder by then.
+//
+// It reports whether the profile now names x264 where it named a hardware encoder. It reports false
+// when there was nothing to switch, the folder can't take a recording, or the profile couldn't be
+// written; the probed encoder is then kept, so the next call tries again.
+func (w *ConfigWriter) FallBackToX264() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	s := w.settings.Get()
+	if refusal := w.folderRefusal(s.VideoDir); refusal != "" {
+		w.log.Warn("obs: not switching the encoder to x264: " + refusal)
+		return false
+	}
+	if strings.TrimSpace(s.Encoder) != "" {
+		if s.Encoder != encoderX264 {
+			w.log.Warn("obs: OBS fails to start recording with the encoder picked in Settings; keeping it. Set the encoder to Auto or x264 if matches stop recording",
+				"encoder", s.Encoder)
+		}
+		return false
+	}
+	probed := w.resolveEncoder(s)
+	if probed == encoderX264 {
+		return false // already on the encoder every PC can run
+	}
+	w.autoEncoder = encoderX264
+	if err := w.writeProfile(); err != nil {
+		// With x264 left cached, the next call would find nothing to switch while basic.ini still named
+		// the encoder OBS can't open.
+		w.autoEncoder = probed
+		w.log.Warn("obs: could not switch the OBS profile to x264", "from", probed, "err", err)
+		return false
+	}
+	w.log.Warn("obs: switching the encoder from the auto-picked one to x264 until the app restarts: OBS fails to start recording with it (an encoder it offers but can't open, e.g. on an outdated GPU driver)",
+		"from", probed)
+	return true
+}
+
+// folderRefusal says why OBS would turn down a record start into folder before it opens any encoder,
+// or returns blank when it wouldn't or that can't be told. OBS 32.1.2's StartRecording checks two
+// things first: that the folder exists (OutputPathValid, which asks QDir(path).exists()), and that its
+// drive has obsMinFreeBytes free to this user (LowDiskSpace, which reads the bytes available to the
+// caller, as DiskSpace does). Either failing shows an error dialog in OBS and starts nothing. A check
+// that can't be made blames nothing, so a broken encoder is still switched.
+func (w *ConfigWriter) folderRefusal(folder string) string {
+	if strings.TrimSpace(folder) == "" {
+		return ""
+	}
+	if info, err := os.Stat(folder); err != nil || !info.IsDir() {
+		return fmt.Sprintf("the video folder %s doesn't exist (is its drive unplugged?), and OBS won't record into a missing folder, whatever the encoder", folder)
+	}
+	free, _, err := w.diskSpace(folder)
+	if err != nil {
+		w.log.Debug("obs: could not read the video folder's free space", "dir", folder, "err", err)
+		return ""
+	}
+	if free < obsMinFreeBytes {
+		return fmt.Sprintf("the drive holding the video folder %s has %d MB free, and OBS won't record with under 50 MB free, whatever the encoder", folder, free>>20)
+	}
+	return ""
 }
 
 func (w *ConfigWriter) firstRunCopy() error {

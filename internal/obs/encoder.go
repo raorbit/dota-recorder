@@ -25,6 +25,12 @@ const (
 // EncoderProbe picks the recording encoder from the installed GPU: a hardware encoder when one exists,
 // so recording doesn't take CPU from Dota, with x264 as the universal fallback. It's a vendor heuristic
 // over the GPU names, because a true capability check would need OBS running.
+//
+// Nothing here checks that the pick opens. Two things cover one that doesn't: OBS itself swaps the
+// token for x264 at startup when it didn't register that encoder, and ConfigWriter.FallBackToX264
+// swaps an auto pick for x264 when OBS did register it but record starts keep failing. That second
+// case is real: OBS registers QSV on any Intel GPU, and AMF after creating the encoder without ever
+// opening a session, so either can register on a PC whose driver then can't open it.
 type EncoderProbe struct {
 	gpuNames func() ([]string, error)
 	log      *slog.Logger
