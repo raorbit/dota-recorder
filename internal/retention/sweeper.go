@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -172,7 +173,7 @@ func (s *Sweeper) LowDisk() *LowDiskState {
 // Run sweeps a minute after it starts and then an hour after each pass ends, until ctx is cancelled.
 // The delay keeps the first pass clear of startup.
 func (s *Sweeper) Run(ctx context.Context) {
-	runEvery(ctx, sweepInitialDelay, sweepInterval, s.Pass)
+	runEvery(ctx, s.log, sweepInitialDelay, sweepInterval, s.Pass)
 }
 
 // Pass is one scheduled pass: a sweep, then the free-space check, so the check sees the disk after
@@ -693,7 +694,7 @@ func emptyResult(total, capBytes int64) SweepResult {
 }
 
 // runEvery calls pass after initialDelay and then interval after each pass ends, until ctx is done.
-func runEvery(ctx context.Context, initialDelay, interval time.Duration, pass func(context.Context)) {
+func runEvery(ctx context.Context, log *slog.Logger, initialDelay, interval time.Duration, pass func(context.Context)) {
 	timer := time.NewTimer(initialDelay)
 	defer timer.Stop()
 	for {
@@ -702,7 +703,23 @@ func runEvery(ctx context.Context, initialDelay, interval time.Duration, pass fu
 			return
 		case <-timer.C:
 		}
-		pass(ctx)
+		runGuarded(ctx, log, pass)
 		timer.Reset(interval)
 	}
+}
+
+// runGuarded runs one pass and turns a panic in it into a logged error, so it skips only that pass
+// and the next tick tries again. The release build has no stderr, so a panic left to escape would end
+// the whole app, and OBS with it, mid-recording. A pass cut off part way leaves nothing a later one
+// could act on wrongly: every lock it takes is released by a defer, a sweep's claim changes nothing in
+// the database, so a file is unlinked only by the pass that claimed its row, and a folder marked as
+// cleared of unfinished copies only has a leftover kept for the next run.
+func runGuarded(ctx context.Context, log *slog.Logger, pass func(context.Context)) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			log.Error("retention: a pass failed unexpectedly, the next one tries again", "panic", failure,
+				"stack", string(debug.Stack()))
+		}
+	}()
+	pass(ctx)
 }

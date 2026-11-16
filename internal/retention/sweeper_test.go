@@ -1,14 +1,18 @@
 package retention
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1194,5 +1198,72 @@ func TestTheBudgetSumSaturatesInsteadOfWrapping(t *testing.T) {
 
 	if result.CapBytes != math.MaxInt64 || len(result.DeletedIDs) != 0 || !exists(f.at("old.mp4")) {
 		t.Fatalf("result = %+v, want the budget saturated and nothing deleted", result)
+	}
+}
+
+// A panic in a scheduled pass would end the whole app, OBS with it. It is logged with its stack, and
+// the next tick runs as usual.
+func TestAPanickingPassIsLoggedAndTheNextTickRunsAgain(t *testing.T) {
+	var logged bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logged, nil))
+	running, cancel := contextWithCancel()
+	defer cancel()
+	passes := 0
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runEvery(running, log, 0, time.Millisecond, func(context.Context) {
+			passes++
+			if passes == 1 {
+				panic("boom")
+			}
+			cancel()
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the loop stopped ticking after a panicking pass")
+	}
+	if passes != 2 {
+		t.Fatalf("passes = %d, want the panicking one and the next", passes)
+	}
+	if out := logged.String(); !strings.Contains(out, "boom") || !strings.Contains(out, "runGuarded") {
+		t.Fatalf("the panic should be logged with its stack, got %q", out)
+	}
+}
+
+// A pass cut off by a panic between the claim and the unlink releases the maintenance lock, and its
+// claim holds nothing over: the row starred since is safe from the next pass.
+func TestAPassCutOffBetweenTheClaimAndTheUnlinkLeavesNothingBehind(t *testing.T) {
+	f := newArchiveFixture(t)
+	f.addArchive("hdd", 1)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "a.mp4", "a.jpg", gib, 1_000, false)
+	f.seedIn(f.videoDir, "b.mp4", "b.jpg", gib, 2_000, false)
+	f.seedIn(f.videoDir, "c.mp4", "c.jpg", gib, 3_000, false)
+	lock := &sync.Mutex{}
+	hooked := &hookedStore{Store: f.db, afterMatchClaim: func() { panic("boom") }}
+	archiver := f.archiver(f.sweeper(func(o *SweeperOptions) { o.Store = hooked; o.Lock = lock }))
+
+	runGuarded(ctx, quietLog(), func(ctx context.Context) { archiver.Archive(ctx) })
+
+	if !lock.TryLock() {
+		t.Fatal("the maintenance lock is still held after the panic")
+	}
+	lock.Unlock()
+	if !exists(f.at("a.mp4")) || f.match(oldest).VideoPath != f.at("a.mp4") {
+		t.Fatal("the claimed recording should be untouched")
+	}
+
+	if _, err := f.db.SetMatchStarred(ctx, oldest, true); err != nil {
+		t.Fatal(err)
+	}
+	hooked.afterMatchClaim = nil
+	f.archive(archiver)
+
+	// Starred, it is the first the archiver moves, so it may have changed drives.
+	if kept := f.match(oldest).VideoPath; kept == "" || !exists(kept) {
+		t.Fatal("a recording starred since the cut-off pass claimed it was swept")
 	}
 }

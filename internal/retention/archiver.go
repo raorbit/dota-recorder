@@ -103,7 +103,7 @@ func NewArchiver(opts ArchiverOptions) *Archiver {
 // Run archives 30 seconds after it starts, so the core and OBS settle first, and then two minutes after
 // each pass ends, until ctx is cancelled.
 func (a *Archiver) Run(ctx context.Context) {
-	runEvery(ctx, archiveInitialDelay, archiveInterval, func(ctx context.Context) {
+	runEvery(ctx, a.log, archiveInitialDelay, archiveInterval, func(ctx context.Context) {
 		if _, err := a.Archive(ctx); err != nil {
 			a.log.Warn("retention: archive pass failed", "err", err)
 		}
