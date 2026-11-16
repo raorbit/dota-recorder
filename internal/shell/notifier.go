@@ -36,6 +36,9 @@ type StatusReading struct {
 	OBSWanted bool
 	// LowDisk is the latest low-disk observation, nil while the video drive is healthy.
 	LowDisk *LowDiskReading
+	// PendingDeletes is how many recording and clip deletes the core still has to do: queued behind
+	// the maintenance lock, or running.
+	PendingDeletes int
 }
 
 // LowDiskReading is one low-disk observation.

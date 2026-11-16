@@ -135,9 +135,11 @@ func UpdateBusy(reading StatusReading, ok bool) update.Busy {
 }
 
 // IdleForInstall is the stricter test for installing with nobody watching: nothing recording, OBS not
-// wanted (Dota closed and no frames lately), and the window closed to the tray.
+// wanted (Dota closed and no frames lately), no delete still to do, and the window closed to the tray.
+// The install quits the app, and a delete still waiting on the maintenance lock may not get to run
+// first: its row would be back after the relaunch with nothing said.
 func (s *Shell) IdleForInstall(reading StatusReading, ok bool) bool {
-	return UpdateBusy(reading, ok) == update.NotBusy && !reading.OBSWanted && s.IdleInTray()
+	return UpdateBusy(reading, ok) == update.NotBusy && !reading.OBSWanted && reading.PendingDeletes == 0 && s.IdleInTray()
 }
 
 // setLaunchAtLogin stores the preference and applies it to Windows, returning what is now stored. A
