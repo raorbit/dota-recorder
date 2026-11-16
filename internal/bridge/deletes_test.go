@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -451,5 +453,127 @@ func TestAQueuedDeleteThatFailsWithNoWindowOpenIsToldToTheNextOne(t *testing.T) 
 	}
 	if got.Kind != "clip" || got.ID != 4 || got.Message != "the file is in use" {
 		t.Fatalf("delete.failed = %+v", got)
+	}
+}
+
+// heldRun is a delete that, once running, waits until the test lets it finish: a database write that
+// takes a while after the files have gone. Cleanup lets it go, so a failing test leaves no worker
+// stuck.
+type heldRun struct {
+	started  chan struct{}
+	proceed  chan struct{}
+	finished atomic.Bool
+	once     sync.Once
+}
+
+func newHeldRun(t *testing.T) *heldRun {
+	t.Helper()
+	h := &heldRun{started: make(chan struct{}), proceed: make(chan struct{})}
+	t.Cleanup(h.finish)
+	return h
+}
+
+func (h *heldRun) run(context.Context) (string, error) {
+	close(h.started)
+	<-h.proceed
+	h.finished.Store(true)
+	return "deleted", nil
+}
+
+func (h *heldRun) finish() { h.once.Do(func() { close(h.proceed) }) }
+
+func (h *heldRun) waitStarted(t *testing.T) {
+	t.Helper()
+	select {
+	case <-h.started:
+	case <-time.After(hubTestTimeout):
+		t.Fatal("the delete never started")
+	}
+}
+
+func TestQuittingWaitsForTheDeleteThatIsRunning(t *testing.T) {
+	// Its files may be gone already: closing the database before its row goes would leave the row
+	// pointing at them.
+	q, _, _ := queueFixture(t)
+	q.drainLimit = 50 * time.Millisecond
+	running := newHeldRun(t)
+	var nextRan atomic.Bool
+	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 7}, running.run, func(string) {}); !queued {
+		t.Fatal("the running delete wasn't answered queued")
+	}
+	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 8},
+		func(context.Context) (string, error) { nextRan.Store(true); return "deleted", nil }, func(string) {}); !queued {
+		t.Fatal("the delete behind it wasn't queued")
+	}
+	running.waitStarted(t)
+
+	closed := make(chan struct{})
+	go func() {
+		q.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a delete was still running, and the database closes next")
+	case <-time.After(300 * time.Millisecond):
+	}
+	running.finish()
+
+	select {
+	case <-closed:
+	case <-time.After(hubTestTimeout):
+		t.Fatal("Close didn't return once the running delete was done")
+	}
+	if !running.finished.Load() {
+		t.Fatal("Close returned before the running delete was done")
+	}
+	waitUntilIdle(t, q)
+	if nextRan.Load() {
+		t.Fatal("a delete started after Close had given up on the rest")
+	}
+}
+
+// logCapture collects what a logger writes, for a test that checks what the quit said.
+type logCapture struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (c *logCapture) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(p)
+}
+
+func (c *logCapture) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func TestQuittingSaysSoWhenARunningDeleteDoesNotFinishInTime(t *testing.T) {
+	q, _, _ := queueFixture(t)
+	logs := &logCapture{}
+	q.log = slog.New(slog.NewTextHandler(logs, nil))
+	q.drainLimit = 50 * time.Millisecond
+	q.runSettle = 100 * time.Millisecond
+	running := newHeldRun(t)
+	q.do(context.Background(), deleteKey{deleteKindClip, 7}, running.run, func(string) {})
+	running.waitStarted(t)
+
+	closed := make(chan struct{})
+	go func() {
+		q.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(hubTestTimeout):
+		t.Fatal("Close kept waiting for a delete that hung")
+	}
+
+	got := logs.String()
+	if !strings.Contains(got, "still running") || !strings.Contains(got, "clip 7") {
+		t.Fatalf("the quit didn't say a delete was left running; log:\n%s", got)
 	}
 }
