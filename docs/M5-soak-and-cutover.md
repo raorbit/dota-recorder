@@ -249,9 +249,13 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    it again, which retries, then run the merge again. It also refuses while the file lists
    recordings under `"retry"`: 0.1.x decides those again by their ids at its next start, and the
    merge hands out new ids, one of which can be a listed one that a deleted match had, so a match
-   the merge brought in could be released with them, again for good. Start 0.1.x again, wait until
-   its window shows the library and it has finished any clip it is cutting, quit it from its tray
-   icon and run the merge again. A file that can't be read as 0.1.x's record of the release is
+   the merge brought in could be released with them, again for good. 0.1.x decides them only as it
+   starts, before it takes up the clips its last run left, so the start that finishes the clips
+   still lists them and it takes two starts: start 0.1.x, wait until its window shows the library
+   and it has finished cutting its clips, quit it from its tray icon, then start it once more, quit
+   it again once its window shows the library, and run the merge again. If its clips were already
+   cut before it was last quit, the first of those starts clears the list, and the second changes
+   nothing. A file that can't be read as 0.1.x's record of the release is
    refused as well, since it can't say that nothing waits, and 0.1.x never rewrites it: move it out
    of the folder, start 0.1.x once, which runs the release again on its own library and writes the
    file anew, quit it and run the merge again.

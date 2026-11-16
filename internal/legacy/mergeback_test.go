@@ -613,7 +613,7 @@ func TestMergeBackWaitsWhile01xStillHasRowsToDecideAgain(t *testing.T) {
 		marker string
 		wants  []string // in the refusal; none when the merge goes ahead
 	}{
-		"rows listed":       {`{"version":1,"releasedAtMs":1794866826428,"rows":2,"retry":[4,9]}`, []string{"2 recordings", "Start 0.1.x again", "tray"}},
+		"rows listed":       {`{"version":1,"releasedAtMs":1794866826428,"rows":2,"retry":[4,9]}`, []string{"2 recordings", "two starts", "finished cutting its clips", "start it once more", "tray"}},
 		"no retry":          {`{"version":1,"releasedAtMs":1794866826428,"rows":0}`, nil},
 		"an empty retry":    {`{"version":1,"releasedAtMs":1794866826428,"rows":0,"retry":[]}`, nil},
 		"written by Go":     {"{\n  \"version\": 1,\n  \"releasedAtMs\": 1794866826428,\n  \"rows\": 3\n}", nil},
