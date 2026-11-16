@@ -454,32 +454,38 @@ func TestACopyCutShortNeverCarriesTheArchivedName(t *testing.T) {
 	}
 }
 
+// plantFile writes a small file, making its folder first.
+func plantFile(t *testing.T, path string) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestUnfinishedCopiesLeftByAnEarlierRunAreDeleted(t *testing.T) {
 	f := newArchiveFixture(t)
 	archive := f.addArchive("hdd", 10)
 	f.setCapGB(50)
 	thumbs := filepath.Join(archive, "thumbs")
-	if err := os.MkdirAll(thumbs, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	plant := func(path string) string {
-		if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return path
-	}
+	const name = "2026-01-01 10-00-00"
+	match := f.seedIn(f.videoDir, name+".mp4", name+".jpg", 1024, 1_000, false)
+	clipName := strconv.FormatInt(match, 10) + "-clip"
+	clip := f.seedClip(f.videoDir, filepath.Join(f.videoDir, "thumbs"), match, clipName+".mp4", clipName+".jpg", 1024, 1024, 2_000, false)
+	clipPrefix := "clip-" + strconv.FormatInt(clip, 10) + "-"
 	stale := []string{
-		plant(filepath.Join(archive, "7-2026-01-01 10-00-00.mp4.partial")),
-		plant(filepath.Join(archive, "clip-3-7-clip-1.mp4.partial")),
-		plant(filepath.Join(thumbs, "7-2026-01-01 10-00-00.jpg.partial")),
+		plantFile(t, filepath.Join(archive, prefixed(match, name+".mp4")+partialSuffix)),
+		plantFile(t, filepath.Join(archive, clipPrefix+clipName+".mp4"+partialSuffix)),
+		plantFile(t, filepath.Join(thumbs, prefixed(match, name+".jpg")+partialSuffix)),
+		plantFile(t, filepath.Join(thumbs, clipPrefix+clipName+".jpg"+partialSuffix)),
 	}
 	kept := []string{
-		plant(filepath.Join(archive, "7-2026-01-01 10-00-00.mp4")),
-		plant(filepath.Join(archive, "holiday.mp4.partial")), // not a name the archiver writes
+		plantFile(t, filepath.Join(archive, prefixed(match, name+".mp4"))),
+		plantFile(t, filepath.Join(archive, "holiday.mp4.partial")), // not a name the archiver writes
 	}
-	// A row boot recovery linked to a partial thumbnail keeps it.
-	referencedThumb := plant(filepath.Join(thumbs, "9-2026-01-02 10-00-00.jpg.partial"))
-	f.insertMatch(plant(filepath.Join(archive, "9-2026-01-02 10-00-00.mp4")), referencedThumb, ptr(1), false, 1_000)
 
 	f.archive(f.archiver(f.sweeper()))
 
@@ -488,10 +494,76 @@ func TestUnfinishedCopiesLeftByAnEarlierRunAreDeleted(t *testing.T) {
 			t.Errorf("%s should be deleted", path)
 		}
 	}
-	for _, path := range append(kept, referencedThumb) {
+	for _, path := range kept {
 		if !exists(path) {
 			t.Errorf("%s should be kept", path)
 		}
+	}
+}
+
+// An archive folder can be the user's own, a whole drive even, and other tools give their in-flight
+// files the same suffix. Only the exact copy this archiver writes for a row whose own file is still in
+// place may go; anything that merely looks like one stays.
+func TestPartialsNotLeftForARowWhoseFileIsStillThereAreLeftAlone(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(50)
+	thumbs := filepath.Join(archive, "thumbs")
+	const name = "2026-11-14 20-01-02"
+	match := f.seedIn(f.videoDir, name+".mp4", name+".jpg", 1024, 1_000, false)
+	lost := f.seedIn(f.videoDir, "lost.mp4", "lost.jpg", 1024, 2_000, false)
+	if err := os.Remove(f.at("lost.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	// The match's thumbnail copy, which a clip's row points at itself.
+	pointedAt := plantFile(t, filepath.Join(thumbs, prefixed(match, name+".jpg")+partialSuffix))
+	f.insertClip(match, plantFile(t, f.at("odd.mp4")), pointedAt, ptr(1), 3_000, false)
+	leftAlone := []string{
+		// rclone's in-flight copy, a download, and a row id with someone else's file name
+		plantFile(t, filepath.Join(archive, "2025-06-01 Lisbon.mp4.a1b2c3d4.partial")),
+		plantFile(t, filepath.Join(archive, "20-backup.zip.partial")),
+		plantFile(t, filepath.Join(archive, prefixed(match, "backup.zip.partial"))),
+		// a copy's name for a row that doesn't exist
+		plantFile(t, filepath.Join(archive, "999-"+name+".mp4"+partialSuffix)),
+		// the video's copy name in thumbs, where only the thumbnail's copy goes
+		plantFile(t, filepath.Join(thumbs, prefixed(match, name+".mp4")+partialSuffix)),
+		// a copy of a file its row no longer has, which may be the only one left
+		plantFile(t, filepath.Join(archive, prefixed(lost, "lost.mp4")+partialSuffix)),
+		pointedAt,
+	}
+	ours := plantFile(t, filepath.Join(archive, prefixed(match, name+".mp4")+partialSuffix))
+
+	f.archive(f.archiver(f.sweeper()))
+
+	if exists(ours) {
+		t.Fatal("the archive folder should have been cleared of the match's own leftover")
+	}
+	for _, path := range leftAlone {
+		if !exists(path) {
+			t.Errorf("%s should be left alone", filepath.Base(path))
+		}
+	}
+}
+
+// The archiver only lists an archive folder and its thumbs, so this needs a read-only folder that is
+// one of them: a layout an import refuses to create, and the rule still has to hold if one exists.
+func TestAnUnfinishedCopyInAReadOnlyFolderIsLeftAlone(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 10)
+	f.setCapGB(50)
+	thumbs := filepath.Join(archive, "thumbs")
+	f.update(func(s *settings.Settings) { s.ReadOnlyDirs = []string{thumbs} })
+	match := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 1024, 1_000, false)
+	video := plantFile(t, filepath.Join(archive, prefixed(match, "old.mp4")+partialSuffix))
+	thumb := plantFile(t, filepath.Join(thumbs, prefixed(match, "old.jpg")+partialSuffix))
+
+	f.archive(f.archiver(f.sweeper()))
+
+	if exists(video) {
+		t.Fatal("the leftover outside the read-only folder should be deleted")
+	}
+	if !exists(thumb) {
+		t.Fatal("a file in a read-only folder was deleted")
 	}
 }
 
@@ -505,26 +577,22 @@ func TestUnfinishedCopiesAreLookedForOncePerFolderPerRun(t *testing.T) {
 		s.StorageLocations = append(s.StorageLocations, settings.StorageLocation{ID: "usb", Path: unplugged, CapGB: 10})
 	})
 	f.setCapGB(50)
-	plant := func(path string) string {
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte{1}, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		return path
+	leftover := func(dir, video string) string {
+		id := f.seedIn(f.videoDir, video, video+".jpg", 1024, 1_000, false)
+		return filepath.Join(dir, prefixed(id, video)+partialSuffix)
 	}
+	first, onUSB, second := leftover(archive, "a.mp4"), leftover(unplugged, "b.mp4"), leftover(archive, "c.mp4")
 	archiver := f.archiver(f.sweeper())
 
-	first := plant(filepath.Join(archive, "7-2026-01-01 10-00-00.mp4.partial"))
+	plantFile(t, first)
 	f.archive(archiver)
 	if exists(first) {
 		t.Fatalf("%s should be deleted by the run's first pass", first)
 	}
 
-	// The drive comes back, and a planted name shows up where the first pass already looked.
-	onUSB := plant(filepath.Join(unplugged, "8-2026-01-01 11-00-00.mp4.partial"))
-	second := plant(filepath.Join(archive, "9-2026-01-01 12-00-00.mp4.partial"))
+	// The drive comes back, and a leftover shows up where the first pass already looked.
+	plantFile(t, onUSB)
+	plantFile(t, second)
 	f.archive(archiver)
 	if exists(onUSB) {
 		t.Errorf("%s should be deleted once its drive is back", onUSB)
