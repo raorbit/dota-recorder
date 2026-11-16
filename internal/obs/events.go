@@ -38,7 +38,30 @@ type Events struct {
 	// reconnect to a relaunched OBS resets the events, and an output that died with the old OBS never
 	// gets a STOPPED to name its file. Only the next start clears it.
 	startedPath string
+
+	// stopped is closed by the OUTPUT_STOPPED answering a StopRecord this app sent, and nil when no such
+	// stop is outstanding. OBS answers StopRecord at once and closes the file about half a second later,
+	// rejecting a StartRecord until it has, so a back-to-back start waits on this. Once closed it stays
+	// in place, spent, so a later wait on it returns at once. It outlives Reset, which a start runs
+	// before it gets as far as waiting.
+	stopped        chan struct{}
+	stopArmedNanos int64
+	// lastStoppedNanos is when the latest OUTPUT_STOPPED arrived, valid once hasStoppedNanos is set.
+	lastStoppedNanos int64
+	hasStoppedNanos  bool
 }
+
+// outputIdle is what awaitOutputIdle found.
+type outputIdle int
+
+const (
+	// outputReady means nothing is stopping and the settle has passed, so a StartRecord can go out.
+	outputReady outputIdle = iota
+	// outputStillStopping means the stop this app sent hasn't been confirmed yet. The wait stays armed.
+	outputStillStopping
+	// outputWaitCancelled means the caller gave up on the wait, for a shutdown.
+	outputWaitCancelled
+)
 
 // NewEvents returns Events with nothing recorded.
 func NewEvents(health *Health, clk clock.Source, logger *slog.Logger) *Events {
@@ -80,8 +103,18 @@ func (e *Events) HandleRecordState(outputState, outputPath string) {
 		if strings.TrimSpace(outputPath) != "" {
 			e.lastStopped = outputPath
 		}
-		e.mu.Unlock()
 		e.health.SetRecording(false)
+		// The instant before waking the waiter, so it can measure its settle from it.
+		e.lastStoppedNanos = e.clock.Nanos()
+		e.hasStoppedNanos = true
+		if e.stopped != nil {
+			select {
+			case <-e.stopped:
+			default:
+				close(e.stopped)
+			}
+		}
+		e.mu.Unlock()
 		e.log.Info("obs: recording stopped", "path", outputPath)
 	default:
 		e.log.Debug("obs: record state", "state", outputState)
@@ -139,6 +172,80 @@ func (e *Events) abandonConfirmWait() {
 	}
 }
 
+// expectStopped arms the wait for the OUTPUT_STOPPED of a StopRecord. Call it just before sending the
+// request, so an event that beats the response is still counted.
+func (e *Events) expectStopped() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stopArmedNanos = e.clock.Nanos()
+	e.stopped = make(chan struct{})
+}
+
+// cancelExpectedStop drops an armed wait whose OUTPUT_STOPPED isn't coming: the StopRecord failed, the
+// event landed before the wait was armed, or the connection it belonged to is gone. The settle after a
+// STOPPED that did arrive still applies.
+func (e *Events) cancelExpectedStop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stopped = nil
+}
+
+// stopExpectedFor is how long ago the stop wait was armed, or 0 with none armed. It's only meaningful
+// right after awaitOutputIdle found the output still stopping, and is how the caller tells a slow stop
+// from one whose event is never coming.
+func (e *Events) stopExpectedFor() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopped == nil {
+		return 0
+	}
+	return time.Duration(e.clock.Nanos() - e.stopArmedNanos)
+}
+
+// awaitOutputIdle blocks until OBS can take a StartRecord: up to timeout for the OUTPUT_STOPPED of an
+// outstanding stop, then until settle has passed since the latest OUTPUT_STOPPED. It returns at once
+// when no stop is outstanding and none just landed, and gives up when cancel closes.
+//
+// The event alone isn't enough. A StartRecord that reached OBS in the same instant as the STOPPED event
+// was accepted and then never started, which cost the 15-second confirm wait and an OBS restart, while
+// starts sent a few tens of milliseconds after it all went through.
+func (e *Events) awaitOutputIdle(timeout, settle time.Duration, cancel <-chan struct{}) outputIdle {
+	e.mu.Lock()
+	stopped := e.stopped
+	e.mu.Unlock()
+
+	if stopped != nil {
+		timer := time.NewTimer(timeout)
+		select {
+		case <-stopped:
+			timer.Stop()
+		case <-timer.C:
+			return outputStillStopping
+		case <-cancel:
+			timer.Stop()
+			return outputWaitCancelled
+		}
+	}
+
+	e.mu.Lock()
+	remaining := time.Duration(0)
+	if e.hasStoppedNanos {
+		remaining = settle - time.Duration(e.clock.Nanos()-e.lastStoppedNanos)
+	}
+	e.mu.Unlock()
+	if remaining <= 0 {
+		return outputReady
+	}
+	timer := time.NewTimer(remaining)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return outputReady
+	case <-cancel:
+		return outputWaitCancelled
+	}
+}
+
 // LastStoppedOutputPath is the path seen on a STOPPED event since the latest OUTPUT_STARTED.
 func (e *Events) LastStoppedOutputPath() string {
 	e.mu.Lock()
@@ -154,7 +261,8 @@ func (e *Events) StartedOutputPath() string {
 }
 
 // Reset clears the per-recording state, so a fresh recording can't read a stale start or path. The
-// started file is kept, for the reason on startedPath.
+// started file is kept, for the reason on startedPath, and so is the stop wait, which a start resets
+// before it waits on it.
 func (e *Events) Reset() {
 	e.mu.Lock()
 	defer e.mu.Unlock()

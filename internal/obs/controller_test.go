@@ -356,6 +356,11 @@ func TestWhenTheCorrectiveStopTimesOutTheFlagIsKeptForARetry(t *testing.T) {
 func TestWhenTheCorrectiveStopSucceedsItThenStarts(t *testing.T) {
 	f := newControllerFixture(t, nil)
 	confirmOnStart(f)
+	// OBS reports OUTPUT_STOPPED for a stop it accepted, and the start waits for it.
+	f.client.onStop = func() {
+		f.events.HandleRecordState(OutputStopped, `C:\videos\dangling.mkv`)
+		f.nanos.Add(int64(stopSettle))
+	}
 	f.health.SetRecording(true)
 
 	if err := f.controller.StartRecording(); err != nil {
@@ -527,6 +532,236 @@ func TestStopFailureSurfacesAndLeavesTheFlag(t *testing.T) {
 	}
 	if !f.health.IsRecording() {
 		t.Error("an unconfirmed stop must leave the flag")
+	}
+}
+
+// startInBackground runs StartRecording on another goroutine, the way the state machine's frame does
+// while OBS delivers events on its own.
+func startInBackground(f *controllerFixture) <-chan error {
+	done := make(chan error, 1)
+	go func() { done <- f.controller.StartRecording() }()
+	return done
+}
+
+func awaitStart(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("the start never returned")
+		return nil
+	}
+}
+
+// A roll ends one recording and starts the next on the same frame. OBS has answered StopRecord but is
+// still closing the file, so a StartRecord sent now is rejected, or, sent in the instant the stop
+// completes, accepted and never started.
+func TestAStartRightAfterAStopHoldsStartRecordUntilOBSReportsStopped(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.controller.stopSettleFor = 30 * time.Millisecond
+	f.client.stopPath = `C:\videos\first.mkv`
+	var startSent atomic.Int64
+	f.client.onStart = func() error {
+		startSent.Store(time.Now().UnixNano())
+		f.events.HandleRecordState(OutputStarted, "")
+		return nil
+	}
+	if _, err := f.controller.StopRecording(); err != nil {
+		t.Fatalf("StopRecording: %v", err)
+	}
+
+	done := startInBackground(f)
+	time.Sleep(100 * time.Millisecond)
+	if f.client.count("StartRecord") != 0 {
+		t.Fatal("StartRecord went out before OBS reported the stop")
+	}
+	stoppedAt := time.Now()
+	f.events.HandleRecordState(OutputStopped, `C:\videos\first.mkv`)
+
+	if err := awaitStart(t, done); err != nil {
+		t.Fatalf("StartRecording: %v", err)
+	}
+	if f.client.count("StartRecord") != 1 {
+		t.Fatalf("start calls = %d", f.client.count("StartRecord"))
+	}
+	if gap := time.Duration(startSent.Load() - stoppedAt.UnixNano()); gap < 25*time.Millisecond {
+		t.Errorf("StartRecord came %v after STOPPED, want the settle kept", gap)
+	}
+	if !f.health.IsRecording() {
+		t.Error("recording should be set by the confirmation")
+	}
+}
+
+// The corrective stop is a stop like any other: OBS answers it and closes the file later.
+func TestAStartAfterACorrectiveStopHoldsStartRecordUntilOBSReportsStopped(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.controller.stopSettleFor = 0
+	confirmOnStart(f)
+	f.health.SetRecording(true)
+
+	done := startInBackground(f)
+	time.Sleep(100 * time.Millisecond)
+	if f.client.count("StartRecord") != 0 {
+		t.Fatal("StartRecord went out before OBS reported the corrective stop")
+	}
+	f.events.HandleRecordState(OutputStopped, `C:\videos\dangling.mkv`)
+
+	if err := awaitStart(t, done); err != nil {
+		t.Fatalf("StartRecording: %v", err)
+	}
+	order := f.client.order()
+	if len(order) != 2 || order[0] != "StopRecord" || order[1] != "StartRecord" {
+		t.Fatalf("order = %v", order)
+	}
+}
+
+// A close slower than one attempt's wait: sending StartRecord now, and again on every frame after, is
+// what lands one on the instant the stop completes. The attempt fails instead, in a way the state
+// machine reads as staying idle rather than as a start OBS never confirmed, which would restart OBS.
+func TestAStartWhileOBSIsStillClosingTheFileSendsNothingAndFails(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.controller.stopConfirmWait = 20 * time.Millisecond
+	if _, err := f.controller.StopRecording(); err != nil {
+		t.Fatalf("StopRecording: %v", err)
+	}
+
+	for attempt := range 2 {
+		err := f.controller.StartRecording()
+		if !errors.Is(err, errStillStopping) {
+			t.Fatalf("attempt %d: err = %v", attempt, err)
+		}
+		if errors.Is(err, fsm.ErrStartNotConfirmed) {
+			t.Fatalf("attempt %d: a start that sent nothing must not read as unconfirmed", attempt)
+		}
+	}
+	if f.client.count("StartRecord") != 0 {
+		t.Fatal("no StartRecord while OBS is still stopping")
+	}
+}
+
+// A lost STOPPED event may delay the next recording, never prevent it.
+func TestAStartSendsStartRecordOncePastTheGiveUpWhenTheStoppedEventIsLost(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.controller.stopConfirmWait = 20 * time.Millisecond
+	confirmOnStart(f)
+	if _, err := f.controller.StopRecording(); err != nil {
+		t.Fatalf("StopRecording: %v", err)
+	}
+
+	f.nanos.Add(int64(stopGiveUp - time.Second))
+	if err := f.controller.StartRecording(); !errors.Is(err, errStillStopping) {
+		t.Fatalf("inside the give-up: err = %v", err)
+	}
+	if f.client.count("StartRecord") != 0 {
+		t.Fatal("no StartRecord inside the give-up")
+	}
+
+	f.nanos.Add(int64(time.Second))
+	if err := f.controller.StartRecording(); err != nil {
+		t.Fatalf("past the give-up: %v", err)
+	}
+	if f.client.count("StartRecord") != 1 {
+		t.Fatalf("start calls = %d", f.client.count("StartRecord"))
+	}
+	if got := f.events.awaitOutputIdle(200*time.Millisecond, 0, nil); got != outputReady {
+		t.Fatalf("giving up must drop the wait, got %v", got)
+	}
+}
+
+// Shutdown must not sit behind a start that is waiting out the previous stop, and that start must not
+// send a StartRecord nobody would track.
+func TestCloseBailsOutOfAStartWaitingForTheStop(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.controller.stopConfirmWait = time.Minute
+	if _, err := f.controller.StopRecording(); err != nil {
+		t.Fatalf("StopRecording: %v", err)
+	}
+	done := startInBackground(f)
+	time.Sleep(50 * time.Millisecond)
+
+	closed := make(chan struct{})
+	go func() {
+		f.controller.Close()
+		close(closed)
+	}()
+
+	if err := awaitStart(t, done); err == nil || errors.Is(err, fsm.ErrStartNotConfirmed) {
+		t.Fatalf("err = %v", err)
+	}
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close never returned")
+	}
+	if f.client.count("StartRecord") != 0 {
+		t.Fatal("no StartRecord on the way out")
+	}
+}
+
+// No answer means no STOPPED to wait for, so the next start must not stall on one. Its corrective stop
+// arms its own wait if OBS turns out to be recording still.
+func TestAStopThatFailsLeavesNoStopWaitBehind(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.client.stopErr = errTimeout
+
+	if _, err := f.controller.StopRecording(); err == nil {
+		t.Fatal("expected a failure")
+	}
+
+	if got := f.events.awaitOutputIdle(200*time.Millisecond, 0, nil); got != outputReady {
+		t.Fatalf("got %v", got)
+	}
+}
+
+func TestACorrectiveStopThatFailsLeavesNoStopWaitBehind(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.client.stopErr = errTimeout
+	f.health.SetRecording(true)
+
+	if err := f.controller.StartRecording(); err == nil {
+		t.Fatal("expected a failure")
+	}
+
+	if f.client.count("StartRecord") != 0 {
+		t.Error("no StartRecord OBS would reject while still recording")
+	}
+	if got := f.events.awaitOutputIdle(200*time.Millisecond, 0, nil); got != outputReady {
+		t.Fatalf("got %v", got)
+	}
+}
+
+// The cleanup after an unconfirmed start is a real StopRecord. When the healer declines to restart
+// OBS, the next frame starts on the same connection and must wait this stop out.
+func TestTheCleanupStopArmsTheWaitOnlyWhenOBSTookIt(t *testing.T) {
+	f := newControllerFixture(t, nil)
+
+	f.controller.stopQuietly(f.client)
+	if got := f.events.awaitOutputIdle(20*time.Millisecond, 0, nil); got != outputStillStopping {
+		t.Fatalf("OBS took the stop, so its STOPPED is awaited, got %v", got)
+	}
+
+	f.client.stopErr = errTimeout
+	f.controller.stopQuietly(f.client)
+	if got := f.events.awaitOutputIdle(200*time.Millisecond, 0, nil); got != outputReady {
+		t.Fatalf("OBS didn't answer, so there is nothing to wait for, got %v", got)
+	}
+}
+
+// An OBS restarted mid-stop reports nothing about that stop on the new connection.
+func TestAReconnectDropsAStopWaitFromThePreviousConnection(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	if _, err := f.controller.StopRecording(); err != nil {
+		t.Fatalf("StopRecording: %v", err)
+	}
+	f.health.SetConnected(false)
+
+	if !f.controller.EnsureConnected() {
+		t.Fatal("expected the reconnect")
+	}
+
+	if got := f.events.awaitOutputIdle(200*time.Millisecond, 0, nil); got != outputReady {
+		t.Fatalf("got %v", got)
 	}
 }
 
