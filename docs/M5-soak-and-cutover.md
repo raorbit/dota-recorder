@@ -98,8 +98,11 @@ is still empty. What it guarantees:
   says so: if the Go app has none either, its first start runs the release on the imported library
   and those recordings leave the Go library, their files staying where they are, while 0.1.x keeps
   listing them until it has been updated and started once; if the Go app already has one, it
-  doesn't run it again, and may go on listing recordings that 0.1.x later leaves out. Either way
-  no recording's file is touched.
+  doesn't run it again, and may go on listing recordings that 0.1.x later leaves out. A `"retry"`
+  list in the Go app's file names rows of the library the import replaced, whose ids the imported
+  rows reuse, so the import writes the file again without it and keeps the original as
+  `orphan-adoption-release.json.before-import.<date>-<time>`; a file of the Go app's that can't be
+  read is left as it is, and the import says so. Either way no recording's file is touched.
 - A recording 0.1.x is in the middle of is left out, so the Go app's crash recovery can't claim it.
 - It refuses if the Go library already has recordings, or if the Go app records into a folder 0.1.x
   also uses.

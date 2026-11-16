@@ -299,6 +299,18 @@ type releaseMarker struct {
 	Retry        []int64 `json:"retry"`
 }
 
+// parseReleaseMarker reads a release marker, refusing one without the fields both apps write.
+func parseReleaseMarker(content []byte) (releaseMarker, error) {
+	var marker releaseMarker
+	if err := json.Unmarshal(content, &marker); err != nil {
+		return releaseMarker{}, err
+	}
+	if marker.Version == nil || *marker.Version != 1 || marker.ReleasedAtMs == nil || marker.Rows == nil {
+		return releaseMarker{}, errors.New(`it doesn't have the "version":1, "releasedAtMs" and "rows" 0.1.x writes`)
+	}
+	return marker, nil
+}
+
 // checkReleaseDone refuses while 0.1.x's release marker lists rows it will decide again. 0.1.x does
 // that by id on its next start, and the merge hands out fresh ids: a deleted top id is handed out
 // again, so a merged row could take a listed id and be released, from a folder 0.1.x never scans,
@@ -309,11 +321,7 @@ func checkReleaseDone(path string) error {
 	if err != nil {
 		return fmt.Errorf("%w: read %s: %w", ErrReleasePending, path, err)
 	}
-	var marker releaseMarker
-	err = json.Unmarshal(content, &marker)
-	if err == nil && (marker.Version == nil || *marker.Version != 1 || marker.ReleasedAtMs == nil || marker.Rows == nil) {
-		err = errors.New(`it doesn't have the "version":1, "releasedAtMs" and "rows" 0.1.x writes`)
-	}
+	marker, err := parseReleaseMarker(content)
 	if err != nil {
 		return fmt.Errorf("%w: %s can't be read as 0.1.x's record of that release (%v), so it can't say whether "+
 			"0.1.x still has recordings to decide again, and 0.1.x never rewrites a file it can't read. Move it "+
