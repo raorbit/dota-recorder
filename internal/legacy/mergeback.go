@@ -35,9 +35,18 @@ const (
 	undoneSuffix      = ".after-merge"
 )
 
+// ReleaseMarkerName is the file 0.1.x writes in its data folder, beside its adoption floors, once it
+// has released from its library the recordings it adopted before the floors existed (c030050 in its
+// repository). This app's crash recovery writes the same file when it runs that release itself.
+const ReleaseMarkerName = "orphan-adoption-release.json"
+
 var (
 	// ErrAlreadyMerged means a merge-back's backup is already beside 0.1.x's database.
 	ErrAlreadyMerged = errors.New("the merge-back already ran")
+
+	// ErrReleasePending means 0.1.x hasn't yet run, on the library the merge would change, its
+	// one-time release of the recordings it adopted before its adoption floors existed.
+	ErrReleasePending = errors.New("0.1.x hasn't yet released the recordings it adopted before its adoption floors")
 
 	// ErrUnfinishedWork means this app stopped in the middle of a recording or a clip, which only it
 	// can finish.
@@ -163,6 +172,19 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	}
 	if _, err := os.Stat(source); err != nil {
 		return MergeResult{}, fmt.Errorf("this app has no library to bring back: %s", source)
+	}
+	// 0.1.x's release takes out of its library, once, every unstarred recording it adopted before the
+	// floors existed, unless the file's name or a copy proves it the app's own. Run on a merged
+	// library, it would take with them the recordings this app adopted after a crash in the soak:
+	// their folder is only a previous one to 0.1.x, which it never scans again, so they would leave
+	// the library for good. Run first, it has done its work on the library the backup keeps, and an
+	// undo brings that back as it is.
+	marker := filepath.Join(opts.LegacyDataDir, ReleaseMarkerName)
+	if info, err := os.Stat(marker); err != nil || info.IsDir() {
+		return MergeResult{}, fmt.Errorf("%w: %s isn't there. Update 0.1.x to the release built with "+
+			"raorbit/dota-recorder#111 (the adoption floors and the one-time release of the recordings adopted "+
+			"before them), start it once, quit it from its tray icon when its window shows the library, and run "+
+			"this again. If the file is still missing, 0.1.x's log says why", ErrReleasePending, marker)
 	}
 	original, err := os.ReadFile(settingsPath)
 	if err != nil {
@@ -403,7 +425,8 @@ func checkMergeable(ctx context.Context, conn *sql.Conn) error {
 			return fmt.Errorf("read a schema version: %w", err)
 		}
 		if version != store.LatestVersion {
-			which, fix := "0.1.x's database", "Update 0.1.x to 0.1.20 and start it once, then quit it and run this again"
+			which, fix := "0.1.x's database", "Update 0.1.x to the release built with raorbit/dota-recorder#111 "+
+				"and start it once, then quit it and run this again"
 			if schema == "soak" {
 				which, fix = "this app's database", "Start this app once, then quit it and run this again"
 			}
