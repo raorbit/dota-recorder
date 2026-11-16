@@ -57,31 +57,27 @@ var appOnlyBasename = regexp.MustCompile(
 //   - a row with a clip still to be cut from its video, or one starred or moved since it was read.
 //
 // It runs after the journal is replayed, since a link may reach back before the floor and never takes
-// a file a row still has, and before the orphan scan, under the maintenance lock. So it waits while a
-// recording that crashed with no path before this boot is still journaled (its recovery failed, or its
-// folder couldn't be read): the boot that recovers it may reach back for its file, and a file released
-// now would then be there for the link to take. The marker is
-// written only once the transaction commits, so a boot that fails retries. The cutoff is the earliest
-// floor the floors file held before this boot changed it, so a retry never releases a row adopted
-// under a floor: an adoption always comes more than the quiescence window after its floor. With no
-// floor read (no file, or one that couldn't be read) there is no cutoff, and every such row goes,
-// whenever it was created: a row's created_at is the clock of the boot that adopted it, so this boot's
-// own clock could only add its error, and a boot running behind (a reset CMOS clock before time sync)
-// would release nothing and still write the marker.
+// a file a row still has, and before the orphan scan, under the maintenance lock. A recording that
+// crashed with no path before this boot and is still journaled (its recovery failed, or its folder
+// couldn't be read) is linked on a later boot, and that link reaches back past the floor only for a
+// video folder that had none when that boot began. So while the video folder had no stored floor at
+// this boot's start and such a recording waits, the release waits too: a file released now would be
+// there for that link to take. With a stored floor it doesn't wait, since a released file sits below
+// that floor, where no link or import reaches.
+//
+// The marker is written only once the transaction commits, so a boot that fails retries. The cutoff
+// is the earliest floor the floors file held before this boot changed it, so a retry never releases
+// a row adopted under a floor: an adoption always comes more than the quiescence window after its
+// floor. With no floor read (no file, or one that couldn't be read) there is no cutoff, and every such
+// row goes, whenever it was created: a row's created_at is the clock of the boot that adopted it, so
+// this boot's own clock could only add its error, and a boot running behind (a reset CMOS clock
+// before time sync) would release nothing and still write the marker.
 func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	if adoptedRowsReleased(r.dataDir) {
 		return
 	}
-	if waiting, err := r.crashedRecordingStillJournaled(ctx); err != nil || waiting {
-		if err == nil {
-			r.log.Info("fsm: releasing the rows adopted before the adoption floors once no crashed recording waits in the journal")
-		} else {
-			r.log.Warn("fsm: could not release the rows adopted before the adoption floors; the next boot tries again", "err", err)
-		}
-		return
-	}
 	// Read before the scan below adds or drops a root's floor.
-	cutoff := r.floorsCutoff()
+	before := r.floorsBeforeThisBoot()
 	config := r.settings.Get()
 	var archives []string
 	for _, location := range config.StorageLocations {
@@ -93,6 +89,21 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	}
 	failed := func(err error) {
 		r.log.Warn("fsm: could not release the rows adopted before the adoption floors; the next boot tries again", "err", err)
+	}
+	if _, stored := before[adoptionFloorKey(config.VideoDir)]; !stored && strings.TrimSpace(config.VideoDir) != "" {
+		waiting, err := r.crashedRecordingStillJournaled(ctx)
+		if err != nil {
+			failed(err)
+			return
+		}
+		if waiting {
+			r.log.Info("fsm: releasing the rows adopted before the adoption floors once no crashed recording waits in the journal for a video folder with no floor")
+			return
+		}
+	}
+	cutoff := int64(math.MaxInt64)
+	for _, from := range before {
+		cutoff = min(cutoff, from)
 	}
 	adopted, err := r.store.FindAdoptedBefore(ctx, cutoff)
 	if err != nil {
@@ -176,22 +187,21 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	}
 }
 
-// floorsCutoff is the earliest floor the floors file held before this boot changed it, or the
-// largest time there is when it held none. A floor this boot gave a root (flooredThisBoot), whichever
-// step wrote it, is this boot's own; every other floor in the file is as an earlier boot left it, since
-// an existing floor is never moved.
-func (r *Recovery) floorsCutoff() int64 {
+// floorsBeforeThisBoot is what the floors file held before this boot changed it, by root key: none
+// when it couldn't be read. A floor this boot gave a root (flooredThisBoot), whichever step wrote it,
+// is this boot's own; every other floor in the file is as an earlier boot left it, since an existing
+// floor is never moved.
+func (r *Recovery) floorsBeforeThisBoot() map[string]int64 {
 	floors, err := readAdoptionFloors(filepath.Join(r.dataDir, adoptionFloorsFile))
-	cutoff := int64(math.MaxInt64)
 	if err != nil {
-		return cutoff
+		return nil
 	}
-	for key, from := range floors {
-		if !r.flooredThisBoot[key] {
-			cutoff = min(cutoff, from)
+	for key := range floors {
+		if r.flooredThisBoot[key] {
+			delete(floors, key)
 		}
 	}
-	return cutoff
+	return floors
 }
 
 // releaseCandidate is a row the release may take out, and the adopted rows whose archived copy is a
