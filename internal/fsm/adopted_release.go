@@ -67,6 +67,10 @@ var appOnlyBasename = regexp.MustCompile(
 //     first of these, and a row kept only by the copy of one, is written to the marker's retry list
 //     and decided again on a later boot.
 //
+// On every boot, too, the release looks at each row a build that ignores the floors adopted after they
+// existed (adoptedPastTheFloors): such a build run again on this data folder, 0.1.x before the floors
+// reinstalled over a later one, say, adopts by name alone again, and its rows go by the same rules.
+//
 // It runs after the journal is replayed, since a link may reach back before the floor and never takes
 // a file a row still has, and before the orphan scan, under the maintenance lock. A recording that
 // crashed with no path before this boot and is still journaled (its recovery failed, or its folder
@@ -124,6 +128,12 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	for _, id := range done.retry {
 		retry[id] = true
 	}
+	roots := []string{config.VideoDir}
+	for _, archive := range archives {
+		if strings.TrimSpace(archive) != "" {
+			roots = append(roots, archive)
+		}
+	}
 	// The rows the one-time release looks at, which its marker accounts for: on the first release those
 	// created before the cutoff, and later the ones it kept for a clip still being cut. A row in retry
 	// created since the release is another one under a reused id.
@@ -143,7 +153,12 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 		}
 		if onceRow {
 			once[row.ID] = true
+		}
+		if onceRow || adoptedPastTheFloors(row, floors, roots) {
 			adopted = append(adopted, row)
+			if row.CreatedAt >= held && row.CreatedAt < math.MaxInt64 {
+				held = row.CreatedAt + 1
+			}
 		}
 	}
 	// From here on retention is held off only the rows this release looks at.
@@ -279,24 +294,23 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	}
 }
 
-// AdoptedRowsHeldBefore is for retention. While the release is still owed in this process (it hasn't
-// run yet, or it waits or failed, or rows in its retry list are still to be decided, or its marker
-// can't be read), an unstarred gsi_only row created before the time this returns
-// (store.Match.AdoptedBefore) is one the release may take out, maybe the user's own OBS recording,
-// and the sweeper must not delete it nor the archiver move it: either would do to the user's file
-// what the release exists to stop. Once the release has run, or when none is owed, it returns
-// math.MinInt64, which holds no row.
+// AdoptedRowsHeldBefore is for retention. Until the release has run in this process (it hasn't run
+// yet, or it waits or failed, or its marker can't be read), an unstarred gsi_only row created before
+// the time this returns (store.Match.AdoptedBefore) is one the release may take out, maybe the user's
+// own OBS recording, and the sweeper must not delete it nor the archiver move it: either would do to
+// the user's file what the release exists to stop. Once the release has run, or when there is no data
+// folder to run it in, it returns math.MinInt64, which holds no row.
 func (r *Recovery) AdoptedRowsHeldBefore() int64 {
 	return r.adoptedHeldBefore.Load()
 }
 
-// holdAdoptedRowsUntilReleased starts the hold when a release is owed, as the Recovery is built:
-// before ReconcileFolders gets to the release, and so before any retention pass can run. Until the
-// release reads the floors it is held off every adopted row.
+// holdAdoptedRowsUntilReleased starts the hold as the Recovery is built: before ReconcileFolders gets
+// to the release, and so before any retention pass can run. Every boot owes a release, if only of the
+// rows adopted past the floors, so until the release has read the rows it looks at, retention is held
+// off every adopted row.
 func (r *Recovery) holdAdoptedRowsUntilReleased() {
 	r.adoptedHeldBefore.Store(math.MinInt64)
-	state, done := readAdoptionRelease(r.dataDir)
-	if state == releaseOwed || state == releaseUnreadable || (state == releaseDone && len(done.retry) > 0) {
+	if state, _ := readAdoptionRelease(r.dataDir); state != releaseImpossible {
 		r.adoptedHeldBefore.Store(math.MaxInt64)
 	}
 }
@@ -434,6 +448,49 @@ func fileModifiedMs(path string) int64 {
 		return math.MinInt64
 	}
 	return info.ModTime().UnixMilli()
+}
+
+// adoptedPastTheFloors reports whether a build that ignores the floors adopted row after they existed:
+// its file predates the floor of every folder it can have been adopted from, and the row came after
+// those floors. A build that keeps the floors never adopts a file older than its folder's floor. A file
+// still where it was adopted is judged by its own folder's floor. One the archiver moved (named "<id>-"
+// for this row) can have come from any root, so every root's floor must be set, older than the row and
+// newer than the file. A row created before a floor tells nothing: a folder chosen again starts from a
+// new floor, which a row adopted under the old one predates. A file that can't be read tells nothing
+// either, and a folder with no floor (one no boot could read yet) keeps its rows.
+func adoptedPastTheFloors(row store.Match, floors adoptionFloors, roots []string) bool {
+	file := row.VideoPath
+	if strings.TrimSpace(file) == "" || !isRegularFile(file) {
+		return false
+	}
+	modified := fileModifiedMs(file)
+	if modified == math.MinInt64 {
+		return false
+	}
+	// The stored floor, whether or not this boot holds the folder back from adopting, as for the rows
+	// kept above.
+	stored := func(folder string) adoptionFloor {
+		if strings.TrimSpace(folder) == "" {
+			return adoptionFloor{}
+		}
+		from, ok := floors.floors[adoptionFloorKey(folder)]
+		return adoptionFloor{fromMs: from, set: ok}
+	}
+	parent := filepath.Dir(file)
+	if !stored(parent).set {
+		return false
+	}
+	folders := []string{parent}
+	if strings.HasPrefix(filepath.Base(file), strconv.FormatInt(row.ID, 10)+"-") {
+		folders = roots
+	}
+	for _, folder := range folders {
+		floor := stored(folder)
+		if !floor.set || row.CreatedAt < floor.fromMs || floor.admits(modified) {
+			return false
+		}
+	}
+	return true
 }
 
 // releaseState is what the marker says of the release on this data folder.
