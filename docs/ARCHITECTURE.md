@@ -252,8 +252,9 @@ exe.
 - A dry run never updates itself, unattended or by hand, since the installer would start the new
   version without `--dry-run`.
 - An installer or uninstaller the user starts by hand asks before it closes a running copy, then
-  closes it as a window close would (so a recording in progress is finalized), and forces it only
-  after about 20 seconds. It looks only at the current user's copy, and calls every helper program
+  closes it as a window close would (so the app shuts down as on a quit: OBS is ended and the next
+  launch links a recording in progress from the journal), and forces it only after about 20
+  seconds. It looks only at the current user's copy, and calls every helper program
   by its full System32 path, so a `taskkill.exe` saved beside it in Downloads never runs.
 
 `tools/release` checks a release before it is published, using the updater's own checksum parser,
