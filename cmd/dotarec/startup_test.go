@@ -85,14 +85,19 @@ func TestAnUnknownFailureStillReachesTheStartupDialog(t *testing.T) {
 }
 
 // The app mostly sits in the tray, so when Wails ends it the dialog is the only sign it has gone.
-func TestAFailureWhileRunningSaysTheAppClosedAndStoppedRecording(t *testing.T) {
+// The process ends only once the dialog is closed, and holds the single-instance lock until then, so
+// a launch made while it is up only reaches the dying app. The dialog has to say to start the app
+// after closing it, not that it has already closed.
+func TestAFailureWhileRunningSaysTheAppClosesWithTheMessage(t *testing.T) {
 	message := fatalFailureMessage(errors.New("WebView2 couldn't start for the window: 0x80070005"), testLogDir)
-	for _, want := range []string{"closed", "isn't recording", "Start it again", "0x80070005", testLogDir} {
+	for _, want := range []string{"stopped recording", "closes when you close this message", "start it again after that", "0x80070005", testLogDir} {
 		if !strings.Contains(message, want) {
 			t.Errorf("the dialog doesn't say %q:\n%s", want, message)
 		}
 	}
-	if strings.Contains(message, "couldn't start, so") {
-		t.Errorf("the dialog says the app didn't start, when it ran and then closed:\n%s", message)
+	for _, wrong := range []string{"and closed", "couldn't start, so"} {
+		if strings.Contains(message, wrong) {
+			t.Errorf("the dialog says %q, which isn't so while it is up:\n%s", wrong, message)
+		}
 	}
 }
