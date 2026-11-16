@@ -48,7 +48,7 @@ type Store interface {
 	FindMatchSweepCandidates(ctx context.Context) ([]store.Match, error)
 	FindClipSweepCandidates(ctx context.Context) ([]store.Clip, error)
 	ClaimMatchForSweep(ctx context.Context, id int64, videoPath string) (bool, error)
-	RestoreSweptMatch(ctx context.Context, id int64, videoPath, thumbPath string, fileSizeBytes *int64) (int64, error)
+	PruneSweptMatch(ctx context.Context, id int64, videoPath string) (bool, error)
 	ReconcileMissingMatchVideo(ctx context.Context, id int64, videoPath string) (int64, error)
 	ClaimClipForSweep(ctx context.Context, id int64, videoPath string) (bool, error)
 	DeleteClip(ctx context.Context, id int64) error
@@ -284,8 +284,13 @@ func (s *Sweeper) evictMatch(ctx context.Context, m store.Match, stored storedBy
 		s.reconcileMissingMatchVideo(ctx, m)
 		return 0, false, nil
 	}
-	// The claim re-checks the star in the same UPDATE that prunes the row, because a star commits
-	// outside the maintenance lock.
+	// The claim re-checks the star, and that the row still points at this video, in one UPDATE that
+	// changes nothing, because a star commits outside the maintenance lock. Only a claimed row has its
+	// video unlinked, and the row is pruned only once the video is gone, with nothing held across the
+	// unlink, which can wait seconds on an archive drive. So a failed unlink leaves the row as it was,
+	// pointing at its intact file for the next sweep, and a process ended part way never leaves a
+	// pruned row over a file still on disk, which nothing would count or sweep again. One ended after
+	// the unlink leaves a row pointing at a missing file, which the missing-file check catches up.
 	claimed, err := s.store.ClaimMatchForSweep(ctx, m.ID, m.VideoPath)
 	if err != nil {
 		return 0, false, err
@@ -294,17 +299,28 @@ func (s *Sweeper) evictMatch(ctx context.Context, m store.Match, stored storedBy
 		return 0, false, nil
 	}
 	if !s.deleteFileQuietly(m.VideoPath) {
-		// The file is still there. Undo the claim so the row keeps pointing at it. The thumbnail is
-		// untouched, because the restore puts its path back too.
-		if _, err := s.store.RestoreSweptMatch(ctx, m.ID, m.VideoPath, m.ThumbPath, m.FileSizeBytes); err != nil {
-			return 0, false, err
-		}
+		// The thumbnail is untouched too, so the row's thumbnail path still holds.
 		s.log.Warn("retention: sweep left a recording intact because its video could not be deleted", "match", m.ID)
 		return 0, false, nil
 	}
+	// The bytes are gone whatever happens to the prune. Not crediting them would have the pass evict
+	// newer recordings to offset them, every one of them while no prune can land.
 	*total -= stat.bytes
+	pruned, err := s.store.PruneSweptMatch(ctx, m.ID, m.VideoPath)
+	if err != nil {
+		// The row keeps pointing at the deleted video until the missing-file check catches it up, and
+		// the thumbnail goes with its video as it would have.
+		s.log.Warn("retention: sweep deleted a recording's video but could not prune its row", "match", m.ID, "err", err)
+		s.deleteFileQuietly(m.ThumbPath)
+		return 0, false, nil
+	}
+	if !pruned {
+		// Repointed during the unlink, so the row's thumbnail may be this one still, and it is kept.
+		s.log.Warn("retention: sweep deleted a recording's video but its row had moved on, leaving the row as it is", "match", m.ID)
+		return 0, false, nil
+	}
 	if !s.deleteFileQuietly(m.ThumbPath) {
-		s.log.Warn("retention: sweep could not delete a recording's thumbnail, pruning its row anyway", "match", m.ID)
+		s.log.Warn("retention: sweep could not delete a recording's thumbnail, pruned its row anyway", "match", m.ID)
 	}
 	return stat.bytes, true, nil
 }

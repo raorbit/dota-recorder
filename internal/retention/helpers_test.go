@@ -318,8 +318,25 @@ type hookedStore struct {
 	*store.Store
 	afterMatchCandidates func()
 	afterClipCandidates  func()
+	afterMatchClaim      func()
 	failClipDelete       int64
 	failRepoint          bool
+	failPrune            bool
+}
+
+func (h *hookedStore) ClaimMatchForSweep(ctx context.Context, id int64, videoPath string) (bool, error) {
+	claimed, err := h.Store.ClaimMatchForSweep(ctx, id, videoPath)
+	if h.afterMatchClaim != nil {
+		h.afterMatchClaim()
+	}
+	return claimed, err
+}
+
+func (h *hookedStore) PruneSweptMatch(ctx context.Context, id int64, videoPath string) (bool, error) {
+	if h.failPrune {
+		return false, errors.New("simulated SQLITE_FULL")
+	}
+	return h.Store.PruneSweptMatch(ctx, id, videoPath)
 }
 
 func (h *hookedStore) FindMatchSweepCandidates(ctx context.Context) ([]store.Match, error) {

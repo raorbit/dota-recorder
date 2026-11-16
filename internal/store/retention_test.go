@@ -63,7 +63,7 @@ func mustFindClip(t *testing.T, s *Store, id int64) Clip {
 	return c
 }
 
-func TestAClaimPrunesAnUnstarredMatchExactlyOnce(t *testing.T) {
+func TestAClaimAcceptsAnUnstarredMatchAndChangesNothing(t *testing.T) {
 	s := openMigratedForTest(t)
 	id := insertSweepMatch(t, s, `C:\vods\old.mp4`, `C:\vods\old.jpg`, int64Ptr(100), false, 1_000)
 
@@ -71,13 +71,73 @@ func TestAClaimPrunesAnUnstarredMatchExactlyOnce(t *testing.T) {
 	if err != nil || !claimed {
 		t.Fatalf("claim = %v, %v", claimed, err)
 	}
+	// The row is untouched, so a process ended before the unlink leaves it whole and still swept.
 	m := mustFindMatch(t, s, id)
-	if m.VideoPath != "" || m.ThumbPath != "" || m.FileSizeBytes != nil {
+	if m.VideoPath != `C:\vods\old.mp4` || m.ThumbPath != `C:\vods\old.jpg` || m.FileSizeBytes == nil || *m.FileSizeBytes != 100 {
 		t.Fatalf("claimed row = %+v", m)
 	}
-	again, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\old.mp4`)
+}
+
+func TestAPruneNullsASweptMatchExactlyOnce(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\old.mp4`, `C:\vods\old.jpg`, int64Ptr(100), false, 1_000)
+	if _, err := s.InsertMarker(ctx, id, "kill", 10, nil, "", "gsi"); err != nil {
+		t.Fatal(err)
+	}
+
+	pruned, err := s.PruneSweptMatch(ctx, id, `C:\vods\old.mp4`)
+	if err != nil || !pruned {
+		t.Fatalf("prune = %v, %v", pruned, err)
+	}
+	m := mustFindMatch(t, s, id)
+	if m.VideoPath != "" || m.ThumbPath != "" || m.FileSizeBytes != nil {
+		t.Fatalf("pruned row = %+v", m)
+	}
+	if markers, err := s.FindMarkers(ctx, id); err != nil || len(markers) != 1 {
+		t.Fatalf("markers = %v, %v", markers, err)
+	}
+	again, err := s.PruneSweptMatch(ctx, id, `C:\vods\old.mp4`)
 	if err != nil || again {
-		t.Fatalf("second claim = %v, %v", again, err)
+		t.Fatalf("second prune = %v, %v", again, err)
+	}
+}
+
+// The star lands after the claim, so the video goes all the same. The prune then catches the row up
+// to its file being gone, rather than leave a starred row pointing at nothing.
+func TestARowStarredDuringTheUnlinkIsStillPruned(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\old.mp4`, `C:\vods\old.jpg`, int64Ptr(100), false, 1_000)
+	if claimed, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\old.mp4`); err != nil || !claimed {
+		t.Fatalf("claim = %v, %v", claimed, err)
+	}
+	if _, err := s.SetMatchStarred(ctx, id, true); err != nil {
+		t.Fatal(err)
+	}
+
+	pruned, err := s.PruneSweptMatch(ctx, id, `C:\vods\old.mp4`)
+	if err != nil || !pruned {
+		t.Fatalf("prune = %v, %v", pruned, err)
+	}
+	m := mustFindMatch(t, s, id)
+	if m.VideoPath != "" || m.ThumbPath != "" || m.FileSizeBytes != nil || !m.Starred {
+		t.Fatalf("pruned row = %+v", m)
+	}
+}
+
+func TestAPruneLeavesARepointedMatchAlone(t *testing.T) {
+	s := openMigratedForTest(t)
+	id := insertSweepMatch(t, s, `C:\vods\old.mp4`, `C:\vods\old.jpg`, int64Ptr(100), false, 1_000)
+	if _, err := s.UpdateVideoPath(ctx, id, `D:\archive\old.mp4`, `D:\archive\old.jpg`); err != nil {
+		t.Fatal(err)
+	}
+
+	pruned, err := s.PruneSweptMatch(ctx, id, `C:\vods\old.mp4`)
+	if err != nil || pruned {
+		t.Fatalf("prune = %v, %v", pruned, err)
+	}
+	m := mustFindMatch(t, s, id)
+	if m.VideoPath != `D:\archive\old.mp4` || m.ThumbPath != `D:\archive\old.jpg` || m.FileSizeBytes == nil || *m.FileSizeBytes != 100 {
+		t.Fatalf("repointed row = %+v", m)
 	}
 }
 
@@ -138,23 +198,6 @@ func TestReconcilingAMissingVideoLeavesARepointedMatchAlone(t *testing.T) {
 	}
 	if got := mustFindMatch(t, s, id).VideoPath; got != `D:\archive\moved.mp4` {
 		t.Fatalf("video path = %q", got)
-	}
-}
-
-func TestRestoringASweptMatchUndoesTheClaim(t *testing.T) {
-	s := openMigratedForTest(t)
-	id := insertSweepMatch(t, s, `C:\vods\locked.mp4`, `C:\vods\locked.jpg`, int64Ptr(100), false, 1_000)
-	if claimed, err := s.ClaimMatchForSweep(ctx, id, `C:\vods\locked.mp4`); err != nil || !claimed {
-		t.Fatalf("claim = %v, %v", claimed, err)
-	}
-
-	changed, err := s.RestoreSweptMatch(ctx, id, `C:\vods\locked.mp4`, `C:\vods\locked.jpg`, int64Ptr(100))
-	if err != nil || changed != 1 {
-		t.Fatalf("restore = %d, %v", changed, err)
-	}
-	m := mustFindMatch(t, s, id)
-	if m.VideoPath != `C:\vods\locked.mp4` || m.ThumbPath != `C:\vods\locked.jpg` || m.FileSizeBytes == nil || *m.FileSizeBytes != 100 {
-		t.Fatalf("restored row = %+v", m)
 	}
 }
 
