@@ -28,6 +28,8 @@ func TestTheUpdateStateHasTheShapeTheWindowReads(t *testing.T) {
 		{"held back by a recorder that isn't answering", update.State{Status: update.StatusAvailable, Version: "0.3.0", Unreachable: true},
 			`{"status":"available","version":"0.3.0","unreachable":true}`},
 		{"an error", update.State{Status: update.StatusError, Error: "checksum mismatch"}, `{"status":"error","error":"checksum mismatch"}`},
+		{"a staged update whose installer wouldn't start", update.State{Status: update.StatusDownloaded, Version: "0.3.0", Error: "The installer wouldn't start."},
+			`{"status":"downloaded","version":"0.3.0","error":"The installer wouldn't start."}`},
 	}
 	for _, tc := range cases {
 		got, err := json.Marshal(toUpdateState(tc.state))

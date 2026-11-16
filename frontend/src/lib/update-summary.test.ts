@@ -23,6 +23,15 @@ describe('updateSummary', () => {
     expect(updateSummary(ready, false).desc).not.toContain('installs on its own');
   });
 
+  it("says when a downloaded update's installer wouldn't start, and not that it installs on its own", () => {
+    const error =
+      "The installer wouldn't start, so the update wasn't installed. Antivirus or a security setting may be blocking it. What went wrong: Access is denied.";
+    const summary = updateSummary({ status: 'downloaded', version: '0.3.0', error }, true);
+    expect(summary.title).toBe("Update couldn't install — v0.3.0");
+    expect(summary.desc).toBe(error);
+    expect(summary.desc).not.toContain('installs on its own');
+  });
+
   it('shows a failed check with its message', () => {
     expect(
       updateSummary({ status: 'error', error: 'read the release feed: HTTP 503' }, true),
