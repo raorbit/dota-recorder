@@ -256,6 +256,8 @@ type ManagerOptions struct {
 	// LaunchBlocked reports that OBS mustn't launch right now, because two Game Captures on one Dota
 	// conflict. Optional.
 	LaunchBlocked func() bool
+	// OnUnexpectedExit runs when OBS exits without a stop request, before it's relaunched. Optional.
+	OnUnexpectedExit func()
 
 	spawn spawnFunc
 	now   func() time.Duration
@@ -351,9 +353,14 @@ func (m *Manager) startSupervisor() error {
 // died with the process, so the recording flag is cleared here. A lost socket alone leaves the flag,
 // because OBS keeps recording through a blip, but after an exit a stale flag would keep OBS wanted and
 // busy for good: a spent relaunch budget would never refill and OBS would stay down. The state machine
-// still learns of the crash, from the output it finds inactive on the next connection.
+// still learns of the crash, from the output it finds inactive on the next connection. The exit is
+// passed on before the relaunch, so a start still waiting on this OBS learns at once that it's gone,
+// and the state machine can switch the encoder while the relaunch is only beginning to come up.
 func (m *Manager) onUnexpectedExit(info ExitInfo) {
 	m.opts.Health.SetRecording(false)
+	if m.opts.OnUnexpectedExit != nil {
+		m.opts.OnUnexpectedExit()
+	}
 	m.relauncher.HandleCrash(info)
 }
 

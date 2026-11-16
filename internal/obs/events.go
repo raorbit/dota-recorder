@@ -128,6 +128,17 @@ func (e *Events) AwaitRecordConfirmed(timeout time.Duration) (int64, bool) {
 	}
 }
 
+// abandonConfirmWait wakes a start waiting for OUTPUT_STARTED without confirming it, for an OBS that
+// has exited and so will never confirm. With no wait armed it does nothing.
+func (e *Events) abandonConfirmWait() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.confirm != nil {
+		close(e.confirm)
+		e.confirm = nil
+	}
+}
+
 // LastStoppedOutputPath is the path seen on a STOPPED event since the latest OUTPUT_STARTED.
 func (e *Events) LastStoppedOutputPath() string {
 	e.mu.Lock()

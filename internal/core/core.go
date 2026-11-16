@@ -420,6 +420,8 @@ func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
 		Machine:       machine,
 		Log:           func(line string) { l.log.Info("obs-process: " + line) },
 		LaunchBlocked: legacyIsCapturingDota,
+		// A start waiting on an OBS that crashed hears of it at once, and doesn't heal the relaunch.
+		OnUnexpectedExit: l.controller.NoteOBSExited,
 	}
 	if l.job != nil {
 		options.Job = l.job
