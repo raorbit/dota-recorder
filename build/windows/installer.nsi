@@ -83,7 +83,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 ;
 ; Every program the installer starts is named by its full path, here and in StopRunningApp. Windows
 ; looks for a bare name in the installer's own folder first, and a downloaded installer sits in
-; Downloads, where any web page can leave a cmd.exe or a taskkill.exe (installer_windows_test.go
+; Downloads, where any web page can leave a cmd.exe or a taskkill.exe (scriptcheck_windows_test.go
 ; holds the line). After /c, cmd drops the first and last quote of the line it is given, which is why
 ; each such line is wrapped in one more pair.
 ;
