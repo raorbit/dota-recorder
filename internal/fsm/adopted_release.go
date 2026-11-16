@@ -1,9 +1,11 @@
 package fsm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"math"
 	"os"
@@ -30,9 +32,9 @@ import (
 // once nothing waits.
 //
 // 0.1.x does the same under the same file, so whichever app boots first on a library does the release
-// and the other then skips it, taking up the retry list where the first left it. A file that is there
-// but can't be read releases nothing, and retention stays off the rows the release would look at, since
-// it can't be told whether rows still wait.
+// and the other then skips it, taking up the retry list where the first left it. Both read the file
+// the same way: one that is there but can't be read counts as a release with no rows to decide again,
+// and is never rewritten.
 const adoptionReleaseFile = "orphan-adoption-release.json"
 
 const adoptionReleaseVersion = 1
@@ -96,9 +98,10 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 		r.adoptedHeldBefore.Store(math.MinInt64)
 		return
 	case releaseUnreadable:
-		r.log.Warn("fsm: could not read the record of the release of the rows adopted before the adoption floors; releasing nothing and keeping retention off those rows until it can be read",
+		// Holding retention off the adopted rows until the file is mended could last for good, and while
+		// they are held they still count against the budget, so other recordings go in their place.
+		r.log.Warn("fsm: could not read the record of the release of the rows adopted before the adoption floors; taking it as done with no rows to decide again",
 			"path", filepath.Join(r.dataDir, adoptionReleaseFile))
-		return
 	}
 	first := state == releaseOwed
 	// Read before the scan below adds or drops a root's floor.
@@ -295,7 +298,7 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 }
 
 // AdoptedRowsHeldBefore is for retention. Until the release has run in this process (it hasn't run
-// yet, or it waits or failed, or its marker can't be read), an unstarred gsi_only row created before
+// yet, or it waits or failed), an unstarred gsi_only row created before
 // the time this returns (store.Match.AdoptedBefore) is one the release may take out, maybe the user's
 // own OBS recording, and the sweeper must not delete it nor the archiver move it: either would do to
 // the user's file what the release exists to stop. Once the release has run, or when there is no data
@@ -501,7 +504,8 @@ const (
 	releaseOwed releaseState = iota
 	// releaseDone: the marker was read.
 	releaseDone
-	// releaseUnreadable: a marker is there but can't be read, so which rows still wait can't be told.
+	// releaseUnreadable: a marker is there but can't be read. It counts as done, with no rows to decide
+	// again.
 	releaseUnreadable
 	// releaseImpossible: there is no data folder to keep a marker in.
 	releaseImpossible
@@ -515,8 +519,10 @@ type adoptionRelease struct {
 	retry        []int64 // sorted
 }
 
-// readAdoptionRelease reads the marker. releasedAtMs and rows must be whole numbers, and retry, when
-// there and not null, a list of them.
+// readAdoptionRelease reads the marker. It is read only when releasedAtMs is a whole number that fits
+// in 64 bits and rows one that fits in 32, each written without a fraction or an exponent, as the
+// other app takes them. retry, when it is a list, gives the ids in it that are such whole numbers,
+// passing over any other entry; anything else under retry gives none.
 func readAdoptionRelease(dataDir string) (releaseState, adoptionRelease) {
 	if strings.TrimSpace(dataDir) == "" {
 		return releaseImpossible, adoptionRelease{}
@@ -528,17 +534,44 @@ func readAdoptionRelease(dataDir string) (releaseState, adoptionRelease) {
 	if err != nil {
 		return releaseUnreadable, adoptionRelease{}
 	}
-	var marker struct {
-		ReleasedAtMs *int64  `json:"releasedAtMs"`
-		Rows         *int    `json:"rows"`
-		Retry        []int64 `json:"retry"`
-	}
-	if err := json.Unmarshal(content, &marker); err != nil || marker.ReleasedAtMs == nil || marker.Rows == nil {
+	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder.UseNumber()
+	var marker map[string]any
+	if err := decoder.Decode(&marker); err != nil {
 		return releaseUnreadable, adoptionRelease{}
 	}
-	retry := slices.Clone(marker.Retry)
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return releaseUnreadable, adoptionRelease{}
+	}
+	releasedAtMs, ok := wholeNumber(marker["releasedAtMs"], 64)
+	if !ok {
+		return releaseUnreadable, adoptionRelease{}
+	}
+	rows, ok := wholeNumber(marker["rows"], 32)
+	if !ok {
+		return releaseUnreadable, adoptionRelease{}
+	}
+	var retry []int64
+	if ids, isList := marker["retry"].([]any); isList {
+		for _, entry := range ids {
+			if id, ok := wholeNumber(entry, 64); ok {
+				retry = append(retry, id)
+			}
+		}
+	}
 	slices.Sort(retry)
-	return releaseDone, adoptionRelease{releasedAtMs: *marker.ReleasedAtMs, rows: *marker.Rows, retry: slices.Compact(retry)}
+	return releaseDone, adoptionRelease{releasedAtMs: releasedAtMs, rows: int(rows), retry: slices.Compact(retry)}
+}
+
+// wholeNumber reads value as a JSON integer that fits in bits: a number written with neither a
+// fraction nor an exponent, so 1.0 and 1e3 are not.
+func wholeNumber(value any, bits int) (int64, bool) {
+	number, ok := value.(json.Number)
+	if !ok || strings.ContainsAny(number.String(), ".eE") {
+		return 0, false
+	}
+	parsed, err := strconv.ParseInt(number.String(), 10, bits)
+	return parsed, err == nil
 }
 
 // writeAdoptionRelease writes the marker as the floors are written, through a temp file and a rename.
