@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +29,12 @@ import (
 //
 // The order matters: a recording deleted after its clips must find them gone, or it is left a stub.
 //
-// Every delete accepted and not finished is pending here, keyed by what it deletes (a recording and a
-// clip with the same number are two deletes). The status lists them, so the window marks those rows as
-// being deleted, a window opened after the delete was asked for included. A second delete of a
+// Every delete accepted and not finished is pending here, keyed by the row it deletes: its kind (a
+// recording and a clip with the same number are two deletes), its id, and when it was created. The
+// schema has no AUTOINCREMENT, so SQLite gives a new row the highest id in use plus one, and a row a
+// storage pass removes while its delete waits can hand its id to the next one: a delete of that newer
+// row is a delete of its own, not this one again. The status lists the ids, so the window marks those
+// rows as being deleted, a window opened after the delete was asked for included. A second delete of a
 // pending one runs nothing and is answered "queued". A finished delete's frame (match.deleted,
 // clip.deleted) goes out wherever it ran. A queued one that fails says so in a delete.failed frame,
 // since no request is left to carry the reason, and with no window open the next one to connect gets
@@ -89,9 +93,12 @@ const (
 	deleteKindClip  deleteKind = "clip"
 )
 
+// deleteKey names the row a delete is for. Its run must check that the row under that id is still the
+// one created at createdAt before it touches it, as the id alone may name a newer row by then.
 type deleteKey struct {
-	kind deleteKind
-	id   int64
+	kind      deleteKind
+	id        int64
+	createdAt int64
 }
 
 func (k deleteKey) String() string {
@@ -306,7 +313,8 @@ func failureText(err error) string {
 	return "internal error"
 }
 
-// Pending lists the deletes accepted and not finished, oldest first.
+// Pending lists the deletes accepted and not finished, oldest first, each id once: a row and the newer
+// one that took its id can both have a delete pending.
 func (q *DeleteQueue) Pending() PendingDeletes {
 	pending := PendingDeletes{MatchIDs: []int64{}, ClipIDs: []int64{}}
 	q.mu.Lock()
@@ -314,9 +322,13 @@ func (q *DeleteQueue) Pending() PendingDeletes {
 	for _, item := range q.pending {
 		switch item.key.kind {
 		case deleteKindMatch:
-			pending.MatchIDs = append(pending.MatchIDs, item.key.id)
+			if !slices.Contains(pending.MatchIDs, item.key.id) {
+				pending.MatchIDs = append(pending.MatchIDs, item.key.id)
+			}
 		case deleteKindClip:
-			pending.ClipIDs = append(pending.ClipIDs, item.key.id)
+			if !slices.Contains(pending.ClipIDs, item.key.id) {
+				pending.ClipIDs = append(pending.ClipIDs, item.key.id)
+			}
 		}
 	}
 	return pending
