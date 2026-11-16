@@ -9,6 +9,13 @@ export function updateSummary(
   u: UpdateState | null,
   autoOn: boolean,
 ): { title: string; desc: string } {
+  // A dry run has no updater: its state only says why, as an error, which is no failed check.
+  if (u?.dryRun === true) {
+    return {
+      title: 'No updates in a dry run',
+      desc: u.error ?? "A dry run doesn't update itself.",
+    };
+  }
   switch (u?.status) {
     case 'checking':
       return { title: 'Checking for updates…', desc: 'Looking for a newer version.' };

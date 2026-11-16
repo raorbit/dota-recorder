@@ -16,4 +16,10 @@ export interface UpdateState {
     "error"?: string;
     "recording"?: boolean;
     "unreachable"?: boolean;
+
+    /**
+     * DryRun says the app only watches matches (DryRunFlag). The window marks itself from this,
+     * which a dry run hands it in place of an update state.
+     */
+    "dryRun"?: boolean;
 }

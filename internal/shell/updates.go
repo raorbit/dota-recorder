@@ -38,6 +38,9 @@ type UpdateState struct {
 	Error       string `json:"error,omitempty"`
 	Recording   bool   `json:"recording,omitempty"`
 	Unreachable bool   `json:"unreachable,omitempty"`
+	// DryRun says the app only watches matches (DryRunFlag). The window marks itself from this,
+	// which a dry run hands it in place of an update state.
+	DryRun bool `json:"dryRun,omitempty"`
 }
 
 func toUpdateState(state update.State) UpdateState {
@@ -62,6 +65,7 @@ func toUpdateState(state update.State) UpdateState {
 var dryRunUpdateState = UpdateState{
 	Status: string(update.StatusError),
 	Error:  "A dry run doesn't update itself. Quit it from the tray and start the app without " + DryRunFlag + " to update.",
+	DryRun: true,
 }
 
 // SetUpdater hands the shell the updater. Until it has one, as in a development build that can't

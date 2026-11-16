@@ -105,7 +105,27 @@ func TestADryRunNeverUpdatesAndSaysSo(t *testing.T) {
 			t.Errorf("%s in a dry run reads %+v, which doesn't say a dry run never updates", name, state)
 		}
 	}
-	if normal := (&Host{shell: &Shell{}}).GetUpdateState(); normal.Status != string(update.StatusIdle) {
+	if normal := (&Host{shell: &Shell{}}).GetUpdateState(); normal.Status != string(update.StatusIdle) || normal.DryRun {
 		t.Errorf("a build without an updater that isn't a dry run reads %+v", normal)
+	}
+}
+
+// The window has no other way to know it belongs to a dry run, and it has to say so where the user
+// looks, not only in Settings: a dry run never records.
+func TestTheWindowIsToldItBelongsToADryRun(t *testing.T) {
+	state, err := json.Marshal((&Host{shell: &Shell{dryRun: true}}).GetUpdateState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(state), `"dryRun":true`) {
+		t.Errorf("a dry run's update state %s doesn't say it is one", state)
+	}
+	for name, normal := range map[string]UpdateState{
+		"no updater": (&Host{shell: &Shell{}}).GetUpdateState(),
+		"an updater": toUpdateState(update.State{Status: update.StatusError, Error: "boom"}),
+	} {
+		if got, _ := json.Marshal(normal); strings.Contains(string(got), "dryRun") {
+			t.Errorf("%s: a run that records says %s", name, got)
+		}
 	}
 }
