@@ -9,6 +9,7 @@
 package legacy
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -90,7 +91,28 @@ type Result struct {
 	// KeptStars counts matches and clips from 0.1.x that were starred in this app, and are starred in
 	// the new copy too.
 	KeptStars int
+	// Release says what the import did with 0.1.x's record of its one-time release, ReleaseMarkerName.
+	Release ReleaseImport
+	// PreviousReleaseMarker is where this app's own record went, blank if it had none or it was the
+	// same as 0.1.x's.
+	PreviousReleaseMarker string
 }
+
+// ReleaseImport is what an import did with the record of the one-time release of the recordings
+// adopted before the adoption floors.
+type ReleaseImport int
+
+const (
+	// ReleaseCopied means 0.1.x had run its release on the library imported, and its record is now
+	// this app's too, so this app doesn't run it on that library again.
+	ReleaseCopied ReleaseImport = iota
+	// ReleaseLeftToThisApp means neither app has run it: this app's first start runs it on the
+	// imported library.
+	ReleaseLeftToThisApp
+	// ReleaseOwnKept means only this app had a record, of a release it ran on the library it had
+	// before. It stays, so this app doesn't run the release on the imported library.
+	ReleaseOwnKept
+)
 
 // Import copies the 0.1.x library into this app. It checks everything it can before it changes
 // anything, and the only folder it changes is DataDir.
@@ -113,6 +135,10 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	}
 	if _, err := os.Stat(source); err != nil {
 		return Result{}, fmt.Errorf("%w: %s", ErrNoLegacyLibrary, source)
+	}
+	release, err := readReleaseRecords(opts.LegacyDataDir, opts.DataDir)
+	if err != nil {
+		return Result{}, err
 	}
 	if err := os.MkdirAll(opts.DataDir, 0o755); err != nil {
 		return Result{}, fmt.Errorf("create this app's data folder: %w", err)
@@ -158,9 +184,15 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	if err := config.Update(func(s *settings.Settings) { mergeSettings(s, old, readOnly) }); err != nil {
 		return Result{}, fmt.Errorf("save the imported settings: %w", err)
 	}
-	backup, err := setAside(target, opts.Now())
+	// The record of the release goes in before the database, as the settings do: the database without
+	// it would have this app's first start release again what 0.1.x's release already decided.
+	previousMarker, err := release.put(opts.Now())
 	if err != nil {
 		return Result{}, errors.Join(err, restoreSettings(config, before))
+	}
+	backup, err := setAside(target, opts.Now())
+	if err != nil {
+		return Result{}, errors.Join(err, release.takeBack(previousMarker), restoreSettings(config, before))
 	}
 	if err := rename(staged, target); err != nil {
 		// Put the old database back rather than leave the app with none.
@@ -169,11 +201,13 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 			restoreErr = restore(backup, target)
 		}
 		return Result{}, errors.Join(fmt.Errorf("put the imported database in place: %w", err), restoreErr,
-			restoreSettings(config, before))
+			release.takeBack(previousMarker), restoreSettings(config, before))
 	}
 
 	result.ReadOnlyDirs = readOnly
 	result.BackupPath = backup
+	result.Release = release.outcome()
+	result.PreviousReleaseMarker = previousMarker
 	opts.Logger.Info("legacy: imported the 0.1.x library", "matches", result.Matches, "clips", result.Clips,
 		"read_only_folders", len(readOnly), "previous_database", backup)
 	return result, nil
@@ -287,6 +321,101 @@ func restoreSettings(config *settings.Store, before *settings.Settings) error {
 		return fmt.Errorf("put this app's settings back as they were before the import: %w", err)
 	}
 	return nil
+}
+
+// releaseRecords are the two apps' records of the one-time release of the recordings adopted before
+// the adoption floors, as the import found them.
+//
+// When 0.1.x has one, the library imported has been through that release, and its record comes with
+// it. Without it, this app's first start, finding no record there and, on a new install, no floors,
+// would run the release again with no cutoff and take out of its copy every unstarred recording
+// 0.1.x adopted: the files stay, but the window would list fewer of 0.1.x's recordings than 0.1.x
+// does, which reads as matches lost. The record belongs with the library, ids and all (a "retry"
+// list names 0.1.x's rows, which the copy keeps), so it also replaces one this app wrote for the
+// library the import sets aside, which is kept beside it. The floors are left alone: they are about
+// this app's folders, not the library.
+type releaseRecords struct {
+	path                  string // this app's
+	legacy, own           []byte
+	legacyThere, ownThere bool
+}
+
+// readReleaseRecords reads both records before the import changes anything. 0.1.x's is opened for
+// reading only.
+func readReleaseRecords(legacyDir, dataDir string) (releaseRecords, error) {
+	r := releaseRecords{path: filepath.Join(dataDir, ReleaseMarkerName)}
+	var err error
+	if r.legacy, r.legacyThere, err = readIfThere(filepath.Join(legacyDir, ReleaseMarkerName)); err != nil {
+		return releaseRecords{}, fmt.Errorf("read 0.1.x's %s: %w", ReleaseMarkerName, err)
+	}
+	if r.own, r.ownThere, err = readIfThere(r.path); err != nil {
+		return releaseRecords{}, fmt.Errorf("read this app's %s: %w", ReleaseMarkerName, err)
+	}
+	return r, nil
+}
+
+func readIfThere(path string) ([]byte, bool, error) {
+	content, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	return content, err == nil, err
+}
+
+// changes reports whether put writes anything.
+func (r releaseRecords) changes() bool {
+	return r.legacyThere && !(r.ownThere && bytes.Equal(r.own, r.legacy))
+}
+
+// put writes 0.1.x's record as this app's, keeping a different one this app had beside it under the
+// name the database backup gets, and returns where that went.
+func (r releaseRecords) put(now time.Time) (string, error) {
+	if !r.changes() {
+		return "", nil
+	}
+	previous := ""
+	if r.ownThere {
+		previous = r.path + ".before-import." + now.Format("20060102-150405")
+		if err := copyNew(r.path, previous); err != nil {
+			return "", fmt.Errorf("keep a copy of this app's %s: %w", ReleaseMarkerName, err)
+		}
+	}
+	if err := writeAtomically(r.path, r.legacy); err != nil {
+		if previous != "" {
+			os.Remove(previous)
+		}
+		return "", fmt.Errorf("copy 0.1.x's %s: %w", ReleaseMarkerName, err)
+	}
+	return previous, nil
+}
+
+// takeBack undoes put after an import that didn't finish.
+func (r releaseRecords) takeBack(previous string) error {
+	if !r.changes() {
+		return nil
+	}
+	if !r.ownThere {
+		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("take the copy of 0.1.x's %s back out: %w", ReleaseMarkerName, err)
+		}
+		return nil
+	}
+	if err := writeAtomically(r.path, r.own); err != nil {
+		return fmt.Errorf("put this app's %s back (it is at %s): %w", ReleaseMarkerName, previous, err)
+	}
+	os.Remove(previous)
+	return nil
+}
+
+func (r releaseRecords) outcome() ReleaseImport {
+	switch {
+	case r.legacyThere:
+		return ReleaseCopied
+	case r.ownThere:
+		return ReleaseOwnKept
+	default:
+		return ReleaseLeftToThisApp
+	}
 }
 
 // requireEmptyLibrary refuses an import that would replace recordings this app already knows about.
