@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/raorbit/dota-recorder-go/internal/procs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
+	"github.com/raorbit/dota-recorder-go/internal/store"
 )
 
 const (
@@ -28,10 +28,6 @@ const (
 	// with a recording's extension, so it never takes one for an interrupted move's leftover.
 	partialSuffix = ".partial"
 )
-
-// archiverPartial matches the unfinished copies the archiver writes and nothing a user is likely to
-// keep in an archive folder: the archiver's own "<id>-" or "clip-<id>-" name with partialSuffix.
-var archiverPartial = regexp.MustCompile(`^(?:clip-)?\d+-.+\.partial$`)
 
 // ArchiverOptions wires an Archiver. It works through the sweeper's store, settings and lock, so the
 // two passes can never disagree about any of them.
@@ -197,7 +193,7 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 		})
 	}
 
-	a.removeStalePartials(locations[1:], all)
+	a.removeStalePartials(locations[1:], matches, clips)
 
 	const active = 0
 	used := make([]int64, len(locations))
@@ -466,11 +462,17 @@ func (a *Archiver) flush(path string) {
 }
 
 // removeStalePartials deletes the unfinished copies a run that exited mid-copy left in the archive
-// folders. The pass holds the maintenance lock, so none of them is a copy still in flight. A file a
+// folders. An archive folder is one the user picked, a whole drive even, and other tools give their
+// in-flight files the same suffix, so a file goes only when it is exactly the copy this archiver
+// writes for one of the rows: "<prefix><name>.partial", where prefix is that row's "<id>-" or
+// "clip-<id>-" and that row's video is still name and still on disk, or the same in thumbs for its
+// thumbnail. The pass holds the maintenance lock, so none of them is a copy still in flight, and the
+// file each one copies is still the row's and still there, so only a redundant copy goes. A file a
 // row points at is kept even so: boot recovery's thumbnail lookup matches by the id prefix alone, so
-// it can link a row to a partial thumbnail. Only a run that ended mid-copy leaves one, so each folder
-// is cleared once per run; one that can't be read now (an unplugged drive) is tried on a later pass.
-func (a *Archiver) removeStalePartials(archives []location, rows []movable) {
+// it can link a row to a partial thumbnail. So is one in a read-only folder. Only a run that ended
+// mid-copy leaves one, so each folder is cleared once per run; one that can't be read now (an
+// unplugged drive) is tried on a later pass.
+func (a *Archiver) removeStalePartials(archives []location, matches []store.Match, clips []store.Clip) {
 	var pending []location
 	for _, archive := range archives {
 		if a.partialsSwept[settings.NormalizePath(archive.dir)] {
@@ -484,30 +486,25 @@ func (a *Archiver) removeStalePartials(archives []location, rows []movable) {
 	if len(pending) == 0 {
 		return
 	}
-	referenced := map[string]struct{}{}
-	for _, mv := range rows {
-		for _, path := range []string{mv.videoPath, mv.thumbPath} {
-			if parsablePath(path) {
-				referenced[settings.NormalizePath(path)] = struct{}{}
-			}
-		}
-	}
+	copies := newPartialCopies(matches, clips)
+	current := a.settings.Get()
 	if a.partialsSwept == nil {
 		a.partialsSwept = map[string]bool{}
 	}
 	for _, archive := range pending {
 		a.partialsSwept[settings.NormalizePath(archive.dir)] = true
-		for _, dir := range []string{archive.dir, filepath.Join(archive.dir, "thumbs")} {
+		for _, inThumbs := range []bool{false, true} {
+			dir := archive.dir
+			if inThumbs {
+				dir = filepath.Join(archive.dir, "thumbs")
+			}
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				continue // unplugged, or nothing archived here yet
 			}
 			for _, entry := range entries {
 				path := filepath.Join(dir, entry.Name())
-				if !entry.Type().IsRegular() || !archiverPartial.MatchString(entry.Name()) {
-					continue
-				}
-				if _, isReferenced := referenced[settings.NormalizePath(path)]; isReferenced {
+				if !entry.Type().IsRegular() || !copies.isLeftover(path, inThumbs) || current.IsReadOnly(path) {
 					continue
 				}
 				if err := os.Remove(path); err != nil {
@@ -518,6 +515,61 @@ func (a *Archiver) removeStalePartials(archives []location, rows []movable) {
 			}
 		}
 	}
+}
+
+// partialCopies are the copies the archiver can have left unfinished for the current rows, by file
+// name: each row's video as "<prefix><name>.partial" in an archive folder and its thumbnail the same
+// in thumbs, each mapped to the file it copies, plus every path a row points at.
+type partialCopies struct {
+	videos     map[string]string
+	thumbs     map[string]string
+	referenced map[string]struct{}
+}
+
+func newPartialCopies(matches []store.Match, clips []store.Clip) partialCopies {
+	p := partialCopies{videos: map[string]string{}, thumbs: map[string]string{}, referenced: map[string]struct{}{}}
+	for _, m := range matches {
+		p.add(movable{ownerID: m.ID}.fileNamePrefix(), m.VideoPath, m.ThumbPath)
+	}
+	for _, c := range clips {
+		p.add(movable{isClip: true, ownerID: c.ID}.fileNamePrefix(), c.VideoPath, c.ThumbPath)
+	}
+	return p
+}
+
+func (p partialCopies) add(prefix, videoPath, thumbPath string) {
+	p.put(p.videos, prefix, videoPath)
+	p.put(p.thumbs, prefix, thumbPath)
+}
+
+func (p partialCopies) put(copies map[string]string, prefix, stored string) {
+	if !parsablePath(stored) {
+		return // names no file this archiver could have copied
+	}
+	p.referenced[settings.NormalizePath(stored)] = struct{}{}
+	copies[prefix+filepath.Base(stored)+partialSuffix] = stored
+}
+
+// isLeftover reports whether path is one of these copies: named for a row's video (or, in thumbs,
+// its thumbnail) that is still in place, and not a file a row points at itself.
+func (p partialCopies) isLeftover(path string, inThumbs bool) bool {
+	copies := p.videos
+	if inThumbs {
+		copies = p.thumbs
+	}
+	copied, ok := copies[filepath.Base(path)]
+	if !ok {
+		return false
+	}
+	if _, isReferenced := p.referenced[settings.NormalizePath(path)]; isReferenced {
+		return false
+	}
+	return isRegularFile(path) && isRegularFile(copied)
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 func (a *Archiver) renameBack(from, to string) {
