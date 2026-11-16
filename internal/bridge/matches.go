@@ -194,9 +194,10 @@ func (s *Server) patchMatch(w http.ResponseWriter, r *http.Request) error {
 // repointed row, stranding the archived copy for the next launch to adopt as a phantom match. For the
 // same reason the row's paths are read again under the lock.
 //
-// The lock can keep the request waiting for as long as an archive pass copies recordings to a slower
-// drive, so the window that asked may have stopped listening by the time it lands. The frame
-// afterwards tells every open view either way, as deleteClip's does.
+// An archive pass holds that lock while it copies recordings to a slower drive, so the delete goes
+// through the DeleteQueue: answered with what it did when it ran within half a minute, else 202
+// {"outcome":"queued"} and done once the lock frees. Wherever it ran, the match.deleted frame
+// afterwards ({id, outcome}) tells every open view, as deleteClip's does.
 func (s *Server) deleteMatch(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
@@ -206,21 +207,22 @@ func (s *Server) deleteMatch(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	// Once files start going, finish even if the window closed and took the request with it.
-	outcome, err := s.deleteMatchLocked(context.WithoutCancel(r.Context()), id)
+	outcome, queued, err := s.deletes.do(r.Context(), deleteKey{deleteKindMatch, id},
+		func(ctx context.Context) (string, error) { return s.deleteMatchUnderLock(ctx, id) },
+		func(outcome string) { s.hub.Publish("match.deleted", map[string]any{"id": id, "outcome": outcome}) })
 	if err != nil {
 		return err
 	}
-	s.hub.Publish("match.deleted", map[string]any{"id": id, "outcome": outcome})
+	if queued {
+		return writeJSON(w, http.StatusAccepted, map[string]string{"outcome": "queued"})
+	}
 	return writeJSON(w, http.StatusOK, map[string]string{"outcome": outcome})
 }
 
-// deleteMatchLocked does the delete under the maintenance lock and says which branch it took:
-// "deleted" when the row went, "stubbed" when it stays for its clips.
-func (s *Server) deleteMatchLocked(ctx context.Context, id int64) (string, error) {
-	s.maintenance.Lock()
-	defer s.maintenance.Unlock()
-
+// deleteMatchUnderLock does the delete, with the maintenance lock held, and says which branch it
+// took: "deleted" when the row went, "stubbed" when it stays for its clips. A row that went while the
+// delete was queued leaves nothing to unlink.
+func (s *Server) deleteMatchUnderLock(ctx context.Context, id int64) (string, error) {
 	match, err := s.store.FindMatch(ctx, id)
 	if err == nil {
 		s.deleteFileQuietly(match.VideoPath, "match")

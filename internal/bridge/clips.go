@@ -162,8 +162,10 @@ func (s *Server) patchClip(w http.ResponseWriter, r *http.Request) error {
 }
 
 // deleteClip removes a clip's files and then its row, under the same lock and re-read as deleteMatch:
-// the archiver moves clips like any other file. The frame afterwards tells every open view, since a
-// delete can start in the player's strip or the Clips bucket and neither polls.
+// the archiver moves clips like any other file. Like deleteMatch it goes through the DeleteQueue, so
+// it answers 204 once done, or 202 {"outcome":"queued"} while it waits for the lock. The frame
+// afterwards tells every open view, since a delete can start in the player's strip or the Clips bucket
+// and neither polls.
 func (s *Server) deleteClip(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
@@ -174,19 +176,23 @@ func (s *Server) deleteClip(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	ctx := context.WithoutCancel(r.Context())
-	if err := s.deleteClipLocked(ctx, id); err != nil {
+	_, queued, err := s.deletes.do(r.Context(), deleteKey{deleteKindClip, id},
+		func(ctx context.Context) (string, error) { return "deleted", s.deleteClipUnderLock(ctx, id) },
+		func(string) {
+			s.hub.Publish("clip.deleted", map[string]any{"clipId": id, "parentMatchId": probe.ParentMatchID})
+		})
+	if err != nil {
 		return err
 	}
-	s.hub.Publish("clip.deleted", map[string]any{"clipId": id, "parentMatchId": probe.ParentMatchID})
+	if queued {
+		return writeJSON(w, http.StatusAccepted, map[string]string{"outcome": "queued"})
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
-func (s *Server) deleteClipLocked(ctx context.Context, id int64) error {
-	s.maintenance.Lock()
-	defer s.maintenance.Unlock()
-
+// deleteClipUnderLock does the delete with the maintenance lock held.
+func (s *Server) deleteClipUnderLock(ctx context.Context, id int64) error {
 	clip, err := s.store.FindClip(ctx, id)
 	if err == nil {
 		s.deleteFileQuietly(clip.VideoPath, "clip")

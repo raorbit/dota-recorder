@@ -74,7 +74,10 @@ type Options struct {
 	// Maintenance serializes everything that moves or deletes recordings.
 	Maintenance sync.Locker
 	Hub         *Hub
-	Recorder    Recorder
+	// Deletes runs the library's deletes under Maintenance. Nil gets a queue of the Server's own; the
+	// app passes the one its status lists and its quit drains.
+	Deletes  *DeleteQueue
+	Recorder Recorder
 	// Clips cuts clips, and Enricher retries a match's OpenDota lookup.
 	Clips    ClipCutter
 	Enricher Requeuer
@@ -95,6 +98,7 @@ type Server struct {
 	settings    SettingsStore
 	maintenance sync.Locker
 	hub         *Hub
+	deletes     *DeleteQueue
 	recorder    Recorder
 	clips       ClipCutter
 	enricher    Requeuer
@@ -135,6 +139,10 @@ func New(opts Options) (*Server, error) {
 	case opts.Setup == nil:
 		return nil, errors.New("bridge: the GSI setup is required")
 	}
+	deletes := opts.Deletes
+	if deletes == nil {
+		deletes = NewDeleteQueue(opts.Maintenance, opts.Hub, opts.Logger)
+	}
 	origins := make(map[string]struct{}, len(opts.Origins))
 	for _, origin := range opts.Origins {
 		origins[origin] = struct{}{}
@@ -149,6 +157,7 @@ func New(opts Options) (*Server, error) {
 		settings:    opts.Settings,
 		maintenance: opts.Maintenance,
 		hub:         opts.Hub,
+		deletes:     deletes,
 		recorder:    opts.Recorder,
 		clips:       opts.Clips,
 		enricher:    opts.Enricher,

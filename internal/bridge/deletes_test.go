@@ -1,0 +1,429 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/raorbit/dota-recorder-go/internal/store"
+)
+
+// An archive pass holds the maintenance lock through all its copies. These tests hold it the same way,
+// from the test, to see what a delete asked for meanwhile does.
+
+// holdLock takes lock as a storage pass would and returns what ends the pass. Cleanup ends it too, so
+// a failing test never leaves the queue's worker stuck behind it.
+func holdLock(t *testing.T, lock sync.Locker) (release func()) {
+	t.Helper()
+	lock.Lock()
+	var once sync.Once
+	release = func() { once.Do(lock.Unlock) }
+	t.Cleanup(release)
+	return release
+}
+
+// sendAsync sends a request on its own goroutine, so a test can tell one that answers from one that
+// waits on the lock.
+func (f *fixture) sendAsync(method, target string) <-chan *httptest.ResponseRecorder {
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	req := httptest.NewRequest(method, target, nil)
+	req.Header.Set(TokenHeader, testToken)
+	go func() {
+		rec := httptest.NewRecorder()
+		f.server.ServeHTTP(rec, req)
+		answered <- rec
+	}()
+	return answered
+}
+
+// answeredWithin fails the test when the request is still waiting after limit.
+func answeredWithin(t *testing.T, answered <-chan *httptest.ResponseRecorder, limit time.Duration) *httptest.ResponseRecorder {
+	t.Helper()
+	select {
+	case rec := <-answered:
+		return rec
+	case <-time.After(limit):
+		t.Fatalf("no answer within %v: the request is waiting on the maintenance lock", limit)
+		return nil
+	}
+}
+
+// wantQueued fails the test unless the delete was answered 202 "queued".
+func wantQueued(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	wantStatus(t, rec, http.StatusAccepted)
+	if got := decode[map[string]string](t, rec)["outcome"]; got != "queued" {
+		t.Fatalf("outcome = %q, want queued", got)
+	}
+}
+
+// nextFrameOf reads the tap until a frame of the given type, skipping the status frames in between.
+func nextFrameOf(t *testing.T, tap *session, kind string) hubFrame {
+	t.Helper()
+	deadline := time.After(hubTestTimeout)
+	for {
+		select {
+		case raw := <-tap.frames:
+			var frame hubFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatalf("frame is not JSON: %v (%q)", err, raw)
+			}
+			if frame.Type == kind {
+				return frame
+			}
+		case <-deadline:
+			t.Fatalf("no %s frame was sent", kind)
+		}
+	}
+}
+
+// noFrameOf fails the test when a frame of the given type arrives within a short wait.
+func noFrameOf(t *testing.T, tap *session, kind string) {
+	t.Helper()
+	deadline := time.After(200 * time.Millisecond)
+	for {
+		select {
+		case raw := <-tap.frames:
+			var frame hubFrame
+			if err := json.Unmarshal(raw, &frame); err != nil {
+				t.Fatalf("frame is not JSON: %v (%q)", err, raw)
+			}
+			if frame.Type == kind {
+				t.Fatalf("unexpected %s frame: %s", kind, raw)
+			}
+		case <-deadline:
+			return
+		}
+	}
+}
+
+// waitUntilIdle waits for the queue's worker to run out of deletes.
+func waitUntilIdle(t *testing.T, q *DeleteQueue) {
+	t.Helper()
+	deadline := time.Now().Add(hubTestTimeout)
+	for {
+		q.mu.Lock()
+		working := q.working
+		q.mu.Unlock()
+		if !working {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the queue's worker never ran out of deletes")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func matchDeletedOutcome(t *testing.T, frame hubFrame) (int64, string) {
+	t.Helper()
+	var payload struct {
+		ID      int64  `json:"id"`
+		Outcome string `json:"outcome"`
+	}
+	if err := json.Unmarshal(frame.Payload, &payload); err != nil {
+		t.Fatalf("match.deleted payload: %v (%s)", err, frame.Payload)
+	}
+	return payload.ID, payload.Outcome
+}
+
+func TestAMatchDeleteThatCantGetTheLockIsQueuedAndDoneOnceItFrees(t *testing.T) {
+	f := newFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	video := f.storedFile("held.mp4", 3)
+	id := f.insertMatch(store.NewMatch{VideoPath: video})
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", id)), hubTestTimeout))
+
+	if got := f.server.deletes.Pending(); !slices.Equal(got.MatchIDs, []int64{id}) || len(got.ClipIDs) != 0 {
+		t.Fatalf("pending = %+v, want match %d", got, id)
+	}
+	// The window learns the row is being deleted from the next status.
+	nextFrameOf(t, tap, "status")
+	if !fileExists(video) || matchIsGone(t, f, id) {
+		t.Fatal("the delete ran while a storage pass held the lock")
+	}
+
+	release()
+
+	gotID, outcome := matchDeletedOutcome(t, nextFrameOf(t, tap, "match.deleted"))
+	if gotID != id || outcome != "deleted" {
+		t.Fatalf("match.deleted for %d (%s), want %d (deleted)", gotID, outcome, id)
+	}
+	if !matchIsGone(t, f, id) || fileExists(video) {
+		t.Fatal("the queued delete didn't remove the row and its file")
+	}
+	if got := f.server.deletes.Pending(); len(got.MatchIDs) != 0 {
+		t.Fatalf("pending = %+v after the delete was done", got)
+	}
+}
+
+func TestAClipDeleteThatCantGetTheLockIsQueuedAndDoneOnceItFrees(t *testing.T) {
+	f := newClipFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	video := f.storedFile("clip-held.mp4", 3)
+	id := f.clipAt(video, "")
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/clips/%d", id)), hubTestTimeout))
+
+	if got := f.server.deletes.Pending(); !slices.Equal(got.ClipIDs, []int64{id}) || len(got.MatchIDs) != 0 {
+		t.Fatalf("pending = %+v, want clip %d", got, id)
+	}
+	release()
+
+	nextFrameOf(t, tap, "clip.deleted")
+	if !f.clipIsGone(id) || fileExists(video) {
+		t.Fatal("the queued delete didn't remove the clip and its file")
+	}
+}
+
+func TestADeleteAskedForWhileAnotherIsPendingIsAnsweredAtOnce(t *testing.T) {
+	// Only the first waits on the lock: six that each waited would take every connection WebView2
+	// opens to the bridge.
+	f := newFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	first := f.insertMatch(store.NewMatch{})
+	second := f.insertMatch(store.NewMatch{})
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", first)), hubTestTimeout))
+	f.server.deletes.lockWait = time.Minute
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", second)), time.Second))
+
+	if got := f.server.deletes.Pending().MatchIDs; !slices.Equal(got, []int64{first, second}) {
+		t.Fatalf("pending = %v, want %v in the order they came", got, []int64{first, second})
+	}
+	release()
+	waitUntilIdle(t, f.server.deletes)
+	if !matchIsGone(t, f, first) || !matchIsGone(t, f, second) {
+		t.Fatal("a queued delete never ran")
+	}
+}
+
+func TestQueuedDeletesRunInTheOrderTheyCame(t *testing.T) {
+	// The clip goes first, so the recording finds no clips and goes too rather than staying a stub.
+	f := newClipFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	clipID := f.clipAt("", "")
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/clips/%d", clipID)), hubTestTimeout))
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", f.matchID)), hubTestTimeout))
+	release()
+
+	gotID, outcome := matchDeletedOutcome(t, nextFrameOf(t, tap, "match.deleted"))
+	if gotID != f.matchID || outcome != "deleted" {
+		t.Fatalf("match.deleted for %d (%s), want %d deleted, after its clip", gotID, outcome, f.matchID)
+	}
+	if !f.clipIsGone(clipID) || !matchIsGone(t, f.fixture, f.matchID) {
+		t.Fatal("the clip or the recording is still there")
+	}
+}
+
+func TestASecondDeleteOfAPendingRowRunsNothing(t *testing.T) {
+	f := newFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	id := f.insertMatch(store.NewMatch{})
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", id)), hubTestTimeout))
+	f.server.deletes.lockWait = time.Minute
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", id)), time.Second))
+
+	if got := f.server.deletes.Pending().MatchIDs; !slices.Equal(got, []int64{id}) {
+		t.Fatalf("pending = %v, want match %d once", got, id)
+	}
+	release()
+	nextFrameOf(t, tap, "match.deleted")
+	noFrameOf(t, tap, "match.deleted")
+}
+
+func TestADeleteWhoseWindowWentIsStillDone(t *testing.T) {
+	// Closing the window destroys WebView2 and every request it had open. The delete is the core's by
+	// then, so it carries on.
+	f := newFixture(t)
+	f.server.deletes.lockWait = time.Minute
+	id := f.insertMatch(store.NewMatch{})
+	release := holdLock(t, f.lock)
+
+	// Gone while the request waits on the lock, after the delete has reached the core.
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodDelete, fmt.Sprintf("/matches/%d", id), nil).WithContext(ctx)
+	req.Header.Set(TokenHeader, testToken)
+	answered := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		f.server.ServeHTTP(rec, req)
+		answered <- rec
+	}()
+	answeredWithin(t, answered, hubTestTimeout)
+
+	release()
+	waitUntilIdle(t, f.server.deletes)
+	if !matchIsGone(t, f, id) {
+		t.Fatal("the delete was dropped with the request")
+	}
+}
+
+// queueFixture is a DeleteQueue on its own, for what the routes can't easily make happen.
+func queueFixture(t *testing.T) (*DeleteQueue, *sync.Mutex, *session) {
+	t.Helper()
+	hub := NewHub(quietLog())
+	hub.SetStatus(func() StatusSnapshot { return StatusSnapshot{} })
+	t.Cleanup(hub.Close)
+	lock := &sync.Mutex{}
+	q := NewDeleteQueue(lock, hub, quietLog())
+	q.lockWait = 20 * time.Millisecond
+	return q, lock, tapEvents(t, hub)
+}
+
+func failingDelete(err error) func(context.Context) (string, error) {
+	return func(context.Context) (string, error) { return "", err }
+}
+
+func TestAQueuedDeleteThatFailsSaysWhy(t *testing.T) {
+	// No request is left to carry the reason, so a frame does.
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"a refusal meant for the user", badRequest("the file is in use"), "the file is in use"},
+		// Like a request's 500, a raw error is for the log.
+		{"anything else", errors.New("disk I/O error"), "internal error"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q, lock, tap := queueFixture(t)
+			release := holdLock(t, lock)
+
+			_, queued, err := q.do(context.Background(), deleteKey{deleteKindMatch, 7}, failingDelete(tc.err),
+				func(string) { t.Error("a failed delete was announced as done") })
+			if err != nil || !queued {
+				t.Fatalf("queued = %v, err = %v, want it queued", queued, err)
+			}
+			release()
+
+			var got deleteFailure
+			if err := json.Unmarshal(nextFrameOf(t, tap, "delete.failed").Payload, &got); err != nil {
+				t.Fatal(err)
+			}
+			if want := (deleteFailure{Kind: "match", ID: 7, Message: tc.want}); got != want {
+				t.Fatalf("delete.failed = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestADeleteThatFailsWithinTheWaitIsTheRequestsToReport(t *testing.T) {
+	q, _, tap := queueFixture(t)
+	q.lockWait = time.Minute
+	refused := badRequest("the file is in use")
+
+	_, queued, err := q.do(context.Background(), deleteKey{deleteKindClip, 3}, failingDelete(refused), func(string) {})
+
+	if queued || !errors.Is(err, refused) {
+		t.Fatalf("queued = %v, err = %v, want the refusal", queued, err)
+	}
+	noFrameOf(t, tap, "delete.failed")
+}
+
+func TestThePendingListKeepsTheOrderDeletesCameIn(t *testing.T) {
+	q, lock, _ := queueFixture(t)
+	release := holdLock(t, lock)
+	done := func(context.Context) (string, error) { return "deleted", nil }
+
+	for _, key := range []deleteKey{{deleteKindMatch, 9}, {deleteKindClip, 4}, {deleteKindMatch, 2}, {deleteKindClip, 9}} {
+		if _, queued, err := q.do(context.Background(), key, done, func(string) {}); err != nil || !queued {
+			t.Fatalf("%v: queued = %v, err = %v", key, queued, err)
+		}
+	}
+
+	got := q.Pending()
+	if !slices.Equal(got.MatchIDs, []int64{9, 2}) || !slices.Equal(got.ClipIDs, []int64{4, 9}) {
+		t.Fatalf("pending = %+v", got)
+	}
+	release()
+	waitUntilIdle(t, q)
+	if got := q.Pending(); len(got.MatchIDs) != 0 || len(got.ClipIDs) != 0 {
+		t.Fatalf("pending = %+v once every delete ran", got)
+	}
+}
+
+func TestQuittingRunsTheDeletesStillPending(t *testing.T) {
+	q, lock, _ := queueFixture(t)
+	release := holdLock(t, lock)
+	var ran atomic.Bool
+	_, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 7},
+		func(context.Context) (string, error) { ran.Store(true); return "deleted", nil }, func(string) {})
+	if !queued {
+		t.Fatal("the delete wasn't queued")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		q.Close()
+		close(closed)
+	}()
+	// The quit stops the storage passes, which lets go of the lock.
+	time.Sleep(20 * time.Millisecond)
+	release()
+
+	select {
+	case <-closed:
+	case <-time.After(hubTestTimeout):
+		t.Fatal("Close didn't return once the deletes were done")
+	}
+	if !ran.Load() {
+		t.Fatal("the app quit without doing a delete it had accepted")
+	}
+	if _, _, err := q.do(context.Background(), deleteKey{deleteKindMatch, 8}, failingDelete(nil), func(string) {}); !errors.Is(err, errDeletesClosed) {
+		t.Fatalf("a delete after Close: err = %v, want it refused", err)
+	}
+}
+
+func TestQuittingGivesUpOnADeleteTheLockStillHolds(t *testing.T) {
+	// A pass that hangs past the quit must not hold the app open, nor let the delete run against a
+	// database that has closed by then.
+	q, lock, _ := queueFixture(t)
+	q.drainLimit = 50 * time.Millisecond
+	release := holdLock(t, lock)
+	var ran atomic.Bool
+	_, queued, _ := q.do(context.Background(), deleteKey{deleteKindClip, 7},
+		func(context.Context) (string, error) { ran.Store(true); return "deleted", nil }, func(string) {})
+	if !queued {
+		t.Fatal("the delete wasn't queued")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		q.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(hubTestTimeout):
+		t.Fatal("Close kept waiting for the lock")
+	}
+	release()
+	waitUntilIdle(t, q)
+	if ran.Load() {
+		t.Fatal("a delete ran after Close had given up on it")
+	}
+}

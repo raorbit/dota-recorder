@@ -80,6 +80,9 @@ type Core struct {
 	hub    *bridge.Hub
 	api    *bridge.Server
 	status bridge.StatusSources
+	// deletes runs the window's deletes under the maintenance lock. They're the core's, not the
+	// window's, so a quit gives the ones still pending their chance to run.
+	deletes *bridge.DeleteQueue
 
 	cancel context.CancelFunc
 	loops  sync.WaitGroup
@@ -125,6 +128,7 @@ func Start(opts Options) (*Core, error) {
 
 	heartbeat := gsi.NewHeartbeat(clk)
 	c.hub = bridge.NewHub(logger)
+	c.deletes = bridge.NewDeleteQueue(&c.maintenance, c.hub, logger)
 
 	c.job, err = procs.NewJob()
 	if err != nil {
@@ -217,6 +221,7 @@ func Start(opts Options) (*Core, error) {
 		c.loops.Go(func() { archiver.Run(ctx) })
 		c.status.LowDisk = func() *bridge.LowDisk { return lowDiskStatus(lowDisk.Current()) }
 	}
+	c.status.Deletes = c.deletes.Pending
 	c.hub.SetStatus(c.status.Snapshot)
 
 	c.receiver = gsi.New(gsi.Options{
@@ -238,6 +243,7 @@ func Start(opts Options) (*Core, error) {
 		Settings:    config,
 		Maintenance: &c.maintenance,
 		Hub:         c.hub,
+		Deletes:     c.deletes,
 		Recorder:    c.machine,
 		Clips:       clips,
 		Enricher:    enricher,
@@ -281,6 +287,8 @@ func (c *Core) Shutdown() {
 	if !waitFor(&c.loops, shutdownGrace) {
 		c.log.Warn("core: background work was still running at shutdown")
 	}
+	// Once the storage passes have let go of the lock, and while the database is still open.
+	c.deletes.Close()
 	if c.live != nil {
 		c.live.shutdown()
 	}
