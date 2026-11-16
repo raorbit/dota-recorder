@@ -142,15 +142,37 @@ func (s *Shell) IdleForInstall(reading StatusReading, ok bool) bool {
 	return UpdateBusy(reading, ok) == update.NotBusy && !reading.OBSWanted && reading.PendingDeletes == 0 && s.IdleInTray()
 }
 
-// setLaunchAtLogin stores the preference and applies it to Windows, returning what is now stored. A
-// development build keeps the preference but leaves the registry alone.
+// setLaunchAtLogin applies the preference to Windows and stores it, returning whether the app now
+// starts at sign-in. A change the Run key didn't take is not stored, so the toggle and the stored
+// preference both say what Windows will really do. A development build keeps the preference but
+// leaves the registry alone.
 func (s *Shell) setLaunchAtLogin(on bool) bool {
 	if s.prefs == nil {
 		return false
 	}
-	stored := s.prefs.SetLaunchAtLogin(on)
-	s.applyLaunchAtLogin()
-	return stored
+	if !appinfo.IsInstalledBuild() {
+		return s.prefs.SetLaunchAtLogin(on)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		s.log.Warn("shell: could not find the app's own path for the sign-in entry", "err", err)
+		return s.prefs.LaunchAtLogin()
+	}
+	return s.switchLaunchAtLogin(userRunKey{}, exe, on)
+}
+
+// switchLaunchAtLogin is setLaunchAtLogin once the app knows its path, with the Run key as a seam
+// for tests.
+func (s *Shell) switchLaunchAtLogin(key runKey, exe string, on bool) bool {
+	inEffect, err := switchLoginItem(key, appinfo.ProductName, s.loginCommand(exe), on)
+	if err != nil {
+		s.log.Warn("shell: could not update the sign-in entry", "err", err, "startsAtSignIn", inEffect)
+	}
+	if stored := s.prefs.SetLaunchAtLogin(inEffect); stored != inEffect {
+		// The next start puts the Run key back in line with what is stored.
+		s.log.Warn("shell: could not store the launch-at-login preference", "startsAtSignIn", inEffect)
+	}
+	return inEffect
 }
 
 // applyLaunchAtLogin makes Windows match the stored preference. It runs at every start as well, so

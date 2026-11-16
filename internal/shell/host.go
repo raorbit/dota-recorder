@@ -43,7 +43,8 @@ func (h *Host) GetLaunchAtLogin() bool {
 	return h.shell.prefs != nil && h.shell.prefs.LaunchAtLogin()
 }
 
-// SetLaunchAtLogin returns the value actually in effect, so the UI stays truthful.
+// SetLaunchAtLogin returns whether the app now starts at sign-in, which is the old value when the
+// registry didn't take the change, so the UI stays truthful.
 func (h *Host) SetLaunchAtLogin(on bool) bool {
 	return h.shell.setLaunchAtLogin(on)
 }
