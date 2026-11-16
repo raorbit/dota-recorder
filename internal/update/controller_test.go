@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -618,10 +621,18 @@ func TestAnAbortedInstallCanBeRetried(t *testing.T) {
 	}
 }
 
-func TestAnInstallerThatFailsToStartLeavesTheUpdateInstallable(t *testing.T) {
+// What Install returns when CreateProcess refuses the installer, as application control or antivirus
+// can for an unsigned exe under %APPDATA% that verified fine.
+func refusedStart(h *harness, version string) error {
+	return fmt.Errorf("start %s: %w", InstallerName(version), &os.PathError{Op: "fork/exec", Path: h.installerPath(version), Err: syscall.ERROR_ACCESS_DENIED})
+}
+
+// An installer that wouldn't start would be refused the same way again. The unattended watch used to
+// hash it and fail every two minutes in the tray, for good, while the card said nothing.
+func TestAnInstallerThatWontStartIsNotRetriedUnattended(t *testing.T) {
 	h := newHarness(t, harnessOpts{idle: true})
 	h.downloaded("6.4.0")
-	h.set(func(h *harness) { h.installErr = errors.New("access denied") })
+	h.set(func(h *harness) { h.installErr = refusedStart(h, "6.4.0") })
 	h.advance(testGrace)
 	h.fireIdleCheck()
 	h.fireIdleCheck()
@@ -629,14 +640,78 @@ func TestAnInstallerThatFailsToStartLeavesTheUpdateInstallable(t *testing.T) {
 	if len(h.installs) != 1 || h.marker.marks != 1 || h.marker.clears != 1 {
 		t.Fatalf("installs = %d, marks = %d, clears = %d", len(h.installs), h.marker.marks, h.marker.clears)
 	}
-	h.wantState(State{Status: StatusDownloaded, Version: "6.4.0"})
-	if h.live(testIdleEvery) != 1 {
-		t.Fatal("the watch did not resume")
+	state := h.c.State()
+	if state.Status != StatusDownloaded || state.Version != "6.4.0" {
+		t.Fatalf("state = %+v, want the update still installable", state)
 	}
+	for _, want := range []string{"installer wouldn't start", "wasn't installed", "Access is denied."} {
+		if !strings.Contains(state.Error, want) {
+			t.Errorf("the card's error %q doesn't say %q", state.Error, want)
+		}
+	}
+	if strings.Contains(state.Error, "fork/exec") {
+		t.Errorf("the card's error is Go's, not plain words: %q", state.Error)
+	}
+	if h.live(testIdleEvery) != 0 {
+		t.Fatal("the unattended watch goes on trying an installer that won't start")
+	}
+
+	// The next check finds the same release: still nothing tried.
+	h.available("6.4.0")
+	h.wantState(state)
+	if h.live(testIdleEvery) != 0 {
+		t.Fatal("a check of the same release started the watch again")
+	}
+
+	// A click held back by a match keeps saying why the last one failed.
+	h.set(func(h *harness) { h.busy = BusyRecording })
+	h.c.InstallNow()
+	if got := h.c.State(); !got.Recording || got.Error != state.Error {
+		t.Fatalf("deferred click: state = %+v", got)
+	}
+	h.set(func(h *harness) { h.busy = NotBusy })
+	h.fire(testBusyRetry)
+	h.wantState(state)
+
+	// A click still tries it.
 	h.set(func(h *harness) { h.installErr = nil })
 	h.c.InstallNow()
 	if len(h.installs) != 2 {
-		t.Fatalf("installs = %d, want 2", len(h.installs))
+		t.Fatalf("installs = %d, want 2: a click must still try the installer", len(h.installs))
+	}
+}
+
+func TestAClickWhoseInstallerWontStartAlsoStopsTheUnattendedInstall(t *testing.T) {
+	h := newHarness(t, harnessOpts{idle: true})
+	h.downloaded("6.4.0")
+	h.set(func(h *harness) { h.installErr = refusedStart(h, "6.4.0") })
+	h.c.InstallNow()
+
+	if got := h.c.State(); got.Status != StatusDownloaded || !strings.Contains(got.Error, "wouldn't start") {
+		t.Fatalf("state = %+v", got)
+	}
+	if h.live(testIdleEvery) != 0 {
+		t.Fatal("the unattended watch will try the installer the click just failed to start")
+	}
+}
+
+func TestANewerDownloadGetsItsOwnUnattendedTries(t *testing.T) {
+	h := newHarness(t, harnessOpts{idle: true})
+	h.downloaded("6.4.0")
+	h.set(func(h *harness) { h.installErr = refusedStart(h, "6.4.0") })
+	h.advance(testGrace)
+	h.fireIdleCheck()
+	h.fireIdleCheck()
+
+	h.set(func(h *harness) { h.installErr = nil })
+	h.available("6.5.0")
+	h.downloaded("6.5.0")
+	h.wantState(State{Status: StatusDownloaded, Version: "6.5.0", NotesURL: notes("6.5.0")})
+	h.advance(testGrace)
+	h.fireIdleCheck()
+	h.fireIdleCheck()
+	if len(h.installs) != 2 || h.installs[1] != h.installerPath("6.5.0") {
+		t.Fatalf("installs = %v, want the newer installer tried unattended", h.installs)
 	}
 }
 

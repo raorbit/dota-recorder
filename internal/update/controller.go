@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -62,7 +63,8 @@ type State struct {
 	Percent int
 	// NotesURL is the release page for Version.
 	NotesURL string
-	// Error is a readable message when Status is error.
+	// Error is a readable message when Status is error, and when a downloaded update's installer
+	// wouldn't start.
 	Error string
 	// Recording means a download or install is held back by a live match.
 	Recording bool
@@ -91,9 +93,10 @@ func (s State) MarshalJSON() ([]byte, error) {
 	return json.Marshal(w)
 }
 
-// plain is s with only its status, version and notes, the deferral flags and progress dropped.
+// plain is s with the deferral flags and progress dropped. A downloaded update keeps the error that
+// says its installer wouldn't start: a deferral doesn't change that.
 func (s State) plain() State {
-	return State{Status: s.Status, Version: s.Version, NotesURL: s.NotesURL}
+	return State{Status: s.Status, Version: s.Version, NotesURL: s.NotesURL, Error: s.Error}
 }
 
 // Busy is the recording gate's answer.
@@ -141,8 +144,8 @@ type Options struct {
 	// Any doubt answers false.
 	IdleForInstall func(ctx context.Context) bool
 	// Install starts the verified installer and quits the app. It must return promptly and must not
-	// wait for Run to end. An error means the install did not go ahead, and the update stays
-	// installable.
+	// wait for Run to end. An error means the installer didn't start: the update stays installable
+	// by hand, and the unattended install leaves that installer alone.
 	Install func(installerPath string) error
 	// Relaunch is told about unattended installs, so the relaunch can start in the tray. Optional.
 	Relaunch RelaunchMarker
@@ -234,6 +237,18 @@ type Controller struct {
 	staged          *staged
 	downloadedAt    time.Time
 	idleStreak      int
+	// wontStart is the staged installer that Install couldn't start, and why in the user's words.
+	// Application control or antivirus can refuse an unsigned installer under %APPDATA% that
+	// verified fine, and would refuse it again: the unattended install leaves it alone rather than
+	// hashing it and failing every two minutes. A click still tries it, and a newer download
+	// replaces it.
+	wontStart *startFailure
+}
+
+// startFailure is an installer that wouldn't start.
+type startFailure struct {
+	path    string
+	message string
 }
 
 // NewController returns a Controller in the idle state. Nothing runs until Run.
@@ -470,8 +485,8 @@ func (c *Controller) InstallNow() {
 }
 
 // InstallAborted tells the controller an install it handed off did not go ahead after all, for
-// example the installer never started or the app never quit. The update stays installable and the
-// unattended watch resumes. Install returning an error does this already.
+// example the app never quit. The update stays installable and the unattended watch resumes.
+// Install returning an error is told apart: that installer wouldn't start (installDidNotStart).
 func (c *Controller) InstallAborted(reason string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -565,8 +580,47 @@ func (c *Controller) install(mode installMode) {
 		c.relaunch.MarkHidden()
 	}
 	if err := c.installFn(st.path); err != nil {
-		c.InstallAborted(err.Error())
+		c.installDidNotStart(st.path, err)
 	}
+}
+
+// installDidNotStart takes an installer Install couldn't start. The update stays installable, the
+// card says what failed, and the unattended watch stops until a newer download replaces it.
+func (c *Controller) installDidNotStart(path string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.installing = false
+	c.log.Warn("update: the installer didn't start; it won't be tried again unattended", "path", path, "err", err)
+	if c.relaunch != nil {
+		c.relaunch.Clear()
+	}
+	if c.staged == nil || c.staged.path != path {
+		// A newer download replaced it meanwhile, and that one hasn't failed.
+		return
+	}
+	c.wontStart = &startFailure{path: path, message: startFailureMessage(err)}
+	c.clearIdleCheckLocked()
+	if c.snapshot.Status == StatusDownloaded {
+		c.set(c.stagedState())
+	}
+}
+
+// startFailureMessage says in plain words that the installer wouldn't start. Windows' own text for
+// the error, where there is one, says why ("Access is denied.", "This program is blocked by group
+// policy."); the rest of the error is file paths.
+func startFailureMessage(err error) string {
+	reason := err.Error()
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		reason = errno.Error()
+	}
+	return "The installer wouldn't start, so the update wasn't installed. Antivirus or a security setting may be blocking it. " +
+		"Restart to update tries again; it won't install on its own until a newer version downloads. What went wrong: " + reason
+}
+
+// stagedWontStartLocked reports that the staged installer is one Install couldn't start.
+func (c *Controller) stagedWontStartLocked() bool {
+	return c.staged != nil && c.wontStart != nil && c.wontStart.path == c.staged.path
 }
 
 // clearInstallDeferral polls the gate while an install is deferred, and drops the flag once it
@@ -666,6 +720,8 @@ func (c *Controller) onDownloadedLocked(version, path, sha256 string) {
 	c.downloading = false
 	c.clearRetryLocked()
 	c.log.Info("update: downloaded", "version", version, "path", path)
+	// A fresh installer, even at the same path, gets its own tries.
+	c.wontStart = nil
 	c.staged = &staged{version: version, notesURL: c.snapshot.NotesURL, path: path, sha256: sha256}
 	c.set(c.stagedState())
 	// Start watching for a quiet moment to install unattended.
@@ -678,7 +734,11 @@ func (c *Controller) stagedState() State {
 	if c.staged == nil {
 		return State{Status: StatusDownloaded}
 	}
-	return State{Status: StatusDownloaded, Version: c.staged.version, NotesURL: c.staged.notesURL}
+	state := State{Status: StatusDownloaded, Version: c.staged.version, NotesURL: c.staged.notesURL}
+	if c.stagedWontStartLocked() {
+		state.Error = c.wontStart.message
+	}
+	return state
 }
 
 // tryDownload downloads the available update, deferring and retrying while the gate is busy.
@@ -754,7 +814,7 @@ func (c *Controller) spawnDownload(rel *release) {
 func (c *Controller) idleCheck() {
 	c.mu.Lock()
 	c.cancelIdleCheck = nil
-	if c.snapshot.Status != StatusDownloaded || c.installing {
+	if c.snapshot.Status != StatusDownloaded || c.installing || c.stagedWontStartLocked() {
 		c.mu.Unlock()
 		return
 	}
@@ -828,8 +888,13 @@ func (c *Controller) probeIdle() (idle bool) {
 	return c.idleFn(c.ctx)
 }
 
+// armIdleCheckLocked arms the next tick of the unattended watch, unless the staged installer is one
+// that wouldn't start.
 func (c *Controller) armIdleCheckLocked() {
 	c.clearIdleCheckLocked()
+	if c.stagedWontStartLocked() {
+		return
+	}
 	c.cancelIdleCheck = c.schedule(c.idleEvery, c.idleCheck)
 }
 

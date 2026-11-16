@@ -36,6 +36,11 @@ export function updateSummary(
         desc: 'You can keep using the app.',
       };
     case 'downloaded':
+      // A downloaded update carries an error only when its installer wouldn't start. It stays
+      // installable by hand, but won't install on its own, so the usual wording would mislead.
+      if (u.error) {
+        return { title: `Update couldn't install — v${u.version ?? ''}`, desc: u.error };
+      }
       return {
         title: `Update ready — v${u.version ?? ''}`,
         desc: autoOn
