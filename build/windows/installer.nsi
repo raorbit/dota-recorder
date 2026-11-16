@@ -171,7 +171,8 @@ FunctionEnd
 
 Section "Install"
   ; The directory page has checked the folder already. A silent run shows no pages, so this turns
-  ; away its /D= (or a registered folder) before anything is closed or changed, exiting with 2.
+  ; away its /D= before anything is closed or changed, exiting with 2. Without /D= it installs into
+  ; the folder the uninstall key names, or the default, both of which the check accepts.
   !insertmacro CheckInstallDir
   ${If} $InstallDirUsable != 1
     MessageBox MB_OK|MB_ICONSTOP "${INSTALL_DIR_TAKEN}" /SD IDOK

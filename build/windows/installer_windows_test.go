@@ -3,6 +3,8 @@ package windows_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/windows/registry"
 )
 
 // requireNSISEnv turns a missing makensis from a skip into a failure. CI sets it, so the probe can't
@@ -105,41 +109,72 @@ func TestTheInstallerReadsItsArgumentsThroughTheProbedMacro(t *testing.T) {
 
 // An install clears the obs folder in the folder it installs into, and an uninstall removes the obs
 // and ffmpeg folders there, so the installer goes only into a folder that is empty or missing, an
-// earlier install of this app, or the default folder. The probe is built from the installer's macro
-// and started the ways the installer is: with /D= naming a folder (a script, or the directory page's
-// folder), and with no /D= from the two updaters, which leaves $INSTDIR at the folder already
-// installed in (here, the default one).
+// earlier install of this app, the folder this app's uninstall key names, or the default folder. The
+// probe is built from the installer's macro and started the ways the installer is: with /D= naming a
+// folder (a script, or the directory page's folder), and with no /D= from the two updaters, which
+// leaves $INSTDIR at the folder already installed in (the one the uninstall key names, else the
+// default one).
 func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
 	makensis := findMakensis(t)
 	dir := t.TempDir()
 	probe := filepath.Join(dir, "probe.exe")
 	script := filepath.Join("testdata", "install-dir-probe.nsi")
-	if out, err := exec.Command(makensis, "-V2", "-DOUT="+probe, script).CombinedOutput(); err != nil {
+	// The probe's uninstall key is one of the test's own, never this app's real one, and one per
+	// process, so runs of this test at the same time don't see each other's.
+	key := fmt.Sprintf(`Software\dotarec-install-dir-probe-%d`, os.Getpid())
+	if out, err := exec.Command(makensis, "-V2", "-DOUT="+probe, "-DUNINSTALL_KEY="+key, script).CombinedOutput(); err != nil {
 		t.Fatalf("compile the probe: %v\n%s", err, out)
 	}
+	deleteKey := func(t *testing.T) {
+		t.Helper()
+		if err := registry.DeleteKey(registry.CURRENT_USER, key); err != nil && !errors.Is(err, registry.ErrNotExist) {
+			t.Errorf(`delete HKCU\%s: %v`, key, err)
+		}
+	}
+	t.Cleanup(func() { deleteKey(t) })
 
 	const defaultFolder = "dota-recorder-go"
+	// An install whose dotarec.exe has gone: antivirus took it, or an uninstall was killed after
+	// deleting it.
+	lostExe := []string{"uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}
 	cases := []struct {
-		name   string
-		flags  string   // the command line before any /D=
-		folder string   // $INSTDIR, in dir; /D= names it unless it is the default folder
-		files  []string // what the folder holds; nil leaves it missing
-		want   string
+		name       string
+		flags      string   // the command line before any /D=
+		folder     string   // $INSTDIR, in dir; /D= names it unless it is the default or the registered folder
+		registered string   // the InstallLocation the uninstall key holds, in dir; "" leaves the key out
+		files      []string // what the folder holds; nil leaves it missing
+		want       string
 	}{
-		{"a first install into the default folder", "", defaultFolder, nil, "usable=1"},
-		{"this app's updater, with leftovers in the default folder", "/S /UPDATE", defaultFolder, []string{`obs\bin\64bit\obs64.exe`}, "usable=1"},
-		{"0.1.x's updater handing over into the default folder", "--updated /S --force-run", defaultFolder, []string{`obs\data\obs.ini`}, "usable=1"},
-		{"a folder that doesn't exist yet", "/S", "new folder", nil, "usable=1"},
-		{"an empty folder", "/S", "empty", []string{}, "usable=1"},
-		{"an earlier install somewhere else", "/S /UPDATE", `Apps\recorder`, []string{"dotarec.exe", "uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}, "usable=1"},
-		{"a folder holding the user's own OBS", "/S", "Tools", []string{`obs\bin\64bit\obs64.exe`}, "usable=0"},
-		{"a typed folder holding the user's own ffmpeg", "", "My Tools", []string{`ffmpeg\ffprobe.exe`}, "usable=0"},
-		{"a folder holding a file", "/S", "Documents", []string{"notes.txt"}, "usable=0"},
-		{"another program's install, uninstaller and all", "/S", "obs-studio", []string{"uninstall.exe", `bin\64bit\obs64.exe`}, "usable=0"},
+		{"a first install into the default folder", "", defaultFolder, "", nil, "usable=1"},
+		{"this app's updater, with leftovers in the default folder", "/S /UPDATE", defaultFolder, "", []string{`obs\bin\64bit\obs64.exe`}, "usable=1"},
+		{"0.1.x's updater handing over into the default folder", "--updated /S --force-run", defaultFolder, "", []string{`obs\data\obs.ini`}, "usable=1"},
+		{"a folder that doesn't exist yet", "/S", "new folder", "", nil, "usable=1"},
+		{"an empty folder", "/S", "empty", "", []string{}, "usable=1"},
+		{"an earlier install somewhere else", "/S /UPDATE", `Apps\recorder`, "", []string{"dotarec.exe", "uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}, "usable=1"},
+		{"this app's updater, into the registered folder that lost its exe", "/S /UPDATE", `Apps\DotaRecGo`, `Apps\DotaRecGo`, lostExe, "usable=1"},
+		{"0.1.x's updater, into the registered folder that lost its exe", "--updated /S --force-run", `Apps\DotaRecGo`, `Apps\DotaRecGo`, lostExe, "usable=1"},
+		{"the registered folder named in another letter case", "/S", `Apps\DotaRecGo`, `APPS\dotarecgo`, lostExe, "usable=1"},
+		{"a folder like an install, with the uninstall key naming another", "/S", `Apps\Old`, `Apps\DotaRecGo`, lostExe, "usable=0"},
+		{"a folder holding the user's own OBS", "/S", "Tools", "", []string{`obs\bin\64bit\obs64.exe`}, "usable=0"},
+		{"a typed folder holding the user's own ffmpeg", "", "My Tools", "", []string{`ffmpeg\ffprobe.exe`}, "usable=0"},
+		{"a folder holding a file", "/S", "Documents", "", []string{"notes.txt"}, "usable=0"},
+		{"another program's install, uninstaller and all", "/S", "obs-studio", "", []string{"uninstall.exe", `bin\64bit\obs64.exe`}, "usable=0"},
 	}
 	result := filepath.Join(dir, "result.txt")
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			deleteKey(t)
+			if c.registered != "" {
+				k, _, err := registry.CreateKey(registry.CURRENT_USER, key, registry.SET_VALUE)
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = k.SetStringValue("InstallLocation", filepath.Join(dir, c.registered))
+				k.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			folder := filepath.Join(dir, c.folder)
 			if err := os.RemoveAll(folder); err != nil {
 				t.Fatal(err)
@@ -165,7 +200,7 @@ func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
 			// NSIS takes /D= only last and unquoted, even with spaces in it, which exec would quote,
 			// so the command line is written out whole.
 			line := `"` + probe + `" ` + c.flags
-			if c.folder != defaultFolder {
+			if c.folder != defaultFolder && c.folder != c.registered {
 				line += " /D=" + folder
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -187,7 +222,8 @@ func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
 }
 
 // The probe tests the macro, so the installer has to check the folder with it, on the directory page
-// and again before a silent install changes anything.
+// and again before a silent install changes anything. And the folder an update lands in has to come
+// from the value the macro accepts as this app's install folder.
 func TestTheInstallerChecksTheFolderBeforeItClearsAnything(t *testing.T) {
 	body, err := os.ReadFile("installer.nsi")
 	if err != nil {
@@ -197,6 +233,7 @@ func TestTheInstallerChecksTheFolderBeforeItClearsAnything(t *testing.T) {
 	for _, want := range []string{
 		`!include "install-dir.nsh"`,
 		`InstallDir "${DEFAULT_INSTALL_DIR}"`,
+		`InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"`,
 		"!define MUI_PAGE_CUSTOMFUNCTION_LEAVE LeaveInstallDirPage\n!insertmacro MUI_PAGE_DIRECTORY",
 	} {
 		if !strings.Contains(script, want) {
