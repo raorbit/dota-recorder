@@ -106,6 +106,10 @@ func TestTheInstallerReadsItsArgumentsThroughTheProbedMacro(t *testing.T) {
 // Windows looks for a program named without a path in the installer's own folder first. A downloaded
 // installer sits in Downloads, where any web page can leave a taskkill.exe, so everything the
 // installer starts, and everything a cmd line it starts runs, has to be named by its full path.
+//
+// Every cmd it starts also has to be given /d before its /c. Without it cmd first runs the AutoRun
+// commands in the registry, which anything the user runs can set in HKCU, and the firewall step's cmd
+// runs elevated.
 func TestTheInstallerStartsNoProgramByABareName(t *testing.T) {
 	scripts, err := filepath.Glob("*.ns[ih]")
 	if err != nil {
@@ -118,10 +122,16 @@ func TestTheInstallerStartsNoProgramByABareName(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, line := range strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n") {
-			for _, program := range programsStarted(line) {
+			for _, s := range programsStarted(line) {
 				started++
-				if !hasFullPath(program) {
-					t.Errorf("%s:%d starts %q without its full path", name, i+1, program)
+				if !hasFullPath(s.program) {
+					t.Errorf("%s:%d starts %q without its full path", name, i+1, s.program)
+				}
+				if s.cmd && !s.hasCommand {
+					t.Errorf("%s:%d starts cmd with no /c command the check can read, so it can't vouch for what that cmd runs", name, i+1)
+				}
+				if s.cmd && !slices.Contains(s.switches, "/d") {
+					t.Errorf("%s:%d starts cmd without /d before its /c, so that cmd would first run the AutoRun commands anything the user runs can set", name, i+1)
 				}
 			}
 		}
@@ -138,11 +148,14 @@ func TestTheBareNameCheckReadsEveryWayOfStartingAProgram(t *testing.T) {
 		want []string
 	}{
 		{`  nsExec::Exec 'cmd /c tasklist /FI "IMAGENAME eq x.exe" /NH | find /I "x.exe" >nul'`, []string{"cmd", "tasklist", "find"}},
-		{`nsExec::Exec '"$SYSDIR\cmd.exe" /c ""$SYSDIR\tasklist.exe" /NH | "$SYSDIR\find.exe" /I "x.exe" >nul"'`,
+		{`nsExec::Exec '"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\tasklist.exe" /NH | "$SYSDIR\find.exe" /I "x.exe" >nul"'`,
 			[]string{`$SYSDIR\cmd.exe`, `$SYSDIR\tasklist.exe`, `$SYSDIR\find.exe`}},
 		{`nsExec::ExecToStack /TIMEOUT=5000 'taskkill /F /IM x.exe'`, []string{"taskkill"}},
 		{`ExecShellWait "runas" "cmd.exe" '/c netsh a & netsh b' SW_HIDE`, []string{"cmd.exe", "netsh", "netsh"}},
-		{`ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c ""$SYSDIR\netsh.exe" a name="b c" && netsh d"' SW_HIDE`,
+		{`ExecShellWait "runas" "$SYSDIR\cmd.exe" '/d /c ""$SYSDIR\netsh.exe" a name="b c" && netsh d"' SW_HIDE`,
+			[]string{`$SYSDIR\cmd.exe`, `$SYSDIR\netsh.exe`, "netsh"}},
+		// cmd /k (or /K) runs its command as /c does, whatever switches come before it.
+		{`ExecWait '"$SYSDIR\cmd.exe" /S /D /K ""$SYSDIR\netsh.exe" a & netsh b"'`,
 			[]string{`$SYSDIR\cmd.exe`, `$SYSDIR\netsh.exe`, "netsh"}},
 		{`ExecShell /INVOKEIDLIST open "notepad.exe"`, []string{"notepad.exe"}},
 		{`ExecWait '"$PLUGINSDIR\setup.exe" /silent'`, []string{`$PLUGINSDIR\setup.exe`}},
@@ -152,7 +165,11 @@ func TestTheBareNameCheckReadsEveryWayOfStartingAProgram(t *testing.T) {
 		{`DetailPrint "Exec cmd"`, nil},
 	}
 	for _, c := range cases {
-		if got := programsStarted(c.line); !slices.Equal(got, c.want) {
+		var got []string
+		for _, s := range programsStarted(c.line) {
+			got = append(got, s.program)
+		}
+		if !slices.Equal(got, c.want) {
 			t.Errorf("%s\n got %q\nwant %q", c.line, got, c.want)
 		}
 	}
@@ -161,11 +178,39 @@ func TestTheBareNameCheckReadsEveryWayOfStartingAProgram(t *testing.T) {
 			t.Errorf("%q passed as a full path", bare)
 		}
 	}
+	// cmd reads a /d after its /c as part of the command, so only one before it counts.
+	autoRun := []struct {
+		line   string
+		givenD bool
+	}{
+		{`ExecShellWait "runas" "$SYSDIR\cmd.exe" '/d /c "x"' SW_HIDE`, true},
+		{`ExecShellWait "runas" "$SYSDIR\cmd.exe" '/S /D /C "x"' SW_HIDE`, true},
+		{`ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c "x"' SW_HIDE`, false},
+		{`ExecShellWait "runas" "$SYSDIR\cmd.exe" '/c /d "x"' SW_HIDE`, false},
+	}
+	for _, c := range autoRun {
+		s := programsStarted(c.line)[0]
+		if !s.cmd || !s.hasCommand || slices.Contains(s.switches, "/d") != c.givenD {
+			t.Errorf("%s\n read as cmd=%v with switches %q and a command=%v, want /d given=%v", c.line, s.cmd, s.switches, s.hasCommand, c.givenD)
+		}
+	}
+	if s := programsStarted(`Exec '"$SYSDIR\cmd.exe" /d'`)[0]; !s.cmd || s.hasCommand {
+		t.Errorf("a cmd with no /c read as cmd=%v with a command=%v", s.cmd, s.hasCommand)
+	}
+}
+
+// start is one program a line of script starts. For cmd it also holds the switches cmd is given up to
+// its /c (or /k), lower-cased, and whether it was given one.
+type start struct {
+	program    string
+	cmd        bool
+	switches   []string
+	hasCommand bool
 }
 
 // programsStarted returns the programs one line of NSIS script starts: the one an exec instruction
 // names and, when that is cmd, each one in the line cmd is given.
-func programsStarted(line string) []string {
+func programsStarted(line string) []start {
 	args := nsisArgs(line)
 	if len(args) == 0 {
 		return nil
@@ -191,15 +236,27 @@ func programsStarted(line string) []string {
 	default:
 		return nil
 	}
-	programs := []string{program}
+	return withCmdCommands(program, cmdLine)
+}
+
+// withCmdCommands returns the program and, when it is cmd, each program in the command cmd is given
+// after the switches that come before its /c (or /k).
+func withCmdCommands(program, cmdLine string) []start {
 	if base := strings.ToLower(program[strings.LastIndexAny(program, `\/`)+1:]); base != "cmd" && base != "cmd.exe" {
-		return programs
+		return []start{{program: program}}
 	}
+	s := start{program: program, cmd: true}
 	rest := strings.TrimSpace(cmdLine)
-	if len(rest) < 2 || !strings.EqualFold(rest[:2], "/c") {
+	for !s.hasCommand && strings.HasPrefix(rest, "/") {
+		option, after := splitCommandLine(rest)
+		s.switches = append(s.switches, strings.ToLower(option))
+		rest = strings.TrimSpace(after)
+		s.hasCommand = strings.EqualFold(option, "/c") || strings.EqualFold(option, "/k")
+	}
+	programs := []start{s}
+	if !s.hasCommand {
 		return programs
 	}
-	rest = strings.TrimSpace(rest[2:])
 	// cmd strips the first and last quote of a line that starts with one.
 	if strings.HasPrefix(rest, `"`) {
 		if last := strings.LastIndex(rest, `"`); last > 0 {
@@ -209,7 +266,7 @@ func programsStarted(line string) []string {
 	for _, command := range strings.FieldsFunc(rest, func(r rune) bool { return r == '&' || r == '|' }) {
 		if command = strings.TrimSpace(command); command != "" {
 			name, _ := splitCommandLine(command)
-			programs = append(programs, name)
+			programs = append(programs, start{program: name})
 		}
 	}
 	return programs
