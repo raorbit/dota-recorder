@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,10 +21,14 @@ func (b *syncBuffer) text() string {
 
 func (f *fixture) floorsPath() string { return filepath.Join(f.dataDir(), adoptionFloorsFile) }
 
-// storedFloor reads root's floor back from the file as plain JSON, the way the other app would.
+// storedFloor reads root's floor back from the file as plain JSON, the way the other app would. No
+// file holds no floor.
 func (f *fixture) storedFloor(root string) (int64, bool) {
 	f.t.Helper()
 	content, err := os.ReadFile(f.floorsPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, false
+	}
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -549,6 +554,172 @@ func TestAPathlessJournalNeverLowersAnExistingFloor(t *testing.T) {
 	if floor, ok := f.storedFloor(videos); !ok || floor != existing {
 		t.Errorf("floor = %d, %v, want %d kept", floor, ok, existing)
 	}
+}
+
+// The recording folder is on a drive that isn't mounted yet at this boot. The crashed recording's
+// file can't be looked for, so it stays in the journal and the folder gets no floor, while a
+// recording whose path the journal has is recovered as usual. The boot that can read the folder gives
+// it its first floor and reaches back for the file, which predates that floor.
+func TestAPathlessRecordingWaitsForABootThatCanReadItsFolder(t *testing.T) {
+	f := newFixture(t)
+	usb := f.chooseVideoDir("usb")
+	if err := os.RemoveAll(usb); err != nil {
+		t.Fatal(err)
+	}
+	started, updated := f.crashedHalfAnHourAgo("")
+	finished := writeFile(t, filepath.Join(f.dir, "old", "2026-11-14 08-00-00.mp4"), "a recording whose path the journal has")
+	withPath := sessionRow("with-path", int64Ptr(999))
+	withPath.RecordConfirmedWallMs, withPath.RecordStartedWallMs = started-60*60_000, started-60*60_000
+	withPath.VideoPath = finished
+	f.openSession(withPath)
+
+	f.newRecovery().Run(ctx)
+
+	if sessions := f.unfinished(); len(sessions) != 1 || sessions[0].SessionID != "session-crash" {
+		t.Fatalf("sessions = %+v, want the pathless one left in the journal", sessions)
+	}
+	if rows := f.matches(); len(rows) != 1 || rows[0].VideoPath != finished {
+		t.Fatalf("rows = %+v, want only the recording whose path the journal has", rows)
+	}
+	if floor, ok := f.storedFloor(usb); ok {
+		t.Fatalf("the folder that couldn't be read got the floor %d", floor)
+	}
+
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(usb, "2026-11-14 10-00-00.mp4"), "the crashed recording"), updated)
+	scanStart := time.Now().UnixMilli()
+	f.newRecovery().Run(ctx)
+
+	if sessions := f.unfinished(); len(sessions) != 0 {
+		t.Fatalf("sessions = %+v", sessions)
+	}
+	if row := f.rowFor(crashed); row == nil || row.DotaMatchID == nil || *row.DotaMatchID != 1234 {
+		t.Fatalf("row = %+v, want the journal's row linked to its file", row)
+	}
+	if rows := f.matches(); len(rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(rows))
+	}
+	if floor, ok := f.storedFloor(usb); !ok || floor < scanStart {
+		t.Errorf("floor = %d, %v, want the scan's (>= %d)", floor, ok, scanStart)
+	}
+}
+
+// The drive comes back between the journal's recovery, which couldn't read the folder, and the scan
+// of the folders. The file the journal waits for must not be imported then as a row of its own: the
+// next boot links it to its recording, with its hero, markers and match id. The folder's floor stays.
+func TestAWaitingRecordingsFileIsNotImportedAsARowOfItsOwn(t *testing.T) {
+	f := newFixture(t)
+	usb := f.chooseVideoDir("usb")
+	existing := time.Now().Add(-2 * time.Hour).UnixMilli()
+	f.seedAdoptionFloor(usb, existing)
+	if err := os.RemoveAll(usb); err != nil {
+		t.Fatal(err)
+	}
+	_, updated := f.crashedHalfAnHourAgo("")
+	recovery := f.newRecovery()
+
+	recovery.RecoverJournal(ctx)
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(usb, "2026-11-14 10-00-00.mp4"), "the crashed recording"), updated)
+	recovery.ReconcileFolders(ctx)
+
+	f.wantNoRows()
+	if sessions := f.unfinished(); len(sessions) != 1 {
+		t.Fatalf("sessions = %+v, want the pathless one left in the journal", sessions)
+	}
+	if floor, ok := f.storedFloor(usb); !ok || floor != existing {
+		t.Fatalf("floor = %d, %v, want %d kept", floor, ok, existing)
+	}
+
+	f.newRecovery().Run(ctx)
+
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].VideoPath != crashed || rows[0].DotaMatchID == nil || *rows[0].DotaMatchID != 1234 {
+		t.Fatalf("rows = %+v, want the journal's row linked to its file", rows)
+	}
+}
+
+func (f *fixture) allowWrites(table string) {
+	f.t.Helper()
+	if _, err := f.raw().ExecContext(ctx, `DROP TRIGGER fail_`+table); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// The boot that gives the video folder its first floor can't commit the pathless recording's
+// recovery (a full disk, say), so the journal keeps it. Saved, that floor would put the file out of
+// the next boot's reach; held back, the next boot reaches back for it again. The folder adopts
+// nothing on the boot that held its floor, and the other roots' floors are saved.
+func TestACrashedRecordingWhoseRecoveryFailsIsLinkedOnTheNextBoot(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	archive := f.chooseArchive("hdd")
+	_, updated := f.crashedHalfAnHourAgo("")
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "the crashed recording"), updated)
+	f.failWrites("matches")
+
+	f.newRecovery().Run(ctx)
+
+	if sessions := f.unfinished(); len(sessions) != 1 {
+		t.Fatalf("sessions = %+v, want the journal kept", sessions)
+	}
+	if floor, ok := f.storedFloor(videos); ok {
+		t.Fatalf("the video folder's first floor %d was saved", floor)
+	}
+	if _, ok := f.storedFloor(archive); !ok {
+		t.Fatal("the archive's floor was not saved")
+	}
+	f.allowWrites("matches")
+	f.wantNoRows()
+
+	f.newRecovery().Run(ctx)
+
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].VideoPath != crashed || rows[0].DotaMatchID == nil || *rows[0].DotaMatchID != 1234 {
+		t.Fatalf("rows = %+v, want the journal's row linked to its file", rows)
+	}
+	if sessions := f.unfinished(); len(sessions) != 0 {
+		t.Fatalf("sessions = %+v", sessions)
+	}
+	if _, ok := f.storedFloor(videos); !ok {
+		t.Error("the video folder has no floor")
+	}
+}
+
+// The link needs no saved floor, so a boot whose floors file is blocked still gives a crashed
+// recording its file; only the imports, which do need one, adopt nothing this boot.
+func TestABootThatCannotSaveItsFloorsStillLinksItsCrashedRecording(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	_, updated := f.crashedHalfAnHourAgo("")
+	crashed := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 10-00-00.mp4"), "the crashed recording"), updated)
+	if err := os.MkdirAll(f.floorsPath()+".tmp", 0o755); err != nil { // the temp file can't be written
+		t.Fatal(err)
+	}
+
+	f.newRecovery().Run(ctx)
+
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].VideoPath != crashed || rows[0].DotaMatchID == nil || *rows[0].DotaMatchID != 1234 {
+		t.Fatalf("rows = %+v, want the journal's row linked to its file", rows)
+	}
+	if sessions := f.unfinished(); len(sessions) != 0 {
+		t.Fatalf("sessions = %+v", sessions)
+	}
+	if floor, ok := f.storedFloor(videos); ok {
+		t.Errorf("floor = %d stored, want none", floor)
+	}
+}
+
+// Only a folder that is set but can't be read is worth waiting for.
+func TestWithNoVideoFolderSetAPathlessRecordingIsRecoveredAtOnce(t *testing.T) {
+	f := newFixture(t)
+	if err := f.settings.Update(func(s *settings.Settings) { s.VideoDir = "" }); err != nil {
+		t.Fatal(err)
+	}
+	f.openSession(sessionRow("session-crash", int64Ptr(1234)))
+
+	f.newRecovery().Run(ctx)
+
+	f.wantJournalRowWithoutVideo(1234)
 }
 
 func (f *fixture) wantJournalRowWithoutVideo(dotaMatchID int64) {

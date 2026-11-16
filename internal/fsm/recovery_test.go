@@ -961,12 +961,16 @@ func TestReconciliationWaitsForTheStorageMaintenanceLock(t *testing.T) {
 	}
 }
 
+// A recording whose path the journal has needs nothing from the video folder. (One without a path
+// waits for a boot that can read the folder: TestAPathlessRecordingWaitsForABootThatCanReadItsFolder.)
 func TestAMissingVideoDirDoesNotBreakRecovery(t *testing.T) {
 	f := newFixture(t)
 	if err := f.settings.Update(func(s *settings.Settings) { s.VideoDir = filepath.Join(f.dir, "not-there") }); err != nil {
 		t.Fatal(err)
 	}
-	f.openSession(sessionRow("s", nil))
+	row := sessionRow("s", nil)
+	row.VideoPath = filepath.Join(f.dir, "elsewhere", "2026-06-28 14-30-15.mp4")
+	f.openSession(row)
 
 	f.newRecovery().Run(ctx)
 
@@ -997,6 +1001,7 @@ func TestProvenanceAcceptsOnlyNamesThisRecorderWrites(t *testing.T) {
 // A label with a quote, newline and tab has to survive the journal and crash recovery intact.
 func TestAMarkerLabelWithControlCharsRoundTripsThroughTheJournalAndRecovery(t *testing.T) {
 	f := newFixture(t)
+	f.videoDir()
 	const label = "quote\" newline\n tab\t carriage\r done"
 	var emitted atomic.Bool
 	f.machine.diff = func(prev, curr *gsi.Frame, _ *taggerState, _ int64, _ float64) []PendingMarker {

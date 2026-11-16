@@ -84,6 +84,12 @@ type Recovery struct {
 
 	// flooredThisBoot holds the keys of the roots this boot gave their first floor.
 	flooredThisBoot map[string]bool
+
+	// link is RecoverJournal's one read of the video folder, which every link works from (planLink).
+	link linkPlan
+	// heldVideoKey names the video folder a pathless recording is still journaled for once
+	// RecoverJournal is done: it gets no new floor and adopts nothing this boot (holdVideoFloor).
+	heldVideoKey string
 }
 
 // NewRecovery returns a Recovery. Build it before the GSI listener opens.
@@ -114,11 +120,22 @@ func (r *Recovery) RecoverJournal(ctx context.Context) {
 	if len(unfinished) > 0 {
 		r.log.Warn("fsm: recovering unfinished recording sessions", "count", len(unfinished))
 	}
-	// Before the first link sets the video folder's floor.
+	// Before the first link, which the plan's floor holds to.
 	r.noteJournalEvidence(unfinished)
+	r.planLink(unfinished)
 	for _, session := range unfinished {
+		if hasNoPath(session) && r.link.unreadable {
+			// Recovered now, it would be committed without its file and its journal deleted, and the
+			// file split off later into a row of its own, or left out for good.
+			r.log.Warn("fsm: leaving a recording session in the journal for a boot that can read its folder", "session", session.SessionID, "dir", r.link.dir)
+			r.holdVideoFloor()
+			continue
+		}
 		if err := r.recover(ctx, session); err != nil {
 			r.log.Error("fsm: could not recover a recording session", "session", session.SessionID, "err", err)
+			if hasNoPath(session) {
+				r.holdVideoFloor()
+			}
 		}
 	}
 }
@@ -572,20 +589,12 @@ func (r *Recovery) deleteQuietly(path string) {
 }
 
 // linkOrphanVideo finds the leftover for a session that crashed before its path was journaled: the
-// newest unreferenced recording modified within the session's window. Only one file is ever in flight,
-// so the match is unambiguous. A link makes the file a match's video as surely as an import does, so
-// it takes the same name gate and floor: a window of minutes can still hold the user's own recording.
-// The floor is the link's own, which reaches back for a folder floored this boot (linkFloor).
+// newest unreferenced recording modified within the session's window, in the plan's read of the video
+// folder. Only one file is ever in flight, so the match is unambiguous. A link makes the file a
+// match's video as surely as an import does, so it takes the same name gate and floor: a window of
+// minutes can still hold the user's own recording. The floor is the plan's, which reaches back for a
+// folder floored this boot (linkFloor), and needs no saving first (planLink).
 func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) string {
-	videoDir := r.settings.Get().VideoDir
-	floor := r.linkFloor(videoDir, r.adoptionFloors(videoDir, nil, false).of(videoDir))
-	entries, err := os.ReadDir(videoDir)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			r.log.Warn("fsm: could not link an orphan recording", "session", session.SessionID, "err", err)
-		}
-		return ""
-	}
 	referenced, err := r.referencedVideoPaths(ctx)
 	if err != nil {
 		r.log.Warn("fsm: could not link an orphan recording", "session", session.SessionID, "err", err)
@@ -596,24 +605,16 @@ func (r *Recovery) linkOrphanVideo(ctx context.Context, session store.Session) s
 
 	var best string
 	var bestModified int64
-	for _, entry := range entries {
-		path := filepath.Join(videoDir, entry.Name())
-		if !isRecordingFile(entry.Name()) || !hasRecorderProvenance(entry.Name()) {
+	for _, file := range r.link.files {
+		if _, known := referenced[settings.NormalizePath(file.path)]; known {
 			continue
 		}
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if _, known := referenced[settings.NormalizePath(path)]; known {
-			continue
-		}
-		modified := info.ModTime().UnixMilli()
-		if modified < from || modified > to || modified >= r.bootWallMs || !floor.admits(modified) {
+		modified := file.modifiedMs
+		if modified < from || modified > to || modified >= r.bootWallMs || !r.link.floor.admits(modified) {
 			continue
 		}
 		if best == "" || modified > bestModified {
-			best, bestModified = path, modified
+			best, bestModified = file.path, modified
 		}
 	}
 	return best
