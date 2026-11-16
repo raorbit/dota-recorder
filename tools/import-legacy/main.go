@@ -251,14 +251,38 @@ func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 	fmt.Printf("0.1.x's database and settings from before are kept beside them:\n  %s\n  %s\n"+
 		"To undo this, run again with -undo-merge-back while both apps are closed. Don't rename them by hand.\n",
 		result.BackupPath, result.SettingsBackupPath)
-	if result.LegacyCapGB > 0 {
-		fmt.Printf("This adds %.1f GB to the library 0.1.x keeps within %d GB, its recording drive and archive "+
-			"drives together. If that takes the library over, 0.1.x's first sweep, 30 seconds after it starts, "+
-			"deletes the oldest unstarred recordings until it fits, as it would have had it recorded the soak "+
-			"itself. To keep them all, raise retentionCapGb in %s while 0.1.x is still closed.\n",
-			float64(result.Bytes)/(1<<30), result.LegacyCapGB, filepath.Join(source, "settings.json"))
-	}
+	fmt.Println(budgetAdvice(result, filepath.Join(source, "settings.json")))
 	return nil
+}
+
+// budgetAdvice says what 0.1.x's first sweep will do to the merged library, and what keeps the
+// recordings it would delete. 0.1.x counts each drive's cap up to the drive's size, and the folders
+// the merge adds as previous ones add nothing, so raising retentionCapGb helps only as far as the
+// recording drive goes.
+func budgetAdvice(result legacy.MergeResult, settingsPath string) string {
+	gb := func(bytes int64) float64 { return float64(bytes) / (1 << 30) }
+	budget := result.Budget.Bytes()
+	if result.StoredBytes <= budget {
+		return fmt.Sprintf("0.1.x's library now holds %.1f GB of the %.1f GB it keeps, its recording drive's cap and "+
+			"its archive drives' together, so its first sweep deletes nothing.", gb(result.StoredBytes), gb(budget))
+	}
+	over := fmt.Sprintf("0.1.x's library now holds %.1f GB, %.1f GB over the %.1f GB it keeps, its recording "+
+		"drive's cap and its archive drives' together. Its first sweep, 30 seconds after it starts, deletes the "+
+		"oldest unstarred recordings until the library fits, as it would have had it recorded the soak itself.",
+		gb(result.StoredBytes), gb(result.StoredBytes-budget), gb(budget))
+	needed := result.StoredBytes - result.Budget.ArchiveBytes
+	if result.Budget.VideoDriveBytes == 0 || needed <= result.Budget.VideoDriveBytes {
+		const gib = 1 << 30
+		return over + fmt.Sprintf(" To keep them all, set retentionCapGb in %s to %d or more while 0.1.x is "+
+			"still closed.", settingsPath, (needed+gib-1)/gib)
+	}
+	return over + fmt.Sprintf(" Raising retentionCapGb can't make room for them: 0.1.x counts no more on its "+
+		"recording drive, where %s is, than the drive holds, %.1f GB, and the Go app's folders, which it keeps "+
+		"as previous ones, add nothing to the budget though their files count against it. To choose which "+
+		"recordings stay, star them before 0.1.x starts: run again with -undo-merge-back, star them in the Go "+
+		"app's window (bin\\dotarec.exe) for the soak's recordings and in 0.1.x's for its own, quit both from "+
+		"the tray and run -merge-back again. A starred recording still counts, so the sweep then deletes that "+
+		"much more of the unstarred ones.", result.Budget.VideoDir, gb(result.Budget.VideoDriveBytes))
 }
 
 // runUndoMergeBack puts 0.1.x's library back as the merge-back found it.
