@@ -301,6 +301,141 @@ func TestAFailedVideoDeleteLeavesTheThumbnailAndItsPath(t *testing.T) {
 	}
 }
 
+type processEnded struct{}
+
+// sweepUntilTheProcessEnds runs a sweep that a hook ends part way by panicking with processEnded.
+func sweepUntilTheProcessEnds(t *testing.T, s *Sweeper) {
+	t.Helper()
+	defer func() {
+		if _, ended := recover().(processEnded); !ended {
+			t.Fatal("the sweep never reached the point where the process ends")
+		}
+	}()
+	s.Sweep(ctx)
+}
+
+// The app quits or installs an update mid-eviction and the process ends outright. The row must not be
+// pruned by then: a row pruned while its file is still there is counted and swept by nothing again,
+// and the next boot doesn't adopt a file from before its folder's floor.
+func TestASweepCutOffBeforeTheUnlinkLeavesTheRowPointingAtItsFile(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	oldest := f.seed("old.mp4", "old.jpg", 2*gib, 1_000, false)
+	hooked := &hookedStore{Store: f.db, afterMatchClaim: func() { panic(processEnded{}) }}
+
+	sweepUntilTheProcessEnds(t, f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if !exists(f.at("old.mp4")) || !exists(f.at("old.jpg")) {
+		t.Fatal("nothing was deleted yet")
+	}
+	row := f.match(oldest)
+	if row.VideoPath != f.at("old.mp4") || row.ThumbPath != f.at("old.jpg") || row.FileSizeBytes == nil || *row.FileSizeBytes != 2*gib {
+		t.Fatalf("row = %+v, it must still point at its files", row)
+	}
+}
+
+func TestARowIsPrunedOnlyOnceItsVideoIsGone(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	oldest := f.seed("old.mp4", "old.jpg", 2*gib, 1_000, false)
+	video := f.at("old.mp4")
+	// The unlink's own check that the file is gone runs right after the delete.
+	var duringUnlink []string
+	observe := func(o *SweeperOptions) {
+		o.FileSize = func(path string) (int64, error) {
+			size, err := statSize(path)
+			if path == video && errors.Is(err, fs.ErrNotExist) {
+				duringUnlink = append(duringUnlink, f.match(oldest).VideoPath)
+			}
+			return size, err
+		}
+	}
+
+	result := f.sweep(f.sweeper(observe))
+
+	if !reflect.DeepEqual(duringUnlink, []string{video}) {
+		t.Fatalf("the row read %q while its video was being deleted, want it still pointing there", duringUnlink)
+	}
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{oldest}) || f.match(oldest).VideoPath != "" || exists(f.at("old.jpg")) {
+		t.Fatalf("result = %+v, the recording should be swept and its row pruned", result)
+	}
+}
+
+// The prune comes after the unlink, so it can fail with the video already gone (a SQLITE_BUSY, an I/O
+// error or a full disk under the database). Those bytes are gone all the same, and crediting them ends
+// the pass where a clean one would end. The row keeps its path for the missing-file check, which the
+// next boot's sweeps run like any other.
+func TestAPruneThatFailsOnceTheVideoIsGoneStillCreditsItsBytes(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(2)
+	oldest := f.seed("old.mp4", "old.jpg", 2*gib, 1_000, false)
+	mid := f.seed("mid.mp4", "mid.jpg", gib, 2_000, false)
+	newest := f.seed("new.mp4", "new.jpg", gib, 3_000, false)
+	if _, err := f.db.InsertMarker(ctx, oldest, "kill", 10, nil, "", "gsi"); err != nil {
+		t.Fatal(err)
+	}
+	hooked := &hookedStore{Store: f.db, failPrune: true}
+
+	result := f.sweep(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if exists(f.at("old.mp4")) || exists(f.at("old.jpg")) {
+		t.Fatal("the video and its thumbnail should be gone")
+	}
+	if got := f.match(oldest).VideoPath; got != f.at("old.mp4") {
+		t.Fatalf("row = %q, it keeps its path until the missing-file check", got)
+	}
+	if len(result.DeletedIDs) != 0 || result.FreedBytes != 0 || result.TotalAfterBytes != 2*gib {
+		t.Fatalf("result = %+v, nothing was fully evicted but the bytes are gone", result)
+	}
+	if !exists(f.at("mid.mp4")) || !exists(f.at("new.mp4")) {
+		t.Fatal("a newer recording was evicted to offset bytes already freed")
+	}
+
+	nextBoot := f.sweeper() // a fresh sweeper: no misses remembered
+	f.sweep(nextBoot)
+	if got := f.match(oldest).VideoPath; got != f.at("old.mp4") {
+		t.Fatalf("a single miss must not strip the row's path, got %q", got)
+	}
+	f.now.Add(31 * 60_000)
+	f.sweep(nextBoot)
+
+	reconciled := f.match(oldest)
+	if reconciled.VideoPath != "" || reconciled.ThumbPath != "" || reconciled.FileSizeBytes != nil {
+		t.Fatalf("reconciled = %+v", reconciled)
+	}
+	if markers, err := f.db.FindMarkers(ctx, oldest); err != nil || len(markers) != 1 {
+		t.Fatalf("markers = %v, %v", markers, err)
+	}
+	if f.match(mid).VideoPath == "" || f.match(newest).VideoPath == "" {
+		t.Fatal("the newer recordings should be kept")
+	}
+}
+
+// The archiver or the recorder can repoint a row after the sweep read its candidates. The claim
+// refuses it, so the file it pointed at isn't deleted and the row keeps its new path.
+func TestARecordingRepointedAfterTheCandidateReadIsNeverDeleted(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	oldest := f.seed("old.mp4", "old.jpg", 2*gib, 1_000, false)
+	moved := f.at("moved.mp4")
+	sparseFile(t, moved, 2*gib)
+	hooked := &hookedStore{Store: f.db}
+	hooked.afterMatchCandidates = func() {
+		if _, err := f.db.UpdateVideoPath(ctx, oldest, moved, f.at("old.jpg")); err != nil {
+			t.Error(err)
+		}
+	}
+
+	f.sweep(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }))
+
+	if !exists(f.at("old.mp4")) || !exists(moved) || !exists(f.at("old.jpg")) {
+		t.Fatal("a file whose row was repointed was deleted")
+	}
+	if row := f.match(oldest); row.VideoPath != moved || row.ThumbPath != f.at("old.jpg") {
+		t.Fatalf("row = %+v, it must keep its new path", row)
+	}
+}
+
 func TestAStarredRecordingIsNeverSwept(t *testing.T) {
 	f := newSweepFixture(t)
 	f.setCapGB(1)

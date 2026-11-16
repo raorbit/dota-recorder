@@ -27,12 +27,15 @@ func (s *Store) FindMatchSweepCandidates(ctx context.Context) ([]Match, error) {
 	return out, rows.Err()
 }
 
-// ClaimMatchForSweep prunes a match the way NullVideoPath does, but only while it is still unstarred
-// and still points at videoPath, and reports whether it did. Both checks sit in the one UPDATE, so a
-// star that lands after the sweep read its candidates always wins.
+// ClaimMatchForSweep reports whether a match is still unstarred and still points at videoPath,
+// checked in one UPDATE that changes nothing, so a star that lands after the sweep read its
+// candidates always wins. The sweep deletes the video only after a claim and prunes the row with
+// PruneSweptMatch only once the video is gone. Nulling the paths here would open a window where a
+// process ended before the unlink leaves a pruned row over a file still on disk, which nothing would
+// count or sweep again. Nothing is held across the unlink either: a delete can wait seconds on an
+// archive drive spinning up, and every other writer would wait on it.
 func (s *Store) ClaimMatchForSweep(ctx context.Context, id int64, videoPath string) (bool, error) {
-	result, err := s.writer.ExecContext(ctx, `UPDATE matches
-		SET video_path = NULL, thumb_path = NULL, file_size_bytes = NULL
+	result, err := s.writer.ExecContext(ctx, `UPDATE matches SET video_path = video_path
 		WHERE id = ? AND starred = 0 AND video_path = ?`, id, videoPath)
 	if err != nil {
 		return false, fmt.Errorf("claim match %d for the sweep: %w", id, err)
@@ -40,6 +43,24 @@ func (s *Store) ClaimMatchForSweep(ctx context.Context, id int64, videoPath stri
 	changed, err := result.RowsAffected()
 	if err != nil {
 		return false, fmt.Errorf("claim match %d for the sweep: %w", id, err)
+	}
+	return changed == 1, nil
+}
+
+// PruneSweptMatch nulls a swept match's paths and size once its video is deleted, keeping the row,
+// and reports whether it did. It's guarded on the row still pointing at videoPath, so a repoint made
+// since is never undone, but not on starred: a star that landed during the unlink stars a row whose
+// file is gone all the same, and the prune catches it up.
+func (s *Store) PruneSweptMatch(ctx context.Context, id int64, videoPath string) (bool, error) {
+	result, err := s.writer.ExecContext(ctx, `UPDATE matches
+		SET video_path = NULL, thumb_path = NULL, file_size_bytes = NULL
+		WHERE id = ? AND video_path = ?`, id, videoPath)
+	if err != nil {
+		return false, fmt.Errorf("prune swept match %d: %w", id, err)
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("prune swept match %d: %w", id, err)
 	}
 	return changed == 1, nil
 }
@@ -57,18 +78,6 @@ func (s *Store) ReconcileMissingMatchVideo(ctx context.Context, id int64, videoP
 	return result.RowsAffected()
 }
 
-// RestoreSweptMatch undoes ClaimMatchForSweep after the file couldn't be deleted, so the row keeps
-// pointing at its intact recording. It's unconditional: it only follows the same pass's own claim,
-// under the maintenance lock.
-func (s *Store) RestoreSweptMatch(ctx context.Context, id int64, videoPath, thumbPath string, fileSizeBytes *int64) (int64, error) {
-	result, err := s.writer.ExecContext(ctx, `UPDATE matches SET video_path = ?, thumb_path = ?, file_size_bytes = ?
-		WHERE id = ?`, nullableString(videoPath), nullableString(thumbPath), nullableInt64(fileSizeBytes), id)
-	if err != nil {
-		return 0, fmt.Errorf("restore the video path of match %d: %w", id, err)
-	}
-	return result.RowsAffected()
-}
-
 // FindClipSweepCandidates returns the unstarred clips that still have a file, oldest first.
 func (s *Store) FindClipSweepCandidates(ctx context.Context) ([]Clip, error) {
 	return s.queryClips(ctx, `SELECT `+clipColumns+` FROM clips
@@ -77,8 +86,9 @@ func (s *Store) FindClipSweepCandidates(ctx context.Context) ([]Clip, error) {
 }
 
 // ClaimClipForSweep reports whether a clip is still unstarred and still points at videoPath, checked
-// in one UPDATE that changes nothing. A swept clip's row is deleted after its file, so nulling the path
-// here would only open a window where a crash leaves a pathless row over a file that still exists.
+// in one UPDATE that changes nothing, as ClaimMatchForSweep does. A swept clip's row is deleted after
+// its file, so nulling the path here would only open a window where a crash leaves a pathless row over
+// a file that still exists.
 func (s *Store) ClaimClipForSweep(ctx context.Context, id int64, videoPath string) (bool, error) {
 	result, err := s.writer.ExecContext(ctx, `UPDATE clips SET video_path = video_path
 		WHERE id = ? AND starred = 0 AND video_path = ?`, id, videoPath)
