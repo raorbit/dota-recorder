@@ -239,16 +239,43 @@ func TestUndoRefusesWhenThereIsNothingToUndoOrAnEarlierUndoIsInTheWay(t *testing
 			t.Fatalf("err = %v, want ErrNothingToUndo", err)
 		}
 	})
-	t.Run("an earlier undo's files", func(t *testing.T) {
+	t.Run("an earlier undo's files, moved aside", func(t *testing.T) {
 		m := newMergedSoak(t)
-		if err := os.WriteFile(m.library+undoneSuffix, []byte("an earlier undo"), 0o644); err != nil {
+		earlier := m.library + undoneSuffix
+		if err := os.WriteFile(earlier, []byte("an earlier undo"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		stamp := stampOf(t, earlier)
+
+		result, err := UndoMergeBack(ctx, m.mergeOptions())
+
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(result.EarlierUndo, []string{earlier + stamp}) || result.AfterPath != earlier {
+			t.Errorf("result = %+v", result)
+		}
+		if content, _ := os.ReadFile(earlier + stamp); string(content) != "an earlier undo" {
+			t.Errorf("the earlier undo's file holds %q", content)
+		}
+		if got := heroes(m.legacyMatches(t)); !reflect.DeepEqual(got, m.heroesBefore) {
+			t.Errorf("0.1.x's matches = %v, want %v", got, m.heroesBefore)
+		}
+	})
+	t.Run("an earlier undo's files where theirs would go", func(t *testing.T) {
+		m := newMergedSoak(t)
+		earlier := m.library + undoneSuffix
+		if err := os.WriteFile(earlier, []byte("an earlier undo"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(earlier+stampOf(t, earlier), []byte("an undo before that"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		before := folderState(t, m.old.dataDir)
 
 		_, err := UndoMergeBack(ctx, m.mergeOptions())
 
-		if err == nil || !strings.Contains(err.Error(), "earlier undo") {
+		if err == nil || !strings.Contains(err.Error(), "is taken") {
 			t.Fatalf("err = %v", err)
 		}
 		if after := folderState(t, m.old.dataDir); !reflect.DeepEqual(after, before) {
@@ -329,4 +356,243 @@ func TestMoveAsideRefusesToReplaceWhatIsAtTheNewName(t *testing.T) {
 	if content, _ := os.ReadFile(target); string(content) != "current" {
 		t.Error("the database was moved anyway")
 	}
+}
+
+// stampOf is the name an earlier undo's file is moved aside under: its time, to the second.
+func stampOf(t *testing.T, path string) string {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "." + info.ModTime().Format("20060102-150405")
+}
+
+// fileSet reads the files at a database's name, its log's and its shared memory's, and a settings
+// file's, by their names less the folder, so a set can be followed to its new names.
+func fileSet(t *testing.T, database, settingsFile string) map[string]string {
+	t.Helper()
+	set := map[string]string{}
+	for _, path := range []string{database, database + "-wal", database + "-shm", settingsFile} {
+		if content, err := os.ReadFile(path); err == nil {
+			set[filepath.Base(path)] = string(content)
+		}
+	}
+	return set
+}
+
+// renamed is set with each name's undoneSuffix followed by stamp.
+func renamed(set map[string]string, stamp string) map[string]string {
+	out := map[string]string{}
+	for name, content := range set {
+		out[strings.Replace(name, undoneSuffix, undoneSuffix+stamp, 1)] = content
+	}
+	return out
+}
+
+// anEarlierUndo merges, undoes, and leaves the merged library that undo kept with a log of its own
+// holding a row its file doesn't. It returns that library's names and what was in them.
+func anEarlierUndo(t *testing.T) (m *mergedSoak, after, settingsAfter string, first map[string]string) {
+	t.Helper()
+	m = newMergedSoak(t)
+	if _, err := UndoMergeBack(ctx, m.mergeOptions()); err != nil {
+		t.Fatal(err)
+	}
+	after = m.library + undoneSuffix
+	settingsAfter = filepath.Join(m.old.dataDir, settingsFileName) + undoneSuffix
+	endedByForce(t, after, func(running *store.Store) {
+		if _, err := running.InsertMatch(ctx, store.NewMatch{Hero: "npc_dota_hero_rubick", CreatedAt: 1}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return m, after, settingsAfter, fileSet(t, after, settingsAfter)
+}
+
+// The runbook's way to choose what 0.1.x's first sweep keeps is undo, star, merge again, and that
+// merge may need undoing too. Each undo keeps its merged library and none is replaced: the merge
+// moves the earlier one, log and all, to names of its own before it changes anything.
+func TestUndoStarAndMergeAgainCanBeUndoneAgain(t *testing.T) {
+	m, after, settingsAfter, first := anEarlierUndo(t)
+	stamp := stampOf(t, after)
+	// Starred in the Go window between the two.
+	rawExec(t, filepath.Join(m.opts.DataDir, databaseName), `UPDATE matches SET starred = 1 WHERE hero = 'npc_dota_hero_zuus'`)
+
+	merged, err := MergeBack(ctx, m.mergeOptions())
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{after + stamp, settingsAfter + stamp}; !reflect.DeepEqual(merged.EarlierUndo, want) {
+		t.Errorf("the earlier undo's files went to %v, want %v", merged.EarlierUndo, want)
+	}
+	if got := fileSet(t, after+stamp, settingsAfter+stamp); !reflect.DeepEqual(got, renamed(first, stamp)) {
+		t.Errorf("the earlier undo's files did not move whole: %v", got)
+	}
+	if !m.legacyMatches(t)["npc_dota_hero_zuus"].Starred {
+		t.Error("the star set between the two merges was not carried")
+	}
+
+	undone, err := UndoMergeBack(ctx, m.mergeOptions())
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := heroes(m.legacyMatches(t)); !reflect.DeepEqual(got, m.heroesBefore) {
+		t.Errorf("0.1.x's matches = %v, want %v", got, m.heroesBefore)
+	}
+	if got := m.legacySettings(t); !bytes.Equal(got, m.settingsBefore) {
+		t.Errorf("0.1.x's settings are not the ones from before the merges:\n%s", got)
+	}
+	if undone.AfterPath != after || undone.SettingsAfterPath != settingsAfter || len(undone.EarlierUndo) != 0 {
+		t.Errorf("result = %+v", undone)
+	}
+	if verdict := integrity(t, after+stamp); verdict != "ok" {
+		t.Fatalf("the earlier merged library failed its integrity check: %s", verdict)
+	}
+	kept, err := store.OpenMigrated(ctx, after+stamp, quietLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kept.Close()
+	found := false
+	for _, match := range must[[]store.Match](t)(kept.FindAllMatches(ctx)) {
+		found = found || match.Hero == "npc_dota_hero_rubick"
+	}
+	if !found {
+		t.Error("the row only in the earlier merged library's log is gone")
+	}
+}
+
+// The move of an earlier undo's files can be cut short at any point. The database goes last and its
+// time names the set, so the next run finishes the move under the same name, each file beside its
+// own. A rename that fails puts back what that run moved.
+func TestAnEarlierUndoSetAsideOnlyPartWayIsFinishedUnderTheSameName(t *testing.T) {
+	cases := map[string]struct {
+		movedBefore []string // what a run cut short moved: "settings", or a suffix of the database
+		failing     string   // the source of a rename that fails on the first run
+	}{
+		"before anything moved":            {},
+		"after the settings moved":         {movedBefore: []string{"settings"}},
+		"after the log moved too":          {movedBefore: []string{"settings", "-wal"}},
+		"when the log can't be moved":      {failing: databaseName + undoneSuffix + "-wal"},
+		"when the database can't be moved": {failing: databaseName + undoneSuffix},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			m, after, settingsAfter, first := anEarlierUndo(t)
+			stamp := stampOf(t, after)
+			for _, moved := range c.movedBefore {
+				from := after + moved
+				if moved == "settings" {
+					from = settingsAfter
+				}
+				if err := os.Rename(from, strings.Replace(from, undoneSuffix, undoneSuffix+stamp, 1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.failing != "" {
+				before := folderState(t, m.old.dataDir)
+				stopFailing := failRenameUntil(t, c.failing)
+				if _, err := MergeBack(ctx, m.mergeOptions()); err == nil {
+					t.Fatal("the merge went ahead although an earlier undo's file could not be moved")
+				}
+				if got := folderState(t, m.old.dataDir); !reflect.DeepEqual(got, before) {
+					t.Fatal("the failed move left the 0.1.x folder changed")
+				}
+				stopFailing()
+			}
+
+			result, err := MergeBack(ctx, m.mergeOptions())
+
+			if err != nil || result.Matches != 3 {
+				t.Fatalf("result %+v, err %v", result, err)
+			}
+			if got := fileSet(t, after+stamp, settingsAfter+stamp); !reflect.DeepEqual(got, renamed(first, stamp)) {
+				t.Errorf("the earlier undo's files are not together under one name: %v", got)
+			}
+			if leftovers := fileSet(t, after, settingsAfter); len(leftovers) != 0 {
+				t.Errorf("left under the undo's names: %v", leftovers)
+			}
+			if _, err := UndoMergeBack(ctx, m.mergeOptions()); err != nil {
+				t.Fatalf("the undo after it: %v", err)
+			}
+		})
+	}
+}
+
+// An undo cut short between its renames is finished by running it again: what it finds under the
+// undo's names while the real ones are empty is its own, not an earlier undo's.
+func TestAnUndoCutShortIsFinishedByRunningItAgain(t *testing.T) {
+	setDatabaseAside := func(t *testing.T, m *mergedSoak) {
+		t.Helper()
+		for _, suffix := range sidecarSuffixes {
+			if err := os.Rename(m.library+suffix, m.library+undoneSuffix+suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Run("after it set the merged database aside", func(t *testing.T) {
+		m := newMergedSoak(t)
+		setDatabaseAside(t, m)
+
+		result, err := UndoMergeBack(ctx, m.mergeOptions())
+
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.AfterPath != m.library+undoneSuffix || result.SettingsOnly || len(result.EarlierUndo) != 0 {
+			t.Errorf("result = %+v", result)
+		}
+		if got := heroes(m.legacyMatches(t)); !reflect.DeepEqual(got, m.heroesBefore) {
+			t.Errorf("0.1.x's matches = %v, want %v", got, m.heroesBefore)
+		}
+		if got := m.legacySettings(t); !bytes.Equal(got, m.settingsBefore) {
+			t.Errorf("0.1.x's settings are not the ones from before the merge:\n%s", got)
+		}
+	})
+	t.Run("after it set the merged settings aside", func(t *testing.T) {
+		m := newMergedSoak(t)
+		settingsPath := filepath.Join(m.old.dataDir, settingsFileName)
+		setDatabaseAside(t, m)
+		if err := restore(m.backup, m.library); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(settingsPath, settingsPath+undoneSuffix); err != nil {
+			t.Fatal(err)
+		}
+
+		result, err := UndoMergeBack(ctx, m.mergeOptions())
+
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.SettingsOnly || result.AfterPath != m.library+undoneSuffix ||
+			result.SettingsAfterPath != settingsPath+undoneSuffix || len(result.EarlierUndo) != 0 {
+			t.Errorf("result = %+v", result)
+		}
+		if got := m.legacySettings(t); !bytes.Equal(got, m.settingsBefore) {
+			t.Errorf("0.1.x's settings are not the ones from before the merge:\n%s", got)
+		}
+		if !bytes.Equal(must[[]byte](t)(os.ReadFile(settingsPath+undoneSuffix)), m.settingsAfterNow) {
+			t.Error("the merged settings were not kept")
+		}
+		if got := heroes(m.legacyMatches(t)); !reflect.DeepEqual(got, m.heroesBefore) {
+			t.Errorf("0.1.x's matches = %v, want %v", got, m.heroesBefore)
+		}
+	})
+}
+
+// failRenameUntil makes every rename of a path with the given suffix fail until the func it returns
+// is called.
+func failRenameUntil(t *testing.T, suffix string) func() {
+	t.Helper()
+	original := rename
+	rename = func(oldPath, newPath string) error {
+		if strings.HasSuffix(oldPath, suffix) {
+			return errors.New("the file is in use")
+		}
+		return original(oldPath, newPath)
+	}
+	t.Cleanup(func() { rename = original })
+	return func() { rename = original }
 }
