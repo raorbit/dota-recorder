@@ -379,6 +379,47 @@ func TestAFailedFlushIsLoggedAndTheMoveStillCompletes(t *testing.T) {
 	}
 }
 
+// The archive drive drops off during the flush after the rename, which never reached it: plugged back
+// in, it holds only the partial. That flush failing must not let the move go on, or the row would
+// point at a file that is gone and the source, the only whole copy left, would be deleted. The newer
+// recording is too big for the archive's cap, so only the oldest is tried.
+func TestACopyGoneWithItsDriveAfterTheRenameFailsTheMoveAndKeepsTheSource(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 2)
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 4*1024, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", 5*gib/2, 2_000, false)
+	srcVideo, srcThumb := f.at("old.mp4"), filepath.Join(f.videoDir, "thumbs", "old.jpg")
+	dst := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+	droppingDrive := func(o *ArchiverOptions) {
+		o.SyncFile = func(path string) error {
+			if path != dst {
+				return nil
+			}
+			if err := os.Rename(dst, dst+partialSuffix); err != nil { // what the drive holds once it's back
+				t.Error(err)
+			}
+			return errors.New("the device is not ready")
+		}
+	}
+
+	result := f.archive(f.archiver(f.sweeper(), crossVolume, droppingDrive))
+
+	if len(result.MovedIDs) != 0 {
+		t.Fatalf("moved = %v, the move should fail", result.MovedIDs)
+	}
+	if !exists(srcVideo) || sizeOn(t, srcVideo) != 4*1024 || !exists(srcThumb) {
+		t.Fatal("the source is the only whole copy and must be kept")
+	}
+	row := f.match(oldest)
+	if row.VideoPath != srcVideo || row.ThumbPath != srcThumb {
+		t.Fatalf("row = %+v, it must still point at the source", row)
+	}
+	if exists(dst) {
+		t.Fatal("nothing should sit under the archived name")
+	}
+}
+
 func TestACopyCutShortNeverCarriesTheArchivedName(t *testing.T) {
 	f := newArchiveFixture(t)
 	archive := f.addArchive("hdd", 10)
