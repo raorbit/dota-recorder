@@ -3,9 +3,12 @@ package fsm
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -297,9 +300,12 @@ func TestABootThatCannotSaveItsFloorsReleasesNothingAndTheNextOneDoes(t *testing
 		t.Fatal(err)
 	}
 
-	f.newRecovery().Run(ctx)
+	unsaved := f.newRecovery()
+	unsaved.Run(ctx)
 
-	f.keptRow(row)
+	if !f.keptRow(row).AdoptedBefore(unsaved.AdoptedRowsHeldBefore()) {
+		t.Error("the row should be held from retention while its release is owed")
+	}
 	if exists(f.releaseMarkerPath()) {
 		t.Fatal("the marker was written by a boot that couldn't save its floors")
 	}
@@ -331,10 +337,13 @@ func TestAReleaseThatFailsWritesNoMarkerAndTheNextBootRetries(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	f.newRecovery().Run(ctx)
+	failing := f.newRecovery()
+	failing.Run(ctx)
 
 	if row := f.keptRow(first); row.VideoPath == "" {
 		t.Errorf("the bare row = %+v, want it kept by the rollback", row)
+	} else if !row.AdoptedBefore(failing.AdoptedRowsHeldBefore()) {
+		t.Error("the bare row should be held from retention while its release is owed")
 	}
 	if row := f.keptRow(clipped); row.VideoPath == "" {
 		t.Errorf("the row with a clip = %+v, want its video kept", row)
@@ -652,5 +661,89 @@ func TestAStoredVideoFloorLetsTheReleaseRunBesideACrashedRecordingStillJournaled
 	wantUntouched(t, personal)
 	if got := f.releasedRows(); got != 1 {
 		t.Errorf("released rows = %d, want 1", got)
+	}
+}
+
+// Nothing bounds the release's wait (a video folder on a drive that mounts after sign-in can't be read
+// at any boot), so while it waits, retention is held off the rows it would look at: every adopted row
+// from the moment the Recovery is built, before any retention pass can run, and then those created
+// before the release's cutoff, here the archive's floor. A row adopted under that floor isn't held.
+// Once a boot has run the release, nothing is.
+func TestUntilTheReleaseHasRunRetentionIsHeldOffTheRowsItMayTakeOut(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	archive := f.chooseArchive("hdd")
+	floor := time.Now().Add(-time.Hour).UnixMilli()
+	f.seedAdoptionFloor(archive, floor)
+	row := f.adoptedBeforeTheFloors(
+		modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo()), floor-60_000)
+	underTheFloor := f.adoptedBeforeTheFloors(
+		modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-14 09-00-00.mp4"), "a crash orphan"), floor+60_000),
+		floor+quiescenceMS+60_000)
+	f.crashedHalfAnHourAgo("")
+	f.failWrites("matches")
+
+	recovery := f.newRecovery()
+
+	if got := recovery.AdoptedRowsHeldBefore(); got != math.MaxInt64 {
+		t.Fatalf("held before %d once the Recovery is built, want every adopted row held", got)
+	}
+
+	recovery.Run(ctx)
+
+	if exists(f.releaseMarkerPath()) {
+		t.Fatal("the release should wait on the crashed recording")
+	}
+	held := recovery.AdoptedRowsHeldBefore()
+	if !f.keptRow(row).AdoptedBefore(held) {
+		t.Errorf("held before %d while the release waits, want row %d held", held, row)
+	}
+	if f.keptRow(underTheFloor).AdoptedBefore(held) {
+		t.Errorf("held before %d, want the row adopted under the archive's floor left to retention", held)
+	}
+	if _, err := f.raw().ExecContext(ctx, `DROP TRIGGER fail_matches`); err != nil {
+		t.Fatal(err)
+	}
+
+	next := f.newRecovery()
+	next.Run(ctx)
+
+	f.wantReleased(row)
+	if got := next.AdoptedRowsHeldBefore(); got != math.MinInt64 {
+		t.Errorf("held before %d once the release has run, want nothing held", got)
+	}
+}
+
+// With the release already done, by either app, or no data folder to do it in, no row is ever held.
+func TestWithNoReleaseOwedRetentionIsHeldOffNothing(t *testing.T) {
+	for _, owed := range []string{"marker there", "no data folder"} {
+		t.Run(owed, func(t *testing.T) {
+			f := newFixture(t)
+			videos := f.chooseVideoDir("Videos")
+			f.adoptedBeforeTheFloors(
+				modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo()), aMonthAgo())
+			dataDir := f.dataDir()
+			if owed == "marker there" {
+				writeFile(t, f.releaseMarkerPath(), `{"version":1,"releasedAtMs":1763100000000,"rows":0}`)
+			} else {
+				dataDir = ""
+			}
+			recovery := NewRecovery(RecoveryOptions{
+				Store:    f.store,
+				Settings: f.settings,
+				Lock:     &sync.Mutex{},
+				Now:      func() int64 { return time.Now().UnixMilli() },
+				Logger:   slog.New(slog.NewTextHandler(f.logs, nil)),
+				DataDir:  dataDir,
+			})
+
+			if got := recovery.AdoptedRowsHeldBefore(); got != math.MinInt64 {
+				t.Fatalf("held before %d once the Recovery is built, want nothing held", got)
+			}
+			recovery.Run(ctx)
+			if got := recovery.AdoptedRowsHeldBefore(); got != math.MinInt64 {
+				t.Errorf("held before %d after the boot, want nothing held", got)
+			}
+		})
 	}
 }

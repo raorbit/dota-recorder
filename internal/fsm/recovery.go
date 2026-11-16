@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
@@ -92,11 +93,15 @@ type Recovery struct {
 	// heldVideoKey names the video folder a pathless recording is still journaled for once
 	// RecoverJournal is done: it gets no new floor and adopts nothing this boot (holdVideoFloor).
 	heldVideoKey string
+
+	// adoptedHeldBefore is what AdoptedRowsHeldBefore reports. Atomic, since retention reads it from
+	// its own goroutines.
+	adoptedHeldBefore atomic.Int64
 }
 
 // NewRecovery returns a Recovery. Build it before the GSI listener opens.
 func NewRecovery(opts RecoveryOptions) *Recovery {
-	return &Recovery{
+	r := &Recovery{
 		store:      opts.Store,
 		settings:   opts.Settings,
 		lock:       opts.Lock,
@@ -105,6 +110,8 @@ func NewRecovery(opts RecoveryOptions) *Recovery {
 		dataDir:    opts.DataDir,
 		bootWallMs: opts.Now(),
 	}
+	r.holdAdoptedRowsUntilReleased()
+	return r
 }
 
 // RecoverJournal finalizes what a previous run left unfinished. Call it before the GSI listener opens,

@@ -215,6 +215,9 @@ func Start(opts Options) (*Core, error) {
 			LowDisk:   lowDisk,
 			Clock:     clk,
 			Logger:    logger,
+			// Held from NewRecovery on, so even a first pass that beat ReconcileFolders to the lock
+			// leaves the rows the release may take out alone.
+			AdoptedRowsHeldBefore: recovery.AdoptedRowsHeldBefore,
 		})
 		archiver := retention.NewArchiver(retention.ArchiverOptions{Sweeper: c.sweeper, Logger: logger})
 		c.loops.Go(func() { c.sweeper.Run(ctx) })

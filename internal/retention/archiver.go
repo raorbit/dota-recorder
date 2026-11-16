@@ -129,6 +129,8 @@ type movable struct {
 	size      int64
 	starred   bool
 	ageKey    int64
+	// held is a row boot recovery holds (SweeperOptions.AdoptedRowsHeldBefore): it counts, but stays.
+	held bool
 }
 
 // fileNamePrefix keeps a moved file from ever landing on another's archived copy, so replacing an
@@ -166,6 +168,7 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 	if err != nil {
 		return ArchiveResult{MovedIDs: []int64{}}, err
 	}
+	heldBefore := a.sweeper.heldBefore()
 	for _, m := range matches {
 		if strings.TrimSpace(m.VideoPath) == "" {
 			continue
@@ -177,6 +180,7 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 		all = append(all, movable{
 			ownerID: m.ID, videoPath: m.VideoPath, thumbPath: m.ThumbPath,
 			size: a.sizeOf(m.VideoPath, m.FileSizeBytes), starred: m.Starred, ageKey: age,
+			held: m.AdoptedBefore(heldBefore),
 		})
 	}
 	clips, err := a.store.FindAllClips(ctx)
@@ -209,7 +213,8 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 		}
 		used[at] += mv.size
 		isProtected := !mv.isClip && protectedID != 0 && mv.ownerID == protectedID
-		if at == active && !isProtected {
+		// A held row may be the user's own file, which a move would rename away from their folder.
+		if at == active && !isProtected && !mv.held {
 			queue = append(queue, mv)
 		}
 	}
