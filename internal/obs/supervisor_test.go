@@ -1043,3 +1043,29 @@ func TestCrashesDuringLaunchStillRunOutTheBudget(t *testing.T) {
 		t.Fatal("expected given up")
 	}
 }
+
+// A crash can be noted just as the launch it belongs to is finishing. Whichever side of the finish it
+// lands on, it must get its relaunch: queued for the launch still in flight, or a launch of its own.
+func TestACrashNotedAsItsLaunchFinishesIsAlwaysRelaunched(t *testing.T) {
+	for round := range 500 {
+		f := newRelauncherFixture()
+		var calls atomic.Int64
+		f.startFn = func() error {
+			if calls.Add(1) == 1 {
+				go f.r.HandleCrash(ExitInfo{Code: 1})
+			}
+			return nil
+		}
+
+		f.r.Launch()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for f.starts.Load() < 2 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if got := f.starts.Load(); got != 2 {
+			t.Fatalf("round %d: starts = %d, the crash's relaunch was lost", round, got)
+		}
+		waitFor(t, "the relaunch to finish", func() bool { return !f.r.IsLaunching() })
+	}
+}

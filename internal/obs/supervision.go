@@ -63,9 +63,15 @@ func (r *relauncher) Launch() {
 		return
 	}
 	r.launching = true
+	r.relaunchQueue = false
 	r.mu.Unlock()
 
+	finished := false
 	defer func() {
+		if finished {
+			return
+		}
+		// A start that panicked mustn't leave every later launch skipped as a duplicate.
 		r.mu.Lock()
 		r.launching = false
 		r.relaunchQueue = false
@@ -73,20 +79,21 @@ func (r *relauncher) Launch() {
 	}()
 
 	for {
-		r.mu.Lock()
-		r.relaunchQueue = false
-		r.mu.Unlock()
-
 		if err := r.deps.start(); err != nil {
 			r.deps.log("OBS launch failed: " + err.Error())
 		}
 
 		r.mu.Lock()
-		again := r.relaunchQueue
-		r.mu.Unlock()
-		if !again {
+		if !r.relaunchQueue {
+			// Ended in the same hold as the check, so a crash noted from here on sees no launch in
+			// flight and relaunches by itself, rather than queueing for a launch that has already left.
+			r.launching = false
+			r.mu.Unlock()
+			finished = true
 			return
 		}
+		r.relaunchQueue = false
+		r.mu.Unlock()
 	}
 }
 
