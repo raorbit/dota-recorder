@@ -106,6 +106,13 @@ export function deletingRows(
   return new Set([...inFlight, ...queued]);
 }
 
+// The ids a row menu's delete item still acts on: the menu's rows less those already being deleted. A
+// second delete of one would only be answered that the core has it already, so the item deletes the
+// rest, and with no rest it just says the rows are being deleted.
+export function deletableIds(ids: readonly number[], deleting: ReadonlySet<number>): number[] {
+  return ids.filter((id) => !deleting.has(id));
+}
+
 // The queued set a status sets: the ids it lists as the core's pending deletes. `current` is handed
 // back as it is when it holds the same ids, so a status every few seconds that changes nothing
 // re-renders nothing.

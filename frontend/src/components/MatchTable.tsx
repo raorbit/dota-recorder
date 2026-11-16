@@ -25,6 +25,7 @@ import {
 import { clipLabel } from '../lib/clip-format';
 import { deleteMenuLabel, deleteBlockedLabel, clipDeleteMenuLabel } from '../lib/delete-labels';
 import { canRetryEnrichment } from '../lib/enrich-retry';
+import { deletableIds, deletingRows } from '../lib/library-delete';
 import './match-table.css';
 
 function matchesResultFilter(match: MatchSummary, filter: ResultFilter): boolean {
@@ -44,11 +45,17 @@ function matchesSearch(match: MatchSummary, query: string): boolean {
   );
 }
 
-// Context threaded to each cell renderer: currently just the star toggle (for the hero
-// cell's keep-from-deletion button).
+// Context threaded to each cell renderer: the star toggle (for the hero cell's keep-from-deletion
+// button) and the recordings being deleted (the hero cell tags them).
 interface CellCtx {
   readonly onToggleStar: (id: number, starred: boolean) => void;
+  readonly deleting: ReadonlySet<number>;
 }
+
+// The tag on a row being deleted: its delete request is in flight, or the core has queued the delete
+// (it waits for the core's maintenance lock, which an archive pass can hold for minutes). Until the
+// delete is done the row is still there.
+const DELETING_LABEL = 'Deleting…';
 
 // A rendered column = its pure metadata (from match-columns) plus the JSX cell renderer and the
 // cell wrapper class. The renderers live here (not in match-columns) because they return JSX / use
@@ -88,6 +95,7 @@ const CELL: Record<
         </button>
         <HeroIcon hero={m.hero} />
         <span className="mt-hero-name">{heroDisplayName(m.hero)}</span>
+        {ctx.deleting.has(m.id) && <span className="mt-deleting">{DELETING_LABEL}</span>}
       </>
     ),
   },
@@ -206,6 +214,8 @@ function ClipThumb({ clip }: { readonly clip: Clip }): React.JSX.Element {
 interface ClipRowProps {
   readonly clip: Clip;
   readonly selected: boolean;
+  // Its delete is in flight or queued in the core: dimmed and tagged until it is done.
+  readonly deleting: boolean;
   readonly onSelect: (
     clip: Clip,
     opts?: { readonly shift?: boolean; readonly toggle?: boolean },
@@ -217,6 +227,7 @@ interface ClipRowProps {
 function ClipRow({
   clip,
   selected,
+  deleting,
   onSelect,
   onToggleStar,
   onOpenMenu,
@@ -225,6 +236,8 @@ function ClipRow({
     <div
       className="mt-row mt-clip-row"
       data-selected={selected ? 'true' : 'false'}
+      data-deleting={deleting ? 'true' : undefined}
+      aria-busy={deleting || undefined}
       role="button"
       tabIndex={0}
       onClick={(e) => {
@@ -270,6 +283,7 @@ function ClipRow({
         </button>
         <ClipThumb clip={clip} />
         <span className="mt-hero-name">{clipLabel(clip)}</span>
+        {deleting && <span className="mt-deleting">{DELETING_LABEL}</span>}
       </div>
       <div className="mt-cell mt-mono">
         {Math.max(0, Math.round(clip.endOffsetS - clip.startOffsetS))}s
@@ -294,6 +308,12 @@ function ClipTable(): React.JSX.Element {
   const toggleClipStar = useLibraryStore((s) => s.toggleClipStar);
   const deleteClip = useLibraryStore((s) => s.deleteClip);
   const deleteClips = useLibraryStore((s) => s.deleteClips);
+  const deletingClipIds = useLibraryStore((s) => s.deletingClipIds);
+  const queuedClipIds = useLibraryStore((s) => s.queuedClipIds);
+  const deleting = useMemo(
+    () => deletingRows(deletingClipIds, queuedClipIds),
+    [deletingClipIds, queuedClipIds],
+  );
 
   // Multi-selection for bulk row actions, mirroring the match table: shift-click = range from the
   // anchor, Ctrl/Cmd-click = toggle one. LOCAL to this table (the player only cares about the single
@@ -399,6 +419,7 @@ function ClipTable(): React.JSX.Element {
               key={c.id}
               clip={c}
               selected={isRowSelected(c.id)}
+              deleting={deleting.has(c.id)}
               onSelect={onRowSelect}
               onToggleStar={(id, starred) => void toggleClipStar(id, starred)}
               onOpenMenu={openRowMenu}
@@ -418,7 +439,10 @@ function ClipTable(): React.JSX.Element {
           const idSet = new Set(ids);
           const targets = clips.filter((c) => idSet.has(c.id));
           const revealable = targets.filter((c) => canReveal(c));
-          const deleteLabel = clipDeleteMenuLabel(count);
+          // A clip already being deleted gets no second delete (the core would only answer that it has
+          // it already), so the item deletes the rest, or just says so when there is no rest.
+          const deletable = deletableIds(ids, deleting);
+          const deleteLabel = clipDeleteMenuLabel(deletable.length);
           // Mirror the match table's bulk menu: offer Star only when something is unstarred, Unstar
           // only when something is starred (mixed selections get both).
           const anyStarred = targets.some((c) => c.starred);
@@ -435,29 +459,41 @@ function ClipTable(): React.JSX.Element {
             );
             closeRowMenu();
           };
-          const deleteItem = (
-            <button
-              type="button"
-              className="ctx-item ctx-item-danger"
-              role="menuitem"
-              onClick={() => {
-                if (!menuDeleteArmed) {
-                  setMenuDeleteArmed(true);
-                  return;
-                }
-                // Neither rejects: a failure shows in the delete-failure banner and reloads the list.
-                if (count === 1) {
-                  void deleteClip(rowMenu.clip.id);
-                } else {
-                  void deleteClips(ids);
-                  setSelectedIds(new Set<number>());
-                }
-                closeRowMenu();
-              }}
-            >
-              {menuDeleteArmed ? deleteLabel.armedLabel : deleteLabel.label}
-            </button>
-          );
+          const deleteItem =
+            deletable.length === 0 ? (
+              <div
+                className="ctx-item"
+                role="menuitem"
+                aria-disabled="true"
+                data-disabled="true"
+                tabIndex={-1}
+              >
+                {DELETING_LABEL}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="ctx-item ctx-item-danger"
+                role="menuitem"
+                onClick={() => {
+                  if (!menuDeleteArmed) {
+                    setMenuDeleteArmed(true);
+                    return;
+                  }
+                  // Neither rejects: a failure shows in the delete-failure banner and reloads the
+                  // list.
+                  if (count === 1) {
+                    void deleteClip(rowMenu.clip.id);
+                  } else {
+                    void deleteClips(deletable);
+                    setSelectedIds(new Set<number>());
+                  }
+                  closeRowMenu();
+                }}
+              >
+                {menuDeleteArmed ? deleteLabel.armedLabel : deleteLabel.label}
+              </button>
+            );
           return (
             <PopupMenu
               x={rowMenu.x}
@@ -566,11 +602,14 @@ function MatchRow({
 }: MatchRowProps): React.JSX.Element {
   // The row is a clickable div (not a <button>) so it can hold the real star <button>
   // without nesting interactive elements; Enter/Space still selects for keyboard users.
+  const deleting = ctx.deleting.has(match.id);
   return (
     <div
       className="mt-row"
       style={{ gridTemplateColumns: gridTemplate }}
       data-selected={selected ? 'true' : 'false'}
+      data-deleting={deleting ? 'true' : undefined}
+      aria-busy={deleting || undefined}
       role="button"
       tabIndex={0}
       onClick={(e) => {
@@ -626,6 +665,12 @@ export function MatchTable(): React.JSX.Element {
   const retryEnrichment = useLibraryStore((s) => s.retryEnrichment);
   const deleteMatch = useLibraryStore((s) => s.deleteMatch);
   const deleteMatches = useLibraryStore((s) => s.deleteMatches);
+  const deletingMatchIds = useLibraryStore((s) => s.deletingMatchIds);
+  const queuedMatchIds = useLibraryStore((s) => s.queuedMatchIds);
+  const deleting = useMemo(
+    () => deletingRows(deletingMatchIds, queuedMatchIds),
+    [deletingMatchIds, queuedMatchIds],
+  );
 
   // Multi-selection for bulk row actions: shift-click = range from the anchor, Ctrl/Cmd-click =
   // toggle one. LOCAL to the table (the player only cares about the single selectedMatchId). A plain
@@ -708,8 +753,11 @@ export function MatchTable(): React.JSX.Element {
   }, [matches, bucket, resultFilter, search, sort]);
 
   const cellCtx = useMemo<CellCtx>(
-    () => ({ onToggleStar: (id, starred) => void toggleStar(id, starred) }),
-    [toggleStar],
+    () => ({
+      onToggleStar: (id, starred) => void toggleStar(id, starred),
+      deleting,
+    }),
+    [toggleStar, deleting],
   );
 
   // Look up a match by id for the bulk menu actions (reveal / copy id over the whole selection).
@@ -935,53 +983,70 @@ export function MatchTable(): React.JSX.Element {
             .map((id) => matchById.get(id))
             .filter((m): m is MatchSummary => m != null);
           const revealable = targets.filter((m) => canReveal(m));
+          // A recording already being deleted gets no second delete (the core would only answer that it
+          // has it already), so the delete item acts on the rest, or just says so when there is none.
+          const deletable = deletableIds(ids, deleting);
           // A recording delete never touches clips (they're deleted separately, from their own
           // right-click menus) — but when the targets carry clips, say so: the row will visibly
           // survive as a videoless stub, and the label explains why.
-          const idSet = new Set(ids);
-          const clipCount = clips.filter((c) => idSet.has(c.parentMatchId)).length;
-          const deleteLabel = deleteMenuLabel(count, clipCount);
+          const deletableSet = new Set(deletable);
+          const clipCount = clips.filter((c) => deletableSet.has(c.parentMatchId)).length;
+          const deleteLabel = deleteMenuLabel(deletable.length, clipCount);
           // A row that is ALREADY videoless and still has clips has nothing left to delete — the
           // server would 204 and change nothing, so an armed confirm there would be a silent no-op.
-          // When EVERY target is such a stub, swap the delete for a hint at the unblocking action.
+          // When EVERY target left to delete is such a stub, swap the delete for a hint at the
+          // unblocking action.
           const hasClips = (id: number): boolean => clips.some((c) => c.parentMatchId === id);
           const isBlockedStub = (m: MatchSummary): boolean =>
             (m.videoPath === null || m.videoPath.trim() === '') && hasClips(m.id);
-          const allBlocked = targets.length > 0 && targets.every(isBlockedStub);
-          const deleteItem = allBlocked ? (
-            <div
-              className="ctx-item"
-              role="menuitem"
-              aria-disabled="true"
-              data-disabled="true"
-              tabIndex={-1}
-              title="This entry only remains because its clips need it — delete the clips and it can be removed."
-            >
-              {deleteBlockedLabel(count, clipCount)}
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="ctx-item ctx-item-danger"
-              role="menuitem"
-              onClick={() => {
-                if (!menuDeleteArmed) {
-                  setMenuDeleteArmed(true);
-                  return;
-                }
-                // Neither rejects: a failure shows in the delete-failure banner and reloads the list.
-                if (count === 1) {
-                  void deleteMatch(rowMenu.match.id);
-                } else {
-                  void deleteMatches(ids);
-                  setSelectedIds(new Set<number>());
-                }
-                closeRowMenu();
-              }}
-            >
-              {menuDeleteArmed ? deleteLabel.armedLabel : deleteLabel.label}
-            </button>
-          );
+          const deletableTargets = targets.filter((m) => deletableSet.has(m.id));
+          const allBlocked = deletableTargets.length > 0 && deletableTargets.every(isBlockedStub);
+          const deleteItem =
+            deletable.length === 0 ? (
+              <div
+                className="ctx-item"
+                role="menuitem"
+                aria-disabled="true"
+                data-disabled="true"
+                tabIndex={-1}
+              >
+                {DELETING_LABEL}
+              </div>
+            ) : allBlocked ? (
+              <div
+                className="ctx-item"
+                role="menuitem"
+                aria-disabled="true"
+                data-disabled="true"
+                tabIndex={-1}
+                title="This entry only remains because its clips need it — delete the clips and it can be removed."
+              >
+                {deleteBlockedLabel(deletable.length, clipCount)}
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="ctx-item ctx-item-danger"
+                role="menuitem"
+                onClick={() => {
+                  if (!menuDeleteArmed) {
+                    setMenuDeleteArmed(true);
+                    return;
+                  }
+                  // Neither rejects: a failure shows in the delete-failure banner and reloads the
+                  // list.
+                  if (count === 1) {
+                    void deleteMatch(rowMenu.match.id);
+                  } else {
+                    void deleteMatches(deletable);
+                    setSelectedIds(new Set<number>());
+                  }
+                  closeRowMenu();
+                }}
+              >
+                {menuDeleteArmed ? deleteLabel.armedLabel : deleteLabel.label}
+              </button>
+            );
           // Mirror the single-row menu: offer Star only when something is unstarred, Unstar only when
           // something is starred (none starred -> Star only; all starred -> Unstar only; mixed -> both).
           const anyStarred = targets.some((m) => m.starred);
