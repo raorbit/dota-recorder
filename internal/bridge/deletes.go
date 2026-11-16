@@ -44,9 +44,11 @@ type DeleteQueue struct {
 	hub  *Hub
 	log  *slog.Logger
 	// lockWait bounds how long a request waits for its own delete; drainLimit how long Close waits for
-	// the pending ones. Fields rather than constants so a test needn't wait that long.
+	// the pending ones, and runSettle how much longer for one already running once that is over. Fields
+	// rather than constants so a test needn't wait that long.
 	lockWait   time.Duration
 	drainLimit time.Duration
+	runSettle  time.Duration
 
 	mu sync.Mutex
 	// pending holds every delete accepted and not finished, oldest first. The worker is always on the
@@ -59,6 +61,11 @@ type DeleteQueue struct {
 	// closed refuses new deletes; dropped tells the worker to run none of those left.
 	closed  bool
 	dropped bool
+	// running is the delete whose run is under way, nil between runs, and ran closes when that run
+	// returns. Set together with the dropped check, so once dropped is set no other run starts and
+	// Close knows which one it has to wait for.
+	running *pendingDelete
+	ran     chan struct{}
 }
 
 const (
@@ -66,6 +73,10 @@ const (
 	deleteLockWait = 30 * time.Second
 	// deleteDrainLimit is how long the quit waits for the deletes still pending.
 	deleteDrainLimit = 10 * time.Second
+	// deleteRunSettle is how much longer the quit waits, past the drain limit, for a delete that is
+	// already running: it may have unlinked its files and not yet dropped its row, and the database
+	// closes once Close returns.
+	deleteRunSettle = 2 * time.Second
 )
 
 // errDeletesClosed refuses a delete asked for while the app quits.
@@ -131,6 +142,7 @@ func NewDeleteQueue(lock sync.Locker, hub *Hub, logger *slog.Logger) *DeleteQueu
 		log:        logger,
 		lockWait:   deleteLockWait,
 		drainLimit: deleteDrainLimit,
+		runSettle:  deleteRunSettle,
 		byKey:      make(map[deleteKey]*pendingDelete),
 	}
 }
@@ -226,10 +238,22 @@ func (q *DeleteQueue) runLocked(item *pendingDelete) (outcome string, err error)
 	}
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	// Close may have given up while this waited for the lock.
-	if q.isDropped() {
+	// Close may have given up while this waited for the lock. Checked under the same mutex that marks
+	// the run as under way, so no run starts once Close has dropped the rest.
+	q.mu.Lock()
+	if q.dropped {
+		q.mu.Unlock()
 		return "", errDeletesClosed
 	}
+	ran := make(chan struct{})
+	q.running, q.ran = item, ran
+	q.mu.Unlock()
+	defer func() {
+		q.mu.Lock()
+		q.running, q.ran = nil, nil
+		q.mu.Unlock()
+		close(ran)
+	}()
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("the delete panicked: %v", r)
@@ -300,7 +324,10 @@ func (q *DeleteQueue) Pending() PendingDeletes {
 
 // Close stops taking deletes and gives those still pending until the drain limit to run. Call it once
 // the storage passes have stopped, since they hold the lock the deletes wait for, and before the
-// database closes. Whatever is still pending then is logged and not run: those rows stay.
+// database closes. Whatever is still pending then is logged and not run: those rows stay. A delete
+// already running by then gets a little longer to finish, because it may have unlinked its files and
+// not yet dropped its row: closing the database under it would leave the row pointing at a file that
+// is gone. One still running after that is logged as such.
 func (q *DeleteQueue) Close() {
 	q.mu.Lock()
 	q.closed = true
@@ -319,11 +346,28 @@ func (q *DeleteQueue) Close() {
 	}
 	q.mu.Lock()
 	q.dropped = true
+	running, ran := q.running, q.ran
 	left := make([]string, 0, len(q.pending))
 	for _, item := range q.pending {
-		left = append(left, item.key.String())
+		if item != running {
+			left = append(left, item.key.String())
+		}
 	}
 	q.mu.Unlock()
-	q.log.Warn("bridge: quitting with deletes not done, those recordings and clips stay",
-		"deletes", strings.Join(left, ", "), "waited", q.drainLimit)
+	if len(left) > 0 {
+		q.log.Warn("bridge: quitting with deletes not done, those recordings and clips stay",
+			"deletes", strings.Join(left, ", "), "waited", q.drainLimit)
+	}
+	if running == nil {
+		return
+	}
+
+	settle := time.NewTimer(q.runSettle)
+	defer settle.Stop()
+	select {
+	case <-ran:
+	case <-settle.C:
+		q.log.Warn("bridge: quitting while a delete is still running: its files may be gone and its row "+
+			"left behind, pointing at them", "delete", running.key.String(), "waited", q.drainLimit+q.runSettle)
+	}
 }
