@@ -49,7 +49,8 @@ jobs:
       - name: staticcheck
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
 
-      # build/windows compiles a small NSIS probe to test how the installer reads its command line.
+      # build/windows compiles small NSIS probes to test the installer's own macros: how it reads its
+      # command line, how it finds and ends the running app, and which install folders it accepts.
       - name: Install NSIS
         shell: bash
         run: |
