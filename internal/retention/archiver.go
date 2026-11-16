@@ -479,14 +479,18 @@ func (a *Archiver) flush(path string) {
 // folders. An archive folder is one the user picked, a whole drive even, and other tools give their
 // in-flight files the same suffix, so a file goes only when it is exactly the copy this archiver
 // writes for one of the rows: "<prefix><name>.partial", where prefix is that row's "<id>-" or
-// "clip-<id>-" and that row's video is still name and still on disk, or the same in thumbs for its
+// "clip-<id>-" and that row's video is still name and still on disk, or is that copy finished on
+// another archive drive and still on disk (see partialCopies), or the same in thumbs for its
 // thumbnail. The pass holds the maintenance lock, so none of them is a copy still in flight, and the
 // file each one copies is still the row's and still there, so only a redundant copy goes. A file a
 // row points at is kept even so: boot recovery's thumbnail lookup matches by the id prefix alone, so
 // it can link a row to a partial thumbnail. So is one in a read-only folder. Only a run that ended
 // mid-copy leaves one, so each folder is cleared once per run; one that can't be read now (an
 // unplugged drive) is tried on a later pass. It runs ahead of the pass's budget sweep, which could
-// otherwise evict the very recording a leftover copies and leave nothing that names the copy.
+// otherwise evict the very recording a leftover copies and leave nothing that names the copy. A copy
+// whose row lost its file, or went, before its folder was first cleared in a run (the drive was
+// unplugged in the meantime) stays for good: with the row's file gone nothing shows the copy is
+// redundant, and with the row gone nothing shows it is this archiver's at all.
 func (a *Archiver) removeStalePartials(ctx context.Context, archives []location) error {
 	var pending []location
 	for _, archive := range archives {
@@ -509,7 +513,7 @@ func (a *Archiver) removeStalePartials(ctx context.Context, archives []location)
 	if err != nil {
 		return err
 	}
-	copies := newPartialCopies(matches, clips)
+	copies := newPartialCopies(matches, clips, archives)
 	current := a.settings.Get()
 	if a.partialsSwept == nil {
 		a.partialsSwept = map[string]bool{}
@@ -544,14 +548,32 @@ func (a *Archiver) removeStalePartials(ctx context.Context, archives []location)
 // partialCopies are the copies the archiver can have left unfinished for the current rows, by file
 // name: each row's video as "<prefix><name>.partial" in an archive folder and its thumbnail the same
 // in thumbs, each mapped to the file it copies, plus every path a row points at.
+//
+// A row the archiver has since moved to an archive folder points at "<prefix><name>" there, and so
+// names one more: the copy of the same file it began on another archive drive and never finished,
+// moving it here instead (that drive was unplugged when a later pass looked for room, say). That copy
+// is the row's own file name with the suffix, mapped to the row's file, the finished copy. Only a file
+// in an archive folder counts: one in the video folder whose name happens to start with its row's
+// prefix (match 2026's "2026-11-14 20-01-02.mp4", say) was never named by this archiver, nor is that
+// name with the suffix.
 type partialCopies struct {
 	videos     map[string]string
 	thumbs     map[string]string
 	referenced map[string]struct{}
+	// archiveDirs and archiveThumbDirs are the archive folders and their thumbs, normalized.
+	archiveDirs      map[string]struct{}
+	archiveThumbDirs map[string]struct{}
 }
 
-func newPartialCopies(matches []store.Match, clips []store.Clip) partialCopies {
-	p := partialCopies{videos: map[string]string{}, thumbs: map[string]string{}, referenced: map[string]struct{}{}}
+func newPartialCopies(matches []store.Match, clips []store.Clip, archives []location) partialCopies {
+	p := partialCopies{
+		videos: map[string]string{}, thumbs: map[string]string{}, referenced: map[string]struct{}{},
+		archiveDirs: map[string]struct{}{}, archiveThumbDirs: map[string]struct{}{},
+	}
+	for _, archive := range archives {
+		p.archiveDirs[settings.NormalizePath(archive.dir)] = struct{}{}
+		p.archiveThumbDirs[settings.NormalizePath(filepath.Join(archive.dir, "thumbs"))] = struct{}{}
+	}
 	for _, m := range matches {
 		p.add(movable{ownerID: m.ID}.fileNamePrefix(), m.VideoPath, m.ThumbPath)
 	}
@@ -562,16 +584,20 @@ func newPartialCopies(matches []store.Match, clips []store.Clip) partialCopies {
 }
 
 func (p partialCopies) add(prefix, videoPath, thumbPath string) {
-	p.put(p.videos, prefix, videoPath)
-	p.put(p.thumbs, prefix, thumbPath)
+	p.put(p.videos, p.archiveDirs, prefix, videoPath)
+	p.put(p.thumbs, p.archiveThumbDirs, prefix, thumbPath)
 }
 
-func (p partialCopies) put(copies map[string]string, prefix, stored string) {
+func (p partialCopies) put(copies map[string]string, archivedIn map[string]struct{}, prefix, stored string) {
 	if !parsablePath(stored) {
 		return // names no file this archiver could have copied
 	}
 	p.referenced[settings.NormalizePath(stored)] = struct{}{}
-	copies[prefix+filepath.Base(stored)+partialSuffix] = stored
+	name := filepath.Base(stored)
+	copies[prefix+name+partialSuffix] = stored
+	if _, archived := archivedIn[settings.NormalizePath(filepath.Dir(stored))]; archived && strings.HasPrefix(name, prefix) {
+		copies[name+partialSuffix] = stored
+	}
 }
 
 // isLeftover reports whether path is one of these copies: named for a row's video (or, in thumbs,
