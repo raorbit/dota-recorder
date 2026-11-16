@@ -462,6 +462,100 @@ func TestASavedFileHoldsOnlyKeysThatZeroOneXDeclares(t *testing.T) {
 	requireOnlyLegacyKeysInFile(t, filepath.Join(dir, fileName))
 }
 
+// capturedLog is a logger whose output the test reads back.
+func capturedLog() (*slog.Logger, *strings.Builder) {
+	var out strings.Builder
+	return slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{Level: slog.LevelWarn})), &out
+}
+
+// 0.1.x reads keys exactly. A hand edit can leave "retentionCapGB" beside the real "retentionCapGb",
+// and encoding/json, which matches keys ignoring case, took whichever came last, or refused the whole
+// file when that one held another type.
+func TestAKeyThatOnlyDiffersFromASettingInCaseIsIgnored(t *testing.T) {
+	cases := map[string]struct{ content, setting string }{
+		"a number after the real key": {`{"retentionCapGb": 400, "retentionCapGB": 40, "gsiAuthToken": "tok-1"}`, "retentionCapGb"},
+		"a quoted one after it":       {`{"retentionCapGb": 400, "retentionCapGB": "40", "gsiAuthToken": "tok-1"}`, "retentionCapGb"},
+		"one before it":               {`{"RETENTIONCAPGB": 2000, "retentionCapGb": 400, "gsiAuthToken": "tok-1"}`, "retentionCapGb"},
+		// Go folds the long s onto s, as Java's equalsIgnoreCase does.
+		"a long s": {`{"retentionCapGb": 400, "gsiAuthToken": "tok-1", "gſiAuthToken": "tok-2000"}`, "gsiAuthToken"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeSettings(t, dir, c.content)
+			logger, logged := capturedLog()
+
+			store, err := Load(dir, testVideoDir, logger)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := store.Get(); got.RetentionCapGB != 400 || got.GSIAuthToken != "tok-1" {
+				t.Fatalf("cap = %d GB and token %q, want 0.1.x's 400 and the token", got.RetentionCapGB, got.GSIAuthToken)
+			}
+			if !strings.Contains(logged.String(), "level=WARN") || !strings.Contains(logged.String(), "setting="+c.setting) {
+				t.Errorf("the ignored key wasn't logged: %s", logged)
+			}
+			for _, value := range []string{"40", "2000", "tok-"} {
+				if strings.Contains(logged.String(), value) {
+					t.Errorf("the log holds the value %s: %s", value, logged)
+				}
+			}
+
+			update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+			var saved map[string]json.RawMessage
+			if err := json.Unmarshal([]byte(read(t, filepath.Join(dir, fileName))), &saved); err != nil {
+				t.Fatal(err)
+			}
+			if string(saved["retentionCapGb"]) != "400" || len(saved) != len(legacyKeys["settings"]) {
+				t.Errorf("saved = %v, want the declared keys alone, the cap at 400", saved)
+			}
+		})
+	}
+}
+
+// A value of the wrong type used to cost the whole file: the app ran on its defaults, a 50 GB cap and
+// no archive drives, account or token, and its next save wrote them over the file.
+func TestAValueOfTheWrongTypeKeepsItsDefaultAndLeavesTheRestOfTheFile(t *testing.T) {
+	dir := t.TempDir()
+	writeSettings(t, dir, `{
+		"fps": "sixty",
+		"audioSources": {"id": "not a list"},
+		"retentionCapGb": " 400 ",
+		"accountId": "96828122",
+		"storageLocations": [{"id": "a", "path": "D:\\archive", "capGb": 500}],
+		"gsiAuthToken": "tok-1",
+		"autoClipOnRampage": "40"
+	}`)
+	logger, logged := capturedLog()
+
+	store, err := Load(dir, testVideoDir, logger)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := store.Get()
+	if got.FPS != 30 || got.AutoClipOnRampage || len(got.AudioSources) != 3 {
+		t.Errorf("fps %d, auto clip %v and %d audio sources, want the defaults for what didn't fit", got.FPS,
+			got.AutoClipOnRampage, len(got.AudioSources))
+	}
+	// 0.1.x reads a whole number in quotes as the number.
+	if got.RetentionCapGB != 400 || got.AccountID == nil || *got.AccountID != 96828122 {
+		t.Errorf("cap %d GB and account %v, want the quoted numbers read as 0.1.x reads them", got.RetentionCapGB, got.AccountID)
+	}
+	if len(got.StorageLocations) != 1 || got.StorageLocations[0].CapGB != 500 || got.GSIAuthToken != "tok-1" {
+		t.Errorf("archive drives %v and token %q, want the file's", got.StorageLocations, got.GSIAuthToken)
+	}
+	for _, key := range []string{"key=fps", "key=audioSources", "key=autoClipOnRampage"} {
+		if !strings.Contains(logged.String(), key) {
+			t.Errorf("%s wasn't logged: %s", key, logged)
+		}
+	}
+	if strings.Contains(logged.String(), "sixty") || strings.Contains(logged.String(), "key=retentionCapGb") {
+		t.Errorf("the log holds a value, or a key that was read: %s", logged)
+	}
+}
+
 func TestCapBytesSaturatesInsteadOfWrapping(t *testing.T) {
 	const gib = int64(1024 * 1024 * 1024)
 	cases := map[int]int64{
