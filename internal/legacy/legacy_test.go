@@ -259,6 +259,58 @@ func TestImportCopiesTheUsersChoicesAndNothingThatBelongsToEachApp(t *testing.T)
 	}
 }
 
+// 0.1.x reads its keys exactly, so the import must too: a hand-added "retentionCapGB" is a key 0.1.x
+// never read, and taken here it would have this app sweep to a cap 0.1.x never had. A value of the
+// wrong type costs only its own setting, not the import.
+func TestImportReadsThe01xSettingsAs01xReadsThem(t *testing.T) {
+	old := newOldInstall(t)
+	opts := old.options(t)
+	content, err := os.ReadFile(filepath.Join(old.dataDir, settingsFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(content, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["retentionCapGB"] = "40"
+	fields["clipPaddingSeconds"] = "twelve"
+	old.writeSettings(t, fields)
+
+	if _, err := Import(ctx, opts); err != nil {
+		t.Fatal(err)
+	}
+
+	got := loadImportedSettings(t, opts)
+	if got.RetentionCapGB != 80 || got.Resolution != "2560x1440" || got.AccountID == nil {
+		t.Errorf("cap %d GB, resolution %q, account %v, want 0.1.x's 80 and the rest of its file", got.RetentionCapGB,
+			got.Resolution, got.AccountID)
+	}
+	if got.ClipPaddingSeconds != 8 {
+		t.Errorf("clip padding = %d, want this app's default for a value 0.1.x couldn't read either", got.ClipPaddingSeconds)
+	}
+}
+
+// The merge-back reads which folders are this app's from its settings, as the app reads them. A key
+// that only differs from "videoDir" in case would otherwise send it to a folder the app never used,
+// and every recording it made would be left out of 0.1.x's library.
+func TestTheMergeBackReadsThisAppsSettingsAsTheAppReadsThem(t *testing.T) {
+	dir := t.TempDir()
+	content := `{"videoDir": "D:\\Dota2RecGo", "VideoDir": "E:\\Elsewhere", "storageLocations": "not a list"}`
+	if err := os.WriteFile(filepath.Join(dir, settingsFileName), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	own, err := readOwnSettings(dir, `C:\default`, quietLog())
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if own.VideoDir != `D:\Dota2RecGo` || len(own.StorageLocations) != 0 {
+		t.Errorf("video folder %q, archives %v, want the one the app records into", own.VideoDir, own.StorageLocations)
+	}
+}
+
 func TestThe01xFoldersBecomeReadOnly(t *testing.T) {
 	old := newOldInstall(t)
 	opts := old.options(t)

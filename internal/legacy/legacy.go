@@ -11,7 +11,6 @@ package legacy
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -108,7 +107,7 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	source := filepath.Join(opts.LegacyDataDir, opts.DatabaseName)
 	target := filepath.Join(opts.DataDir, opts.DatabaseName)
 
-	old, err := readLegacySettings(opts.LegacyDataDir)
+	old, err := readLegacySettings(opts.LegacyDataDir, opts.Logger)
 	if err != nil {
 		return Result{}, err
 	}
@@ -181,17 +180,19 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 }
 
 // readLegacySettings parses 0.1.x's settings.json. It is read as a plain file: loading it the way
-// the app loads its own would repair and rewrite it.
-func readLegacySettings(dir string) (*settings.Settings, error) {
+// the app loads its own would repair and rewrite it. It is decoded the way the app decodes its own,
+// keys matched exactly as 0.1.x matches them, so a key that only differs from a setting in case
+// can't bring this app a value 0.1.x never used.
+func readLegacySettings(dir string, logger *slog.Logger) (*settings.Settings, error) {
 	content, err := os.ReadFile(filepath.Join(dir, settingsFileName))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s has no %s", ErrNoLegacyLibrary, dir, settingsFileName)
 	}
-	var old settings.Settings
-	if err := json.Unmarshal(content, &old); err != nil {
+	old, err := settings.Decode(content, logger.With("file", "0.1.x settings.json"))
+	if err != nil {
 		return nil, fmt.Errorf("read the 0.1.x settings: %w", err)
 	}
-	return &old, nil
+	return old, nil
 }
 
 // readOnlyDirs lists every folder 0.1.x keeps or kept recordings in. It refuses when this app records
