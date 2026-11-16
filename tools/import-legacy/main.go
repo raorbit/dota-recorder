@@ -292,6 +292,9 @@ func runUndoMergeBack(source, dataDir, databaseName, videoDir string) error {
 			"they are, and 0.1.x's next start adopts those in its video folder as bare recordings, without "+
 			"markers or stars.\n", count(result.RecordedSince, "match", "matches"), plural(result.RecordedSince, "is", "are"))
 	}
+	fmt.Printf("The undo doesn't run 0.1.x's one-time release of the recordings it adopted before its adoption "+
+		"floors again, and %s stays. The library it put back is the one the merge-back found, which that "+
+		"release had already run on: the merge-back waits for it.\n", legacy.ReleaseMarkerName)
 	return nil
 }
 

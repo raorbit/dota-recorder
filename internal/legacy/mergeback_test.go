@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/raorbit/dota-recorder-go/internal/settings"
@@ -117,7 +118,18 @@ func newSoaked(t *testing.T) *soaked {
 	old.insertMatch(t, legacy, filepath.Join(old.videoDir, "four.mp4"), "npc_dota_hero_mirana")
 	id(legacy.UpdateVideoPath(ctx, old.matchID, filepath.Join(old.archiveDir, "1-one.mp4"), ""))
 	legacy.Close()
+	released(t, old.dataDir)
 	return s
+}
+
+// released leaves the marker a 0.1.x with the adoption floors writes once it has released the
+// recordings it adopted before them, in the shape it writes it.
+func released(t *testing.T, dataDir string) {
+	t.Helper()
+	content := []byte(`{"version":1,"releasedAtMs":1763000000000,"rows":0}`)
+	if err := os.WriteFile(filepath.Join(dataDir, ReleaseMarkerName), content, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func (s *soaked) mergeOptions() MergeOptions {
@@ -541,6 +553,35 @@ func TestMergeBackRefusesA01xSettingsFileThat01xCantRead(t *testing.T) {
 	}
 }
 
+// 0.1.x releases, once, the unstarred recordings it adopted before its adoption floors existed. Run
+// on the merged library, the release would take this app's own unstarred adoptions with them, from a
+// folder 0.1.x never scans again, so the merge waits until it has run on 0.1.x's library alone.
+func TestMergeBackWaitsFor01xsOneTimeReleaseOfItsOldAdoptions(t *testing.T) {
+	s := newSoaked(t)
+	marker := filepath.Join(s.old.dataDir, ReleaseMarkerName)
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	before := folderState(t, s.old.dataDir)
+
+	_, err := MergeBack(ctx, s.mergeOptions())
+
+	if !errors.Is(err, ErrReleasePending) {
+		t.Fatalf("err = %v, want ErrReleasePending", err)
+	}
+	if !strings.Contains(err.Error(), "#111") || !strings.Contains(err.Error(), "start it once") {
+		t.Errorf("the refusal doesn't say which 0.1.x to start: %v", err)
+	}
+	if after := folderState(t, s.old.dataDir); !reflect.DeepEqual(after, before) {
+		t.Fatal("a refused merge changed the 0.1.x folder")
+	}
+
+	released(t, s.old.dataDir)
+	if result, err := MergeBack(ctx, s.mergeOptions()); err != nil || result.Matches != 3 {
+		t.Fatalf("once 0.1.x has released them: result %+v, err %v", result, err)
+	}
+}
+
 // An older 0.1.x would be handed a database it doesn't know, and a newer schema has columns this
 // merge wouldn't copy.
 func TestMergeBackRefusesADatabaseAtAnotherSchemaVersion(t *testing.T) {
@@ -560,6 +601,7 @@ func TestAMergeBackWithNothingToBringBackChangesNothing(t *testing.T) {
 	if _, err := Import(ctx, opts); err != nil {
 		t.Fatal(err)
 	}
+	released(t, old.dataDir)
 	before := folderState(t, old.dataDir)
 
 	result, err := MergeBack(ctx, MergeOptions{LegacyDataDir: old.dataDir, DataDir: opts.DataDir,
