@@ -617,6 +617,87 @@ func TestDoesNotRelinkWhenTheRowHasNoRecordedBasenameToAttribute(t *testing.T) {
 	}
 }
 
+// recordingOf is size bytes with no zero among them.
+func recordingOf(size int) []byte {
+	content := make([]byte, size)
+	for i := range content {
+		content[i] = byte(i%251 + 1)
+	}
+	return content
+}
+
+// cutShortAt is content with zeros from at on, as a copy CopyFileEx had sized and not finished reads.
+func cutShortAt(content []byte, at int) []byte {
+	cut := make([]byte, len(content))
+	copy(cut, content[:at])
+	return cut
+}
+
+func writeBytesModifiedAt(t *testing.T, path string, content []byte, ms int64) string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, content, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return modifiedAt(t, path, ms)
+}
+
+// The recording's drive isn't back at this boot, and the archive holds an older archiver's copy of it
+// cut short: the row's name and size, but a zeroed tail, so it isn't the recording. The match keeps
+// its path for the boot its drive is back on, the clip too, and the copies stay.
+func TestACopyCutShortIsNeverRelinkedToTheRowThatLostItsVideo(t *testing.T) {
+	f := newFixture(t)
+	f.videoDir()
+	archive := f.chooseArchive("hdd")
+	f.seedAdoptionFloor(archive, time.Now().UnixMilli())
+	recording := recordingOf(256 * 1024)
+	usb := filepath.Join(f.dir, "usb")
+	videoPath := filepath.Join(usb, "2026-10-01 20-00-00.mp4")
+	id := f.insertMatch(videoPath, "", int64Ptr(int64(len(recording))))
+	cut := writeBytesModifiedAt(t, filepath.Join(archive, fmt.Sprintf("%d-2026-10-01 20-00-00.mp4", id)),
+		cutShortAt(recording, 100*1024), longAgo())
+	clipPath := filepath.Join(usb, "clips", fmt.Sprintf("%d-clip-1.mp4", id))
+	clipID := f.insertClip(id, clipPath, int64Ptr(int64(len(recording))))
+	clipCut := writeBytesModifiedAt(t, filepath.Join(archive, fmt.Sprintf("clip-%d-%d-clip-1.mp4", clipID, id)),
+		make([]byte, len(recording)), longAgo())
+
+	f.newRecovery().Run(ctx)
+
+	if got := f.match(id).VideoPath; got != videoPath {
+		t.Fatalf("video path = %q, want %q kept", got, videoPath)
+	}
+	if got := f.clip(clipID).VideoPath; got != clipPath {
+		t.Fatalf("clip path = %q, want %q kept", got, clipPath)
+	}
+	if rows := f.matches(); len(rows) != 1 {
+		t.Fatalf("rows = %d", len(rows))
+	}
+	wantUntouched(t, cut, clipCut)
+}
+
+// A recording an OS crash cut short, so it ends in zeros, renamed onto an archive on the same drive
+// just before the app died, so its row was never repointed. Its folder is there without it, so no
+// file of its own can come back: the row is re-linked to it rather than losing its video.
+func TestARecordingThatEndsInZerosIsRelinkedOnceItsFolderShowsItsFileIsGone(t *testing.T) {
+	f := newFixture(t)
+	videoDir := f.videoDir()
+	archive := f.configureArchive("hdd")
+	crashed := cutShortAt(recordingOf(256*1024), 180*1024)
+	id := f.insertMatch(filepath.Join(videoDir, "2026-10-04 20-00-00.mp4"), "", int64Ptr(int64(len(crashed))))
+	moved := writeBytesModifiedAt(t, filepath.Join(archive, fmt.Sprintf("%d-2026-10-04 20-00-00.mp4", id)), crashed, longAgo())
+
+	f.newRecovery().Run(ctx)
+
+	if got := f.match(id).VideoPath; got != moved {
+		t.Fatalf("video path = %q, want %q", got, moved)
+	}
+	if rows := f.matches(); len(rows) != 1 {
+		t.Fatalf("rows = %d", len(rows))
+	}
+}
+
 func TestDropsARedundantArchiveLeftoverWhenTheRowIsAlreadyIntact(t *testing.T) {
 	f := newFixture(t)
 	videoDir := f.videoDir()
