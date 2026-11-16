@@ -40,7 +40,7 @@ func run() int {
 	logger, wailsLogger, logFile := logging.New(logDir)
 	defer logFile.Close()
 
-	if err := serve(logger, wailsLogger); err != nil {
+	if err := serve(logger, wailsLogger, logDir); err != nil {
 		logger.Error("dotarec: exiting", "err", err)
 		// On a hidden launch too: that is the one nobody would otherwise notice.
 		showStartupFailure(err, logDir)
@@ -49,7 +49,7 @@ func run() int {
 	return 0
 }
 
-func serve(logger, wailsLogger *slog.Logger) error {
+func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 	logger.Info("dotarec: starting", "version", appinfo.Version, "pid", os.Getpid())
 
 	webviewData, err := appinfo.WebviewDataDir()
@@ -100,6 +100,9 @@ func serve(logger, wailsLogger *slog.Logger) error {
 		OnShutdown:     shutdown,
 		Status:         status,
 		Prefs:          prefs,
+		// Wails ends the process right after a failure it can't go on from, with no shutdown of its
+		// own. The shell has run the one above by then.
+		OnFatal: func(err error) { showFatalFailure(err, logDir) },
 	})
 	// After an unattended update the new version comes back the way the old one was: in the tray.
 	// Read only now, so a second launch that exits inside shell.New can't use the marker up.

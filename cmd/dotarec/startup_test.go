@@ -83,3 +83,16 @@ func TestAnUnknownFailureStillReachesTheStartupDialog(t *testing.T) {
 		t.Errorf("the dialog points at a log folder it doesn't have:\n%s", message)
 	}
 }
+
+// The app mostly sits in the tray, so when Wails ends it the dialog is the only sign it has gone.
+func TestAFailureWhileRunningSaysTheAppClosedAndStoppedRecording(t *testing.T) {
+	message := fatalFailureMessage(errors.New("WebView2 couldn't start for the window: 0x80070005"), testLogDir)
+	for _, want := range []string{"closed", "isn't recording", "Start it again", "0x80070005", testLogDir} {
+		if !strings.Contains(message, want) {
+			t.Errorf("the dialog doesn't say %q:\n%s", want, message)
+		}
+	}
+	if strings.Contains(message, "couldn't start, so") {
+		t.Errorf("the dialog says the app didn't start, when it ran and then closed:\n%s", message)
+	}
+}

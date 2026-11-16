@@ -144,8 +144,9 @@ func TestTheTrayHintIsDroppedWhenTheAppQuitsJustAfterTheWindowCloses(t *testing.
 // still pass with its line in the options gone.
 func TestWailsIsGivenTheShellsHandlers(t *testing.T) {
 	shutDown := false
-	s := &Shell{log: slog.New(slog.DiscardHandler), done: make(chan struct{})}
-	options := s.appOptions(Config{Assets: fstest.MapFS{}, OnShutdown: func() { shutDown = true }})
+	cfg := Config{Assets: fstest.MapFS{}, Logger: slog.New(slog.DiscardHandler), OnShutdown: func() { shutDown = true }}
+	s := newShell(cfg)
+	options := s.appOptions(cfg)
 
 	intercept := options.Windows.WndProcInterceptor
 	if intercept == nil {
@@ -159,6 +160,9 @@ func TestWailsIsGivenTheShellsHandlers(t *testing.T) {
 	}
 	if options.SingleInstance == nil || options.SingleInstance.OnSecondInstanceLaunch == nil {
 		t.Error("a second launch would start a second app")
+	}
+	if options.ErrorHandler == nil || options.PanicHandler == nil {
+		t.Error("Wails' fatal errors and panics would end the process without the shutdown")
 	}
 	options.OnShutdown()
 	if !shutDown || !s.quitting.Load() {
