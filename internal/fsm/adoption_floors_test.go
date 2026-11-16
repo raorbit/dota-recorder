@@ -224,6 +224,71 @@ func TestAnUnpluggedArchiveKeepsItsFloor(t *testing.T) {
 	}
 }
 
+// The first boot after the folders are chosen runs on a clock years behind (a reset CMOS battery,
+// before time sync). A first floor at that clock would sit before every file the folders hold, and
+// from the next boot on, once the clock is right, all of them would pass. Kept after the newest file
+// each folder holds, the floor admits none of them, and stays where it is once the clock is right.
+func TestAFirstFloorIsKeptAfterTheFilesItsFolderHolds(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	archive := f.chooseArchive("hdd")
+	yesterday := time.Now().Add(-24 * time.Hour).UnixMilli()
+	personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-15 18-30-12.mkv"), "the user's own"), yesterday)
+	older := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 18-30-12.mp4"), "the user's own"), yesterday-60_000)
+	foreign := modifiedAt(t, writeFile(t, filepath.Join(videos, "holiday.mp4"), "not a recorder name"), yesterday+60_000)
+	archived := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-15 19-00-00.mp4"), "the user's own"), yesterday+30_000)
+
+	f.newRecoveryAt(longAgo).Run(ctx)
+
+	if floor, ok := f.storedFloor(videos); !ok || floor != yesterday+1 {
+		t.Errorf("video floor = %d, %v, want %d: just after the newest recorder-named file", floor, ok, yesterday+1)
+	}
+	if floor, ok := f.storedFloor(archive); !ok || floor != yesterday+30_001 {
+		t.Errorf("archive floor = %d, %v, want %d", floor, ok, yesterday+30_001)
+	}
+
+	f.newRecovery().Run(ctx) // the clock is right again
+
+	f.wantNoRows()
+	wantUntouched(t, personal, older, foreign, archived)
+	if floor, ok := f.storedFloor(videos); !ok || floor != yesterday+1 {
+		t.Errorf("video floor = %d, %v, want %d kept", floor, ok, yesterday+1)
+	}
+}
+
+// An archive drive that isn't plugged in when it's first a root can't show what it holds, so it gets
+// no floor until a boot that can read it, and that floor then starts after what it holds.
+func TestARootThatCannotBeReadGetsItsFirstFloorOnABootThatCan(t *testing.T) {
+	f := newFixture(t)
+	videos := f.videoDir()
+	archive := f.chooseArchive("usb")
+	if err := os.RemoveAll(archive); err != nil {
+		t.Fatal(err)
+	}
+	first := time.Now().Add(-time.Hour).UnixMilli()
+
+	f.newRecoveryAt(func() int64 { return first }).Run(ctx)
+
+	if floor, ok := f.storedFloor(archive); ok {
+		t.Fatalf("the unplugged archive got the floor %d", floor)
+	}
+	if floor, ok := f.storedFloor(videos); !ok || floor != 0 {
+		t.Fatalf("video floor = %d, %v, want 0 kept", floor, ok)
+	}
+	// Used on another PC meanwhile, whose OBS saved there with its default names.
+	elsewhere := modifiedAt(t, writeFile(t, filepath.Join(archive, "2026-11-16 09-00-00.mp4"), "the user's own"),
+		time.Now().Add(-30*time.Minute).UnixMilli())
+	before := time.Now().UnixMilli()
+
+	f.newRecovery().Run(ctx)
+
+	f.wantNoRows()
+	wantUntouched(t, elsewhere)
+	if floor, ok := f.storedFloor(archive); !ok || floor < before {
+		t.Fatalf("archive floor = %d, %v, want one from the boot that read it (>= %d)", floor, ok, before)
+	}
+}
+
 // The link reads only the video folder, so it must not take the other roots' floors with it. Only
 // the scan that reads every root drops the floor of a folder that isn't one.
 func TestOnlyTheFullScanDropsFloors(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,19 +17,24 @@ import (
 // where the user's own OBS saves (Videos, say) is full of names that pass. An adopted file becomes a
 // match row, and retention then deletes it (no recycle bin) or moves it to an archive drive. So each
 // root also has an adoption floor, the time from which its files may be adopted: a root gets one the
-// first time a scan reads it, and nothing modified before it is ever adopted or linked. A boot scan
-// that no longer reads a folder drops its floor, so a folder chosen again, or an archive drive added
-// back, starts from a new floor: what it gained while it wasn't ours is never adopted. A drive that is
-// configured but unplugged is still a root and keeps its floor. Only a boot sees the roots, so a folder
-// left and chosen again within one run keeps its old floor.
+// first time a scan reads it, and nothing modified before it is ever adopted or linked. That first
+// floor is the scan's start, or just after the newest recorder-named file the folder already holds
+// when that is later: a scan on a clock far behind (a reset CMOS clock before time sync, say) would
+// otherwise set a floor from before the folder's own history, and once the clock is right every file
+// in it would pass. A folder the scan can't read (an unplugged drive) gets no floor until a boot that
+// can read it, since what it holds can't be checked. A boot scan that no longer reads a folder drops
+// its floor, so a folder chosen again, or an archive drive added back, starts from a new floor: what
+// it gained while it wasn't ours is never adopted. A drive that is configured but unplugged is still
+// a root and keeps its floor. Only a boot sees the roots, so a folder left and chosen again within
+// one run keeps its old floor.
 //
 // The cost is lopsided on purpose. An orphan the floor turns away only stays on disk, where the user
 // can still find it; adopting the user's file hands it to deletion. So an upgraded install never
 // adopts what predates the upgrade, a newly chosen folder never adopts what it already held, and when
-// the floors can't be read they start again from now. A floor is set at the first boot scan after a
-// folder is chosen, not when it's chosen, so a crash orphan written there before that boot stays on
-// disk too. What's left: a personal OBS recording made into the same folder after its floor, with
-// OBS's default name, is still adopted.
+// the floors can't be read they start again from now (or from what each folder holds). A floor is
+// set at the first boot scan after a folder is chosen, not when it's chosen, so a crash orphan
+// written there before that boot stays on disk too. What's left: a personal OBS recording made into
+// the same folder after its floor, with OBS's default name, is still adopted.
 //
 // One exception, for linking alone. When the video folder gets its first floor in a boot that
 // recovers an unfinished recording with no journaled path (the upgrade boot after a crash mid-match,
@@ -112,10 +118,11 @@ func (r *Recovery) linkFloor(videoDir string, stored adoptionFloor) adoptionFloo
 	return adoptionFloor{fromMs: r.journalFromMs, set: true}
 }
 
-// adoptionFloors gives every root that has no floor one, at now, and makes that durable before
-// returning, so no file is adopted against a floor a crash could lose. The roots it floors are
-// remembered for linkFloor. everyRoot says these are all the folders the scans read, so the floor of
-// any other folder is dropped; a scan of part of them, as the link is, must leave the others alone.
+// adoptionFloors gives every root that has no floor and can be read one (firstFloor), and makes that
+// durable before returning, so no file is adopted against a floor a crash could lose. A root it can't
+// read keeps the floor it has, or gets none yet. The roots it floors are remembered for linkFloor.
+// everyRoot says these are all the folders the scans read, so the floor of any other folder is
+// dropped; a scan of part of them, as the link is, must leave the others alone.
 func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot bool) adoptionFloors {
 	startMs := r.now()
 	roots := append([]string{videoDir}, archives...)
@@ -141,10 +148,16 @@ func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot 
 		if _, ok := floors[key]; ok {
 			continue
 		}
-		floors[key] = startMs
+		held, err := recorderFiles(root)
+		if err != nil {
+			r.log.Info("fsm: can't read this folder now, it gets its orphan adoption floor on a boot that can", "dir", root, "err", err)
+			continue
+		}
+		from := firstFloor(startMs, held)
+		floors[key] = from
 		floored = append(floored, key)
 		changed = true
-		r.log.Info("fsm: only recordings written to this folder from its floor on can be adopted as orphans", "dir", root, "floor_ms", startMs)
+		r.log.Info("fsm: only recordings written to this folder from its floor on can be adopted as orphans", "dir", root, "floor_ms", from)
 	}
 	if everyRoot {
 		for key := range floors {
@@ -170,6 +183,48 @@ func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot 
 		}
 	}
 	return adoptionFloors{floors: floors}
+}
+
+// recorderFile is a recorder-named recording directly in a root, with its modification time.
+type recorderFile struct {
+	path       string
+	modifiedMs int64
+}
+
+// recorderFiles lists the regular files directly in dir that this recorder could have written, the
+// ones a new root's first floor is kept after. An error means dir can't be read now.
+func recorderFiles(dir string) ([]recorderFile, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var files []recorderFile
+	for _, entry := range entries {
+		if !isRecordingFile(entry.Name()) || !hasRecorderProvenance(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		files = append(files, recorderFile{path: path, modifiedMs: info.ModTime().UnixMilli()})
+	}
+	return files, nil
+}
+
+// firstFloor is a root's first floor: the scan's start, or 1 ms after the newest of held when that is
+// later, so nothing the root already held passes even when this scan's clock is far behind theirs.
+// 0.1.x takes the same floor from the same files.
+func firstFloor(startMs int64, held []recorderFile) int64 {
+	from := startMs
+	for _, file := range held {
+		if file.modifiedMs == math.MaxInt64 {
+			return math.MaxInt64
+		}
+		from = max(from, file.modifiedMs+1)
+	}
+	return from
 }
 
 // readAdoptionFloors returns no floors for a missing file, and an error for one that doesn't hold
