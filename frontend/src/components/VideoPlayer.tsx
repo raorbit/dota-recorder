@@ -22,6 +22,7 @@ import {
   libraryEventRemovesVideo,
   releaseVideo,
 } from '../lib/video-availability';
+import { deletingRows } from '../lib/library-delete';
 import { useLibraryStore } from '../store/library';
 import { PopupMenu } from './PopupMenu';
 import './video-player.css';
@@ -172,10 +173,14 @@ export function VideoPlayer({
   // Refresh the library list/counts after a clip star toggle so the "Clips" bucket shows it at once
   // (the local reload doesn't wait for any frame).
   const reloadLibrary = useLibraryStore((s) => s.load);
-  // A strip clip delete goes through the library store, like the Clips bucket's: the store reports a
-  // failure in the banner, and drops the clip from the Clips bucket and its badge when the delete
-  // lands.
+  // A strip clip delete goes through the library store, like the Clips bucket's: one pending state for
+  // both views (a clip being deleted, or queued in the core, shows "Deleting…" in each, and neither
+  // offers a second delete), the store reports a failure in the banner, and it drops the clip from
+  // the Clips bucket and its badge when the delete lands.
   const deleteClip = useLibraryStore((s) => s.deleteClip);
+  const deletingClipIds = useLibraryStore((s) => s.deletingClipIds);
+  const queuedClipIds = useLibraryStore((s) => s.queuedClipIds);
+  const deletingClips = deletingRows(deletingClipIds, queuedClipIds);
 
   const matchId = match?.id ?? null;
 
@@ -994,12 +999,16 @@ export function VideoPlayer({
           )}
           {clips.map((clip) => {
             const pct = clipProgress[clip.id];
+            const deleting = deletingClips.has(clip.id);
             return (
               <div
                 className="vp-clip-item"
                 key={clip.id}
                 data-status={clip.status}
                 data-active={activeClipId === clip.id}
+                // Its delete is in flight, or queued in the core behind its maintenance lock.
+                data-deleting={deleting ? 'true' : undefined}
+                aria-busy={deleting || undefined}
                 // Focusable so a keyboard user can reach the row's context menu (the ONLY delete
                 // path in the player) without a mouse; ContextMenu / Shift+F10 mirror MatchTable's
                 // rows. The label names the clip for screen readers since the row itself has focus.
@@ -1044,6 +1053,7 @@ export function VideoPlayer({
                   ▶
                 </span>
                 <span className="vp-clip-label">{clipLabel(clip)}</span>
+                {deleting && <span className="vp-clip-deleting">Deleting…</span>}
                 <span className="vp-clip-dur">{clipDuration(clip)}</span>
                 <span className="vp-clip-status" data-status={clip.status}>
                   {clip.status === 'ready' && '●'}
@@ -1083,22 +1093,35 @@ export function VideoPlayer({
           onClose={closeClipMenu}
           ariaLabel={`Actions for clip ${clipLabel(clipMenu.clip)}`}
         >
-          <button
-            type="button"
-            className="ctx-item ctx-item-danger"
-            role="menuitem"
-            onClick={() => {
-              if (clipMenuDeleteArmed) {
-                // The store reports a failure (the banner; the strip row stays for a retry).
-                void onDeleteClip(clipMenu.clip);
-                closeClipMenu();
-              } else {
-                setClipMenuDeleteArmed(true);
-              }
-            }}
-          >
-            {clipMenuDeleteArmed ? 'Click to confirm delete' : 'Delete clip'}
-          </button>
+          {deletingClips.has(clipMenu.clip.id) ? (
+            // Already being deleted: no second delete (the core would only answer that it has it).
+            <div
+              className="ctx-item"
+              role="menuitem"
+              aria-disabled="true"
+              data-disabled="true"
+              tabIndex={-1}
+            >
+              Deleting…
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="ctx-item ctx-item-danger"
+              role="menuitem"
+              onClick={() => {
+                if (clipMenuDeleteArmed) {
+                  // The store reports a failure (the banner; the strip row stays for a retry).
+                  void onDeleteClip(clipMenu.clip);
+                  closeClipMenu();
+                } else {
+                  setClipMenuDeleteArmed(true);
+                }
+              }}
+            >
+              {clipMenuDeleteArmed ? 'Click to confirm delete' : 'Delete clip'}
+            </button>
+          )}
         </PopupMenu>
       )}
     </div>

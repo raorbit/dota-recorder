@@ -7,6 +7,7 @@ import {
   applyRecordingsOutcome,
   applyClipDeleted,
   applyClipsDeleted,
+  deletableIds,
   deletingRows,
   idsListed,
   matchDeleteDone,
@@ -185,6 +186,16 @@ describe('deletingRows', () => {
     const queued = new Set([2]);
     expect(deletingRows(inFlight, new Set())).toBe(inFlight);
     expect(deletingRows(new Set(), queued)).toBe(queued);
+  });
+});
+
+describe('deletableIds', () => {
+  it('leaves out the rows already being deleted, keeping the menu order', () => {
+    expect(deletableIds([3, 1, 2], new Set([1]))).toEqual([3, 2]);
+  });
+
+  it('leaves nothing when every row is being deleted already', () => {
+    expect(deletableIds([1, 2], new Set([1, 2, 5]))).toEqual([]);
   });
 });
 
