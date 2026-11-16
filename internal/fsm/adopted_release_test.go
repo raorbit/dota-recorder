@@ -562,10 +562,11 @@ func TestWithoutADataFolderNothingIsReleased(t *testing.T) {
 }
 
 // A recording that crashed with no path is still journaled once the journal is replayed (its recovery
-// failed): the boot that recovers it may reach back before the video folder's floor for its file, and a
-// released file would then be there for the taking. So the release waits for that boot. A recording
-// opened since this boot began is a live one, and no reason to wait.
-func TestTheReleaseWaitsWhileACrashedRecordingIsStillJournaled(t *testing.T) {
+// failed), and the video folder has no floor yet: the boot that recovers it reaches back before the
+// floor that boot gives the folder, and a released file would then be there for the taking. So the
+// release waits for that boot. A recording opened since this boot began is a live one, and no reason
+// to wait.
+func TestTheReleaseWaitsWhileACrashedRecordingIsStillJournaledForAVideoFolderWithNoFloor(t *testing.T) {
 	f := newFixture(t)
 	videos := f.chooseVideoDir("Videos")
 	row := f.adoptedBeforeTheFloors(
@@ -594,6 +595,31 @@ func TestTheReleaseWaitsWhileACrashedRecordingIsStillJournaled(t *testing.T) {
 	recovery.ReconcileFolders(ctx)
 
 	f.wantReleased(row)
+	if got := f.releasedRows(); got != 1 {
+		t.Errorf("released rows = %d, want 1", got)
+	}
+}
+
+// With a stored floor the video folder's next link is held to it, and a released file sits below it, so
+// a crashed recording still journaled is no reason to wait: the release runs, and the sweeper and the
+// archiver never get to the rows it releases.
+func TestAStoredVideoFloorLetsTheReleaseRunBesideACrashedRecordingStillJournaled(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	floor := time.Now().Add(-time.Hour).UnixMilli()
+	f.seedAdoptionFloor(videos, floor)
+	personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo())
+	row := f.adoptedBeforeTheFloors(personal, floor-60_000)
+	f.crashedHalfAnHourAgo("")
+	f.failWrites("matches")
+
+	f.newRecovery().Run(ctx)
+
+	if len(f.unfinished()) != 1 {
+		t.Fatalf("sessions = %+v, want the crashed one still journaled", f.unfinished())
+	}
+	f.wantReleased(row)
+	wantUntouched(t, personal)
 	if got := f.releasedRows(); got != 1 {
 		t.Errorf("released rows = %d, want 1", got)
 	}
