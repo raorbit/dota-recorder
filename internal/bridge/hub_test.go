@@ -40,9 +40,20 @@ func hubURL(server *httptest.Server, query string) string {
 
 func hubDial(t *testing.T, server *httptest.Server) *hubClient {
 	t.Helper()
+	return hubDialQuery(t, server, "?token="+testToken)
+}
+
+// hubDialLibrary connects as the library's socket does, asking for the delete failures.
+func hubDialLibrary(t *testing.T, server *httptest.Server) *hubClient {
+	t.Helper()
+	return hubDialQuery(t, server, "?token="+testToken+"&deleteFailures=1")
+}
+
+func hubDialQuery(t *testing.T, server *httptest.Server, query string) *hubClient {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), hubTestTimeout)
 	defer cancel()
-	conn, _, err := websocket.Dial(ctx, hubURL(server, "?token="+testToken), nil)
+	conn, _, err := websocket.Dial(ctx, hubURL(server, query), nil)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -201,7 +212,7 @@ func TestAFrameNoWindowGotGoesToTheNextOneThatConnects(t *testing.T) {
 	f := newFixture(t)
 	f.hub.PublishOrKeep("delete.failed", map[string]any{"kind": "match", "id": 7, "message": "nope"})
 
-	client := hubDial(t, hubServer(t, f))
+	client := hubDialLibrary(t, hubServer(t, f))
 	if first := client.mustRead(); first.Type != "status" {
 		t.Fatalf("first frame = %q, want the status", first.Type)
 	}
@@ -211,7 +222,7 @@ func TestAFrameNoWindowGotGoesToTheNextOneThatConnects(t *testing.T) {
 	}
 
 	// Only once: a window opened after it doesn't hear of it again.
-	later := hubDial(t, hubServer(t, f))
+	later := hubDialLibrary(t, hubServer(t, f))
 	later.mustRead()
 	hubWaitForSessions(t, f.hub, 2)
 	f.hub.Publish("match.recorded", map[string]any{"id": 8})
@@ -223,6 +234,7 @@ func TestAFrameNoWindowGotGoesToTheNextOneThatConnects(t *testing.T) {
 func TestAFrameAWindowGotIsNotKept(t *testing.T) {
 	hub := NewHub(quietLog())
 	open := newSession()
+	open.takesKept = true
 	hub.add(open)
 
 	hub.PublishOrKeep("delete.failed", map[string]any{"id": 7})
@@ -230,6 +242,7 @@ func TestAFrameAWindowGotIsNotKept(t *testing.T) {
 	hub.remove(open)
 
 	next := newSession()
+	next.takesKept = true
 	hub.add(next)
 	select {
 	case frame := <-next.frames:
@@ -245,12 +258,75 @@ func TestOnlyTheNewestKeptFramesAreKept(t *testing.T) {
 	}
 
 	next := newSession()
+	next.takesKept = true
 	hub.add(next)
 	if got := len(next.frames); got != maxKeptFrames {
 		t.Fatalf("%d frames kept, want %d", got, maxKeptFrames)
 	}
 	if first := <-next.frames; string(first) != `{"type":"delete.failed","payload":{"id":5}}` {
 		t.Fatalf("oldest kept frame = %s, want the sixth one", first)
+	}
+}
+
+// The window opens two sockets and only the library's shows a delete failure, so one handed to the
+// player's would be lost.
+func TestAFrameOnlyTheLibrarysSocketShowsIsKeptForItNotSentToThePlayers(t *testing.T) {
+	f := newFixture(t)
+	server := hubServer(t, f)
+	player := hubDial(t, server)
+	player.mustRead()
+	hubWaitForSessions(t, f.hub, 1)
+
+	f.hub.PublishOrKeep("delete.failed", map[string]any{"kind": "clip", "id": 3, "message": "nope"})
+	f.hub.Publish("match.recorded", map[string]any{"id": 8})
+	if next := player.mustRead(); next.Type != "match.recorded" {
+		t.Fatalf("the player's socket got %q, want only the broadcast", next.Type)
+	}
+
+	library := hubDialLibrary(t, server)
+	library.mustRead()
+	if kept := library.mustRead(); kept.Type != "delete.failed" || string(kept.Payload) != `{"id":3,"kind":"clip","message":"nope"}` {
+		t.Fatalf("second frame = %s %s, want the kept failure", kept.Type, kept.Payload)
+	}
+}
+
+func TestAFrameTheLibrarysSocketGotIsNotSentToThePlayers(t *testing.T) {
+	hub := NewHub(quietLog())
+	player, library := newSession(), newSession()
+	library.takesKept = true
+	hub.add(player)
+	hub.add(library)
+
+	hub.PublishOrKeep("delete.failed", map[string]any{"id": 7})
+	if got := len(library.frames); got != 1 {
+		t.Fatalf("the library's socket got %d frames, want the failure", got)
+	}
+	if got := len(player.frames); got != 0 {
+		t.Fatalf("the player's socket got %d frames, want none", got)
+	}
+
+	// Nor kept: the library's socket had it.
+	next := newSession()
+	next.takesKept = true
+	hub.add(next)
+	if got := len(next.frames); got != 0 {
+		t.Fatalf("the next socket got %d frames, which the library's one already had", got)
+	}
+}
+
+func TestOnlyTheExactParameterAsksForKeptFrames(t *testing.T) {
+	for query, want := range map[string]bool{
+		"token=x&deleteFailures=1": true,
+		"deleteFailures=1":         true,
+		"token=x":                  false,
+		"":                         false,
+		"deleteFailures=0":         false,
+		"deleteFailures=10":        false,
+		"xdeleteFailures=1":        false,
+	} {
+		if got := takesKept(query); got != want {
+			t.Errorf("takesKept(%q) = %v, want %v", query, got, want)
+		}
 	}
 }
 

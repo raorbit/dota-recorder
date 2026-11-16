@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -20,6 +21,11 @@ const (
 
 	// maxKeptFrames bounds what PublishOrKeep holds for the next client, the oldest dropped first.
 	maxKeptFrames = 20
+
+	// takesKeptParam is what a client adds to its query when it connects (/ws?deleteFailures=1) to say
+	// it shows the frames PublishOrKeep sends: the library's socket does, the player's own one doesn't.
+	// Only such a client is sent those frames, and only it is handed the ones kept.
+	takesKeptParam = "deleteFailures=1"
 )
 
 // envelope is the shape of every frame.
@@ -38,12 +44,16 @@ type Hub struct {
 	mu       sync.Mutex
 	sessions map[*session]struct{}
 	closed   bool
-	// kept holds what PublishOrKeep sent while no client was connected, oldest first, for the next one.
+	// kept holds what PublishOrKeep sent while no client that takes it was connected, oldest first,
+	// for the next one.
 	kept [][]byte
 }
 
 type session struct {
 	frames chan []byte
+	// takesKept is set for a client that connected with takesKeptParam. Set before the session is
+	// added and never changed, so the Hub reads it without a lock of its own.
+	takesKept bool
 	// gone closes when the session has been dropped.
 	gone     chan struct{}
 	dropOnce sync.Once
@@ -94,10 +104,12 @@ func (h *Hub) hasSessions() bool {
 	return len(h.sessions) > 0
 }
 
-// PublishOrKeep sends a one-off event a window must see even if none is open now: with no client
-// connected it is kept, and the next client to connect gets it right after its first status frame.
-// It's for news nothing else carries, such as a queued delete that failed while the window was closed
-// to the tray: the row would be back in the list with nothing to say why.
+// PublishOrKeep sends a one-off event a window must see even if none is open now, to the clients that
+// take it (takesKeptParam): with none of them connected it is kept, and the next one to connect gets
+// it right after its first status frame. It's for news nothing else carries, such as a queued delete
+// that failed while the window was closed to the tray: the row would be back in the list with nothing
+// to say why. The player's socket shows no such frame, so it is never sent one: handed to it, the
+// frame would be lost.
 func (h *Hub) PublishOrKeep(kind string, payload any) {
 	frame, err := encodeFrame(kind, payload)
 	if err != nil {
@@ -109,14 +121,13 @@ func (h *Hub) PublishOrKeep(kind string, payload any) {
 	if h.closed {
 		return
 	}
-	if len(h.sessions) == 0 {
-		h.kept = append(h.kept, frame)
-		if over := len(h.kept) - maxKeptFrames; over > 0 {
-			h.kept = h.kept[over:]
-		}
+	if h.sendLocked(frame, true) > 0 {
 		return
 	}
-	h.sendLocked(frame)
+	h.kept = append(h.kept, frame)
+	if over := len(h.kept) - maxKeptFrames; over > 0 {
+		h.kept = h.kept[over:]
+	}
 }
 
 func (h *Hub) broadcast(kind string, payload any) {
@@ -127,29 +138,47 @@ func (h *Hub) broadcast(kind string, payload any) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.sendLocked(frame)
+	h.sendLocked(frame, false)
 }
 
-// sendLocked queues a frame for every client. Call it with mu held.
-func (h *Hub) sendLocked(frame []byte) {
+// sendLocked queues a frame for every client, or with onlyTakers for those that take kept frames, and
+// says how many it was queued for. Call it with mu held.
+func (h *Hub) sendLocked(frame []byte, onlyTakers bool) int {
+	sent := 0
 	for s := range h.sessions {
+		if onlyTakers && !s.takesKept {
+			continue
+		}
 		select {
 		case s.frames <- frame:
+			sent++
 		default:
 			h.log.Debug("bridge: dropping a client that stopped reading")
 			delete(h.sessions, s)
 			s.drop()
 		}
 	}
+	return sent
+}
+
+// takesKept reports whether a connection's raw query carries takesKeptParam.
+func takesKept(rawQuery string) bool {
+	for _, param := range strings.Split(rawQuery, "&") {
+		if param == takesKeptParam {
+			return true
+		}
+	}
+	return false
 }
 
 func encodeFrame(kind string, payload any) ([]byte, error) {
 	return json.Marshal(envelope{Type: kind, Payload: payload})
 }
 
-// add registers a session, and refuses once the Hub has closed. The session gets what PublishOrKeep
-// kept for it, under the same lock as registering it, so a kept frame comes after the status frame
-// already queued and before any broadcast, and none is both kept and sent, or neither.
+// add registers a session, and refuses once the Hub has closed. A session that takes kept frames gets
+// what PublishOrKeep kept for it, under the same lock as registering it, so a kept frame comes after
+// the status frame already queued and before any broadcast, and none is both kept and sent, or
+// neither. One that doesn't take them leaves them for one that does.
 func (h *Hub) add(s *session) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -157,6 +186,9 @@ func (h *Hub) add(s *session) bool {
 		return false
 	}
 	h.sessions[s] = struct{}{}
+	if !s.takesKept {
+		return true
+	}
 	for _, frame := range h.kept {
 		select {
 		case s.frames <- frame:
@@ -200,6 +232,7 @@ func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
 	// Queued before the session is visible to a broadcast, so nothing can overtake it and leave the
 	// client showing a stale card until the next tick.
 	s := newSession()
+	s.takesKept = takesKept(r.URL.RawQuery)
 	frame, err := encodeFrame("status", h.snapshot())
 	if err != nil {
 		h.log.Warn("bridge: could not encode the first status frame", "err", err)
