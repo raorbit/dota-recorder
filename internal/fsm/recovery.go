@@ -704,17 +704,49 @@ func (r *Recovery) importOrphanVod(ctx context.Context, path string, floor adopt
 		return
 	}
 	size := info.Size()
-	id, err := r.store.InsertMatch(ctx, store.NewMatch{
-		RecordKind:      "match",
-		EnrichmentState: "gsi_only",
-		PlayedAt:        &playedAt,
-		VideoPath:       path,
-		FileSizeBytes:   &size,
-		CreatedAt:       r.now(),
+	var id int64
+	claimed := false
+	// The scan's list of referenced files is read once, before a walk that can take minutes, and a
+	// match that finalizes meanwhile points its row at its file without the maintenance lock. So the
+	// file is checked again in the transaction that would import it, where no other write can land.
+	err = r.store.InTx(ctx, func(tx *store.Tx) error {
+		var err error
+		if claimed, err = pathInUse(ctx, tx, path); err != nil || claimed {
+			return err
+		}
+		id, err = tx.InsertMatch(ctx, store.NewMatch{
+			RecordKind:      "match",
+			EnrichmentState: "gsi_only",
+			PlayedAt:        &playedAt,
+			VideoPath:       path,
+			FileSizeBytes:   &size,
+			CreatedAt:       r.now(),
+		})
+		return err
 	})
 	if err != nil {
 		r.log.Warn("fsm: could not import an orphan recording", "path", path, "err", err)
 		return
 	}
+	if claimed {
+		r.log.Info("fsm: leaving an orphan recording a row has claimed since the scan began", "path", path)
+		return
+	}
 	r.log.Warn("fsm: imported an orphan recording", "path", path, "match_row", id)
+}
+
+// pathInUse reports whether a match row, a clip or a journaled recording holds path, as part of the
+// transaction, comparing paths as the scan does.
+func pathInUse(ctx context.Context, tx *store.Tx, path string) (bool, error) {
+	paths, err := tx.VideoPathsInUse(ctx)
+	if err != nil {
+		return false, err
+	}
+	want := settings.NormalizePath(path)
+	for _, held := range paths {
+		if strings.TrimSpace(held) != "" && settings.NormalizePath(held) == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }

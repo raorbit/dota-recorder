@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -386,6 +387,48 @@ func TestAFreshMtimeOrphanIsSkippedButAStaleOneIsImported(t *testing.T) {
 	}
 	if row := f.rowFor(crashed); row == nil || row.EnrichmentState != "gsi_only" {
 		t.Fatalf("crashed row = %+v", row)
+	}
+}
+
+// The scan reads which files rows hold once, then walks the folders, and a match can finalize onto its
+// file while earlier entries hold the walk for minutes. By the time the walk gets there the file has
+// passed quiescence, but a row holds it now, so it is left to that row rather than imported again.
+func TestAnOrphanARowHasClaimedSinceTheScanBeganIsNotImported(t *testing.T) {
+	for name, claim := range map[string]func(f *fixture, path string){
+		"a finalized match": func(f *fixture, path string) {
+			f.insertMatch(strings.ToUpper(path), "", int64Ptr(fileSize(f.t, path)))
+		},
+		"a journaled recording": func(f *fixture, path string) {
+			row := sessionRow("session-claim", nil)
+			row.VideoPath = path
+			f.openSession(row)
+		},
+		"a clip": func(f *fixture, path string) {
+			f.insertClip(f.insertMatch("", "", nil), path, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			videoDir := f.videoDir()
+			file := writeFile(t, filepath.Join(videoDir, "2026-06-28 20-00-00.mp4"), "finalized since the scan began")
+			makeStale(t, file)
+			recovery := f.newRecovery()
+			// What the scan read before the row claimed the file.
+			stale := map[string]struct{}{}
+			claim(f, file)
+			before := len(f.matches())
+
+			recovery.scanOrphans(videoDir, stale, func(path string) {
+				recovery.importOrphanVod(ctx, path, adoptionFloor{fromMs: 0, set: true})
+			})
+
+			if got := len(f.matches()); got != before {
+				t.Fatalf("rows = %d, want %d: the claimed file was imported again", got, before)
+			}
+			if !exists(file) {
+				t.Fatal("the claimed file must be left alone")
+			}
+		})
 	}
 }
 
