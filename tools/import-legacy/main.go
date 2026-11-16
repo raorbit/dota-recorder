@@ -278,8 +278,19 @@ func runUndoMergeBack(source, dataDir, databaseName, videoDir string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("0.1.x's library at %s is back as the merge-back found it.\n", source)
-	if result.AfterPath != "" || result.SettingsAfterPath != "" {
+	switch {
+	case result.RemovedIncompleteCopy:
+		fmt.Printf("The merge-back at %s had stopped while it copied 0.1.x's settings, before it changed anything. "+
+			"Its incomplete copy is removed; 0.1.x's library and settings are as it found them.\n", source)
+	case result.SettingsOnly:
+		fmt.Printf("The merge-back at %s had stopped before it set 0.1.x's database aside, so the database is as "+
+			"it found it. 0.1.x's settings are back as it found them too.\n", source)
+	default:
+		fmt.Printf("0.1.x's library at %s is back as the merge-back found it.\n", source)
+	}
+	if result.SettingsOnly && result.SettingsAfterPath != "" {
+		fmt.Println("The settings it had written are kept at:\n  " + result.SettingsAfterPath)
+	} else if result.AfterPath != "" || result.SettingsAfterPath != "" {
 		fmt.Println("The merged library is kept whole, with its log, at:")
 		for _, path := range []string{result.AfterPath, result.SettingsAfterPath} {
 			if path != "" {
@@ -292,9 +303,11 @@ func runUndoMergeBack(source, dataDir, databaseName, videoDir string) error {
 			"they are, and 0.1.x's next start adopts those in its video folder as bare recordings, without "+
 			"markers or stars.\n", count(result.RecordedSince, "match", "matches"), plural(result.RecordedSince, "is", "are"))
 	}
-	fmt.Printf("The undo doesn't run 0.1.x's one-time release of the recordings it adopted before its adoption "+
-		"floors again, and %s stays. The library it put back is the one the merge-back found, which that "+
-		"release had already run on: the merge-back waits for it.\n", legacy.ReleaseMarkerName)
+	if !result.SettingsOnly {
+		fmt.Printf("The undo doesn't run 0.1.x's one-time release of the recordings it adopted before its adoption "+
+			"floors again, and %s stays. The library it put back is the one the merge-back found, which that "+
+			"release had already run on: the merge-back waits for it.\n", legacy.ReleaseMarkerName)
+	}
 	return nil
 }
 
