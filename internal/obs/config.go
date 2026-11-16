@@ -47,8 +47,11 @@ type ConfigWriter struct {
 
 	mu sync.Mutex
 	// autoEncoder is the probe's pick for this process, and x264 once FallBackToX264 found OBS can't
-	// open that one.
+	// open that one, until an encoder change in Settings drops that (DropAutoEncoderFallback).
 	autoEncoder string
+	// autoEncoderFallbackFrom is the probed encoder FallBackToX264 replaced with x264, or blank while
+	// Auto runs the one it picked.
+	autoEncoderFallbackFrom string
 }
 
 // ConfigWriterOptions wires a ConfigWriter. SourceDir is the read-only bundled OBS, and blank skips
@@ -141,7 +144,10 @@ func (w *ConfigWriter) resolveEncoder(s *settings.Settings) string {
 	return w.autoEncoder
 }
 
-var _ fsm.EncoderFallback = (*ConfigWriter)(nil)
+var (
+	_ fsm.EncoderFallback      = (*ConfigWriter)(nil)
+	_ fsm.EncoderFallbackState = (*ConfigWriter)(nil)
+)
 
 // obsMinFreeBytes is the free space below which OBS 32.1.2 turns a record start down: 50 MB
 // (MBYTES_LEFT_STOP_REC, in MiB, in OBSBasic_Recording.cpp).
@@ -168,7 +174,9 @@ const obsMinFreeBytes = 50 << 20
 //
 // Only Auto is switched. An encoder picked in Settings is the user's: it's kept, and the failure
 // logged. Settings aren't touched, so the UI keeps showing Auto, and the next launch probes the GPU
-// again, since a driver update may have fixed the encoder by then.
+// again, since a driver update may have fixed the encoder by then. The switch holds that long, which
+// can be days of a tray session, so the Settings page says Auto fell back (AutoEncoderFallbackFrom),
+// and an encoder changed there drops it (DropAutoEncoderFallback).
 //
 // It reports whether the profile now names x264 where it named a hardware encoder. It reports false
 // when there was nothing to switch, the folder can't take a recording, or the profile couldn't be
@@ -201,9 +209,33 @@ func (w *ConfigWriter) FallBackToX264() bool {
 		w.log.Warn("obs: could not switch the OBS profile to x264", "from", probed, "err", err)
 		return false
 	}
+	w.autoEncoderFallbackFrom = probed
 	w.log.Warn("obs: switching the encoder from the auto-picked one to x264 until the app restarts: OBS fails to start recording with it (an encoder it offers but can't open, e.g. on an outdated GPU driver)",
 		"from", probed)
 	return true
+}
+
+// AutoEncoderFallbackFrom names the hardware encoder Auto picked and FallBackToX264 replaced with x264
+// because OBS couldn't start recording with it, or returns blank while Auto runs the one it picked.
+func (w *ConfigWriter) AutoEncoderFallbackFrom() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.autoEncoderFallbackFrom
+}
+
+// DropAutoEncoderFallback drops the switch FallBackToX264 made, for an encoder the user changed in
+// Settings: their pick applies as picked, and going back to Auto tries the encoder it probed again, as
+// a restart of the app would. The caller rewrites the profile.
+func (w *ConfigWriter) DropAutoEncoderFallback() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	probed := w.autoEncoderFallbackFrom
+	if probed == "" {
+		return
+	}
+	w.autoEncoder = probed
+	w.autoEncoderFallbackFrom = ""
+	w.log.Info("obs: the encoder was changed in Settings; auto picks the probed one again instead of x264", "encoder", probed)
 }
 
 // folderRefusal says why OBS would turn down a record start into folder before it opens any encoder,
