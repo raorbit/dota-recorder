@@ -44,14 +44,18 @@ var appOnlyBasename = regexp.MustCompile(
 //
 //   - a row whose file name, less the row's own "<id>-", is still an archived name or a clip's
 //     (appOnlyBasename): residue only this app makes;
-//   - a row whose file is the source of another row's whole archived copy (that copy's name less its
-//     "<id>-", read end to end by judgeCopy), adopted when the archiver failed to delete it: retention
-//     reclaims it, as before the floors. When the copy is cut short the file is the only good one, so
-//     its row is released like any other. A copy whose row the release looks at counts only once that
-//     row is known to stay with its video: the archiver's copy of a user's file adopted before the
-//     floors and the source it couldn't delete, adopted again, would otherwise keep each other, and a
-//     source released beside a copy whose row stays would be deleted by the orphan scan as one left
-//     behind;
+//   - a row whose file is the source of another row's archived copy (that copy's name less its
+//     "<id>-", and the same size). When the copy reads whole end to end (judgeCopy), the file was
+//     adopted when the archiver failed to delete it, and retention reclaims it, as before the floors.
+//     When the copy lacks data the file holds (an older archiver's copy cut short, which a boot
+//     re-linked its row to while the file's drive was out), or the two can't be read, the file may be
+//     the only whole original of that row's recording. This app puts no row back on an original, so
+//     released, those bytes would sit unlisted below the floor for good; the adopted row keeps them in
+//     the library instead. A copy that differs where it holds data is no reason to keep the row, as in
+//     0.1.x. A copy whose row the release looks at counts only once that row is known to stay with its
+//     video: the archiver's copy of a user's file adopted before the floors and the source it couldn't
+//     delete, adopted again, would otherwise keep each other, and a source released beside a copy whose
+//     row stays would be deleted by the orphan scan as one left behind;
 //   - a row whose file its folder's floor admits (modified since): released, it would only be adopted
 //     again;
 //   - a row with a clip still to be cut from its video, or one starred or moved since it was read.
@@ -258,8 +262,8 @@ func intersects(a, b map[int64]bool) bool {
 
 // keepsAdoptedRow reports whether a row adopted before the floors keeps its video on its own (see the
 // release's rules). A copy owned by one of adopted, the rows the release looks at, is no evidence here:
-// it counts only once its row is known to stay. When the row isn't kept, the adopted rows whose copy is
-// a whole copy of its file are added to copyOwners.
+// it counts only once its row is known to stay. When the row isn't kept, the adopted rows whose copy
+// keeps it (copyKeepsSource) are added to copyOwners.
 func keepsAdoptedRow(row store.Match, copies map[string][]archivedCopy, adopted map[int64]bool, floors adoptionFloors, copyOwners map[int64]bool) bool {
 	file := row.VideoPath
 	name := filepath.Base(file)
@@ -277,7 +281,7 @@ func keepsAdoptedRow(row store.Match, copies map[string][]archivedCopy, adopted 
 	for _, original := range originals {
 		for _, candidate := range copies[original] {
 			if settings.NormalizePath(candidate.path) == settings.NormalizePath(file) ||
-				!sameFileSize(file, candidate.path) || judgeCopy(candidate.path, file) != copyWhole {
+				!copyKeepsSource(candidate.path, file) {
 				continue
 			}
 			if !adopted[candidate.rowID] {
@@ -292,13 +296,24 @@ func keepsAdoptedRow(row store.Match, copies map[string][]archivedCopy, adopted 
 	return adoptionFloor{fromMs: from, set: ok}.admits(fileModifiedMs(file))
 }
 
-func sameFileSize(a, b string) bool {
-	first, err := os.Stat(a)
-	if err != nil {
+// copyKeepsSource reports whether a row's archived copy keeps the adopted row on file, the copy's
+// source by name: the copy is whole, so retention may reclaim file as a duplicate, or it lacks data
+// file holds, or either can't be read (a drive unplugged, say), so file may be the only whole original.
+// A copy of another size is no copy of file, and one that differs where it holds data proves nothing.
+func copyKeepsSource(copyPath, file string) bool {
+	fileInfo, fileErr := os.Stat(file)
+	copyInfo, copyErr := os.Stat(copyPath)
+	if fileErr != nil || copyErr != nil {
+		return true
+	}
+	if fileInfo.Size() != copyInfo.Size() {
 		return false
 	}
-	second, err := os.Stat(b)
-	return err == nil && first.Size() == second.Size()
+	switch judgeCopy(copyPath, file) {
+	case copyWhole, copyLacking, copyUnreadable:
+		return true
+	}
+	return false
 }
 
 // fileModifiedMs is a file's modification time, or the earliest time there is when it can't be read,

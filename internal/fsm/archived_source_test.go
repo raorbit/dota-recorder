@@ -247,32 +247,14 @@ func TestASourceThatCannotBeReadStaysWithItsCopyUntilItCan(t *testing.T) {
 	recording := nonZeroBytes(256 * 1024)
 	id, copyPath := f.rowOnArchivedCopy(archive, "2026-10-05 20-00-00.mp4", recording)
 	source := writeContent(t, filepath.Join(videos, "2026-10-05 20-00-00.mp4"), recording, tenMinutesAgo())
-	// Shared for deleting too, so only the lock keeps the source from going.
-	name, err := windows.UTF16PtrFromString(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	held := os.NewFile(uintptr(handle), source)
-	locked := new(windows.Overlapped)
-	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 64*1024, 0, locked); err != nil {
-		held.Close()
-		t.Fatal(err)
-	}
+	unlock := lockFirstBytes(t, source)
 
 	f.newRecovery().Run(ctx)
 	f.newRecovery().Run(ctx)
 
 	wantUntouched(t, source, copyPath)
 	f.wantRowCount(1)
-	if err := windows.UnlockFileEx(handle, 0, 64*1024, 0, locked); err != nil {
-		t.Fatal(err)
-	}
-	held.Close()
+	unlock()
 
 	f.newRecovery().Run(ctx)
 
@@ -282,6 +264,41 @@ func TestASourceThatCannotBeReadStaysWithItsCopyUntilItCan(t *testing.T) {
 	if row := f.keptRow(id); row.VideoPath != copyPath {
 		t.Errorf("row = %+v", row)
 	}
+}
+
+// lockFirstBytes locks path's first 64 KiB against every other handle, the way a bad sector fails a
+// read there, until the returned func runs, which the test's cleanup also does. The handle shares
+// deleting, so only the lock keeps the file from going.
+func lockFirstBytes(t *testing.T, path string) func() {
+	t.Helper()
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := os.NewFile(uintptr(handle), path)
+	locked := new(windows.Overlapped)
+	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 64*1024, 0, locked); err != nil {
+		held.Close()
+		t.Fatal(err)
+	}
+	done := false
+	unlock := func() {
+		if done {
+			return
+		}
+		done = true
+		if err := windows.UnlockFileEx(handle, 0, 64*1024, 0, locked); err != nil {
+			t.Error(err)
+		}
+		held.Close()
+	}
+	t.Cleanup(unlock)
+	return unlock
 }
 
 func TestASourceInAReadOnlyFolderIsNeverDeleted(t *testing.T) {

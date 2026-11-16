@@ -474,24 +474,54 @@ func TestALeftBehindSourceStaysBesideTheCopyOfARowTheReleaseKeeps(t *testing.T) 
 }
 
 // 0.1.20 re-linked a match to its archived copy cut short while the recording's drive was out, and its
-// next boot with the drive back adopted the original as a row of its own. That row is no duplicate of a
-// whole copy: it leaves the library like any other adopted before the floors, so retention can't delete
-// the only good copy, and the orphan scan leaves the original and the copy as they are.
-func TestTheReleaseKeepsNoSourceOfACopyCutShort(t *testing.T) {
-	f := newFixture(t)
-	videos := f.chooseVideoDir("Videos")
-	archive := f.chooseArchive("hdd")
+// next boot with the drive back adopted the original as a row of its own. That original may be the
+// only whole copy of the match, and nothing here puts the match back on it, so its row stays: released,
+// the bytes would sit unlisted below the floor for good. The same when the copy can't be read, its
+// drive unplugged or a read of it failing, so it can't be told from one cut short. A copy that differs
+// where it holds data proves nothing, as in 0.1.x, and that row goes.
+func TestTheReleaseKeepsTheOriginalOfACopyItCannotShowIsWhole(t *testing.T) {
 	recording := nonZeroBytes(256 * 1024)
-	match, copyPath := f.rowOnArchivedCopy(archive, "2024-05-03 18-30-12.mp4", zeroedFrom(recording, 100*1024))
-	original := writeContent(t, filepath.Join(videos, "2024-05-03 18-30-12.mp4"), recording, longAgo())
-	adopted := f.adoptedBeforeTheFloors(original, aMonthAgo())
+	for name, tc := range map[string]struct {
+		copy       []byte
+		unreadable func(t *testing.T, copyPath string)
+		kept       bool
+	}{
+		"cut short": {copy: zeroedFrom(recording, 100*1024), kept: true},
+		"on an unplugged drive": {copy: recording, kept: true, unreadable: func(t *testing.T, copyPath string) {
+			if err := os.Rename(filepath.Dir(copyPath), filepath.Dir(copyPath)+"-unplugged"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"failing a read": {copy: recording, kept: true, unreadable: func(t *testing.T, copyPath string) {
+			lockFirstBytes(t, copyPath)
+		}},
+		"different where it holds data": {copy: alteredBetween(recording, 120*1024, 136*1024), kept: false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			videos := f.chooseVideoDir("Videos")
+			archive := f.chooseArchive("hdd")
+			match, copyPath := f.rowOnArchivedCopy(archive, "2024-05-03 18-30-12.mp4", tc.copy)
+			original := writeContent(t, filepath.Join(videos, "2024-05-03 18-30-12.mp4"), recording, longAgo())
+			adopted := f.adoptedBeforeTheFloors(original, aMonthAgo())
+			if tc.unreadable != nil {
+				tc.unreadable(t, copyPath)
+			}
 
-	f.newRecovery().Run(ctx)
+			f.newRecovery().Run(ctx)
 
-	f.wantReleased(adopted)
-	wantUntouched(t, original, copyPath)
-	if rows := f.matches(); len(rows) != 1 || rows[0].ID != match || rows[0].VideoPath != copyPath {
-		t.Fatalf("rows = %+v, want only the match, on its copy", rows)
+			if tc.kept {
+				if row := f.keptRow(adopted); row.VideoPath != original {
+					t.Errorf("the original's row = %+v, want it kept on the original", row)
+				}
+			} else {
+				f.wantReleased(adopted)
+			}
+			wantUntouched(t, original)
+			if row := f.keptRow(match); row.VideoPath != copyPath {
+				t.Errorf("the match = %+v, want it left on its copy", row)
+			}
+		})
 	}
 }
 
