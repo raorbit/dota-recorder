@@ -2,6 +2,7 @@ package shell
 
 import (
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -64,24 +65,37 @@ func TestOnlyACancelledEndOfSessionIsHeldBackFromWails(t *testing.T) {
 	}
 }
 
-// A later launch can't turn a running app into a dry run, so asking for one is answered, not folded in.
-func TestADryRunLaunchIntoARecordingAppIsTurnedAway(t *testing.T) {
+// A later launch can't switch the running app between recording and a dry run, so asking for the
+// other mode is answered, not folded in.
+func TestALaunchAskingForTheOtherModeIsAnswered(t *testing.T) {
+	const exe = `C:\Program Files\Dota 2 Recorder Go\dotarec.exe`
 	cases := []struct {
 		name   string
 		args   []string
 		dryRun bool
-		want   bool
+		want   string // the toast's id, blank for none
 	}{
-		{"a dry run asked of an app that records", []string{DryRunFlag}, false, true},
-		{"the same, hidden", []string{HiddenFlag, DryRunFlag}, false, true},
-		{"a dry run asked of a dry run", []string{DryRunFlag}, true, false},
-		{"a plain launch", nil, false, false},
-		{"a plain launch into a dry run", []string{HiddenFlag}, true, false},
+		{"a dry run asked of an app that records", []string{exe, DryRunFlag}, false, "dry-run-refused"},
+		{"the same, hidden", []string{exe, HiddenFlag, DryRunFlag}, false, "dry-run-refused"},
+		{"a dry run asked of a dry run", []string{exe, DryRunFlag}, true, ""},
+		{"the same, hidden", []string{exe, HiddenFlag, DryRunFlag}, true, ""},
+		{"a plain launch", []string{exe}, false, ""},
+		{"a plain launch into a dry run", []string{exe}, true, "still-a-dry-run"},
+		{"a hidden plain launch into a dry run", []string{exe, HiddenFlag}, true, "still-a-dry-run"},
 	}
 	for _, c := range cases {
-		if got := dryRunRefused(c.args, c.dryRun); got != c.want {
-			t.Errorf("%s: turned away = %v, want %v", c.name, got, c.want)
+		got := ""
+		if toast, ok := secondLaunchToast(c.args, c.dryRun); ok {
+			got = toast.id
 		}
+		if got != c.want {
+			t.Errorf("%s: toast %q, want %q", c.name, got, c.want)
+		}
+	}
+	// The one a plain launch into a dry run gets has to say what is going on and what to do.
+	toast, _ := secondLaunchToast([]string{exe}, true)
+	if !strings.Contains(toast.title, "dry run") || !strings.Contains(toast.title, "not recording") || !strings.Contains(toast.body, "Quit it from the tray") {
+		t.Errorf("the toast reads %q / %q", toast.title, toast.body)
 	}
 }
 
