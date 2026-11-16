@@ -172,7 +172,7 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, err
 	}
-	own, err := readOwnSettings(opts.DataDir, opts.DefaultVideoDir)
+	own, err := readOwnSettings(opts.DataDir, opts.DefaultVideoDir, opts.Logger)
 	if err != nil {
 		return MergeResult{}, err
 	}
@@ -766,26 +766,29 @@ func parseLegacySettingsFile(content []byte) (map[string]json.RawMessage, *setti
 }
 
 // readOwnSettings reads this app's settings as a plain file. Loading them the way the app does could
-// rewrite them, and this app's folder is only read.
-func readOwnSettings(dir, defaultVideoDir string) (*settings.Settings, error) {
+// rewrite them, and this app's folder is only read. They are decoded as the app decodes them, so the
+// folders the merge takes for this app's are the ones it recorded into.
+func readOwnSettings(dir, defaultVideoDir string, logger *slog.Logger) (*settings.Settings, error) {
 	path := filepath.Join(dir, settingsFileName)
-	var own settings.Settings
+	own := &settings.Settings{}
 	content, err := os.ReadFile(path)
 	if err == nil {
-		err = json.Unmarshal(content, &own)
+		own, err = settings.Decode(content, logger.With("file", "this app's settings.json"))
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		// The app falls back to its backup in the same case.
-		own = settings.Settings{}
 		content, bakErr := os.ReadFile(path + ".bak")
-		if bakErr != nil || json.Unmarshal(content, &own) != nil {
+		if bakErr != nil {
+			return nil, fmt.Errorf("read this app's settings: %w", err)
+		}
+		if own, bakErr = settings.Decode(content, logger.With("file", "this app's settings.json.bak")); bakErr != nil {
 			return nil, fmt.Errorf("read this app's settings: %w", err)
 		}
 	}
 	if strings.TrimSpace(own.VideoDir) == "" {
 		own.VideoDir = defaultVideoDir
 	}
-	return &own, nil
+	return own, nil
 }
 
 // addOwnFolders returns 0.1.x's settings with this app's folders added to its previous video and
