@@ -81,6 +81,9 @@ func TestAnUnattendedInstallNeedsTheAppIdleInTheTrayWithOBSUnwanted(t *testing.T
 	if inTray.IdleForInstall(idle, false) {
 		t.Fatal("installed without a reading")
 	}
+	if inTray.IdleForInstall(StatusReading{FSMState: "IDLE", PendingDeletes: 1}, true) {
+		t.Fatal("installed while the core still had a delete to do")
+	}
 
 	quitting := &Shell{}
 	quitting.quitting.Store(true)

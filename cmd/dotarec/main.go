@@ -131,6 +131,7 @@ func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 // in front of an update.
 func statusReading(status bridge.StatusSnapshot) shell.StatusReading {
 	reading := shell.StatusReading{Recording: status.OBS.Recording, FSMState: status.FSM.State, OBSWanted: status.OBS.Wanted}
+	reading.PendingDeletes = len(status.Deletes.MatchIDs) + len(status.Deletes.ClipIDs)
 	if low := status.Storage.LowDisk; low != nil {
 		reading.LowDisk = &shell.LowDiskReading{FreeBytes: low.FreeBytes, ObservedAtMs: low.ObservedAtMs}
 	}
