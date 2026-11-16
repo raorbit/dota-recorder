@@ -40,6 +40,10 @@ import (
 // own commands or a group, or into a command with an @ in front: cmd runs each of those in a cmd of
 // its own, the program %COMSPEC% names.
 //
+// A ${NAME} that one of these scripts !defines is read as its value, the way NSIS fills it in before
+// it reads the line, so a define can't hide a program or a % from the check. A define from elsewhere
+// (LogicLib's, the makensis command line's) and a macro's parameter stay as written.
+//
 // 0.1.x's scripts/check-packaging-config.mjs holds its installer hooks to the same rules with the same
 // reader, so a fix to one belongs in the other.
 func TestTheInstallerStartsOnlyProgramsTheCheckCanVouchFor(t *testing.T) {
@@ -47,13 +51,19 @@ func TestTheInstallerStartsOnlyProgramsTheCheckCanVouchFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	programs := 0
-	for _, name := range scripts {
+	texts := make([]string, len(scripts))
+	for i, name := range scripts {
 		body, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		found, problems := installerProblems(string(body))
+		texts[i] = string(body)
+	}
+	// installer.nsi includes the .nsh files, so a define in one is filled in in the others.
+	defines := definesIn(texts...)
+	programs := 0
+	for i, name := range scripts {
+		found, problems := installerProblems(texts[i], defines)
 		programs += found
 		for _, p := range problems {
 			t.Errorf("%s:%d %s", name, p.number, p.message())
@@ -237,9 +247,20 @@ func TestTheInstallerCheckReadsScriptsTheWayNSISAndCmdDo(t *testing.T) {
 			`    sh b' SW_HIDE`,
 			`ExecShell "open" "readme.txt"`,
 		}, "\n"), []string{`2 no /d $SYSDIR\cmd.exe`, "2 bare netsh", "5 bare readme.txt"}},
+		// A define is filled in, and so are the defines in it: a % or a bare name can't hide in one.
+		// A ${...} that isn't a define of the script's own stays as written.
+		{strings.Join([]string{
+			`!define OWN_APP '/FI "USERNAME eq %USERNAME%"'`,
+			`!define NETSH netsh`,
+			`!define APP "x.exe"`,
+			`!define RUN '"$SYSDIR\cmd.exe" /c ${APP}'`,
+			`nsExec::Exec '"$SYSDIR\cmd.exe" /d /c ""$SYSDIR\tasklist.exe" ${OWN_APP}"'`,
+			`ExecWait '"$SYSDIR\cmd.exe" /d /c ${NETSH} a & "$SYSDIR\netsh.exe" ${FORCE} ${NSISDIR}'`,
+			`ExecWait '${RUN}'`,
+		}, "\n"), []string{`5 variable $SYSDIR\cmd.exe`, "6 bare netsh", `7 no /d $SYSDIR\cmd.exe`, "7 bare x.exe"}},
 	}
 	for _, c := range problemCases {
-		_, problems := installerProblems(c.script)
+		_, problems := installerProblems(c.script, definesIn(c.script))
 		var got []string
 		for _, p := range problems {
 			got = append(got, fmt.Sprintf("%d %s %s", p.number, p.kind, p.name))
@@ -371,15 +392,53 @@ type instruction struct {
 	words  []string
 }
 
-func scriptInstructions(text string) []instruction {
+func scriptInstructions(text string, defines map[string]string) []instruction {
 	comment := false
 	var instructions []instruction
 	for _, line := range scriptLines(text) {
-		if words := nsisWords(withOneLinersQuoted(line.text), &comment); len(words) > 0 {
+		if words := nsisWords(withOneLinersQuoted(withDefines(line.text, defines)), &comment); len(words) > 0 {
 			instructions = append(instructions, instruction{line.number, words})
 		}
 	}
 	return instructions
+}
+
+// definesIn returns the value of each !define in the scripts, as written.
+func definesIn(texts ...string) map[string]string {
+	defines := map[string]string{}
+	for _, text := range texts {
+		for _, in := range scriptInstructions(text, nil) {
+			if !strings.EqualFold(in.words[0], "!define") {
+				continue
+			}
+			if args := withoutFlags(in.words[1:]); len(args) == 1 {
+				defines[args[0]] = ""
+			} else if len(args) > 1 {
+				defines[args[0]] = args[1]
+			}
+		}
+	}
+	return defines
+}
+
+var defineReference = regexp.MustCompile(`\$\{([^{}]+)\}`)
+
+// withDefines fills in each ${NAME} in a line that defines holds, and then the ones in what it filled
+// in, as NSIS does before it reads the line.
+func withDefines(line string, defines map[string]string) string {
+	for range 10 {
+		filled := defineReference.ReplaceAllStringFunc(line, func(reference string) string {
+			if value, ok := defines[reference[2:len(reference)-1]]; ok {
+				return value
+			}
+			return reference
+		})
+		if filled == line {
+			break
+		}
+		line = filled
+	}
+	return line
 }
 
 // withoutFlags drops the options an instruction takes before its arguments, such as /TIMEOUT= or
@@ -436,7 +495,7 @@ type start struct {
 // programsIn returns everything a script starts.
 func programsIn(text string) []start {
 	var started []start
-	for _, in := range scriptInstructions(text) {
+	for _, in := range scriptInstructions(text, definesIn(text)) {
 		started = append(started, programsStarted(in.words)...)
 	}
 	return started
@@ -685,9 +744,10 @@ type problem struct {
 	name   string
 }
 
-// installerProblems returns how many programs a script starts and the rules it breaks.
-func installerProblems(text string) (programs int, problems []problem) {
-	for _, in := range scriptInstructions(text) {
+// installerProblems returns how many programs a script starts and the rules it breaks, with defines
+// filled in.
+func installerProblems(text string, defines map[string]string) (programs int, problems []problem) {
+	for _, in := range scriptInstructions(text, defines) {
 		add := func(kind, name string) { problems = append(problems, problem{in.number, kind, name}) }
 		for _, s := range programsStarted(in.words) {
 			if s.runs != "" {
