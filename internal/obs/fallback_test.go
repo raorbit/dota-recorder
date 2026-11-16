@@ -127,6 +127,77 @@ func TestFallBackToX264SwitchesAnAutoPickedHardwareEncoderForTheRestOfTheProcess
 	f.wantProfileEncoder(t, encoderQSV)
 }
 
+// The switch is invisible in Settings, where the encoder still reads Auto, so the writer names what it
+// switched from, and an encoder changed there puts the probed one back for the next time Auto is picked.
+func TestTheFallbackIsNamedUntilAnEncoderChangeDropsIt(t *testing.T) {
+	f := newConfigFixture(t)
+	probes := 0
+	intel := &EncoderProbe{gpuNames: func() ([]string, error) {
+		probes++
+		return []string{"Intel(R) UHD Graphics 620"}, nil
+	}, log: quietLog()}
+	writer := f.fallbackWriter(t, intel, &logLines{})
+
+	if got := writer.AutoEncoderFallbackFrom(); got != "" {
+		t.Fatalf("fallback from = %q before any switch, want blank", got)
+	}
+	// Nothing to drop yet: Auto keeps the encoder it probed.
+	writer.DropAutoEncoderFallback()
+	if err := writer.ApplyProfile(); err != nil {
+		t.Fatal(err)
+	}
+	f.wantProfileEncoder(t, encoderQSV)
+
+	if !writer.FallBackToX264() {
+		t.Fatal("an auto-picked QSV should switch")
+	}
+	if got := writer.AutoEncoderFallbackFrom(); got != encoderQSV {
+		t.Fatalf("fallback from = %q, want %q", got, encoderQSV)
+	}
+
+	writer.DropAutoEncoderFallback()
+	if got := writer.AutoEncoderFallbackFrom(); got != "" {
+		t.Fatalf("fallback from = %q after the drop, want blank", got)
+	}
+	// Dropping only forgets the switch. The caller rewrites the profile, and Auto then names the probed
+	// encoder again without asking the GPU a second time.
+	f.wantProfileEncoder(t, encoderX264)
+	if err := writer.ApplyProfile(); err != nil {
+		t.Fatal(err)
+	}
+	f.wantProfileEncoder(t, encoderQSV)
+	if probes != 1 {
+		t.Fatalf("probes = %d, want 1", probes)
+	}
+	// The probed encoder can fail and be switched again.
+	if !writer.FallBackToX264() {
+		t.Fatal("the encoder put back should switch again")
+	}
+	if got := writer.AutoEncoderFallbackFrom(); got != encoderQSV {
+		t.Fatalf("fallback from = %q after the second switch, want %q", got, encoderQSV)
+	}
+}
+
+// A switch that couldn't write the profile switched nothing, so there is nothing to name.
+func TestAFallbackThatCouldNotWriteTheProfileNamesNothing(t *testing.T) {
+	f := newConfigFixture(t)
+	intel := &EncoderProbe{gpuNames: func() ([]string, error) {
+		return []string{"Intel(R) UHD Graphics 620"}, nil
+	}, log: quietLog()}
+	writer := f.fallbackWriter(t, intel, &logLines{})
+	// The same failure TestAProfileWriteFailureLeavesThePreExistingIniIntact makes.
+	if err := os.Mkdir(f.layout.ProfileIni()+".tmp", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if writer.FallBackToX264() {
+		t.Fatal("a profile that can't be written reported a switch")
+	}
+	if got := writer.AutoEncoderFallbackFrom(); got != "" {
+		t.Fatalf("fallback from = %q, want blank", got)
+	}
+}
+
 func TestFallBackToX264KeepsAnEncoderPickedInSettingsAndSaysSo(t *testing.T) {
 	f := newConfigFixture(t)
 	f.update(t, func(s *settings.Settings) { s.Encoder = encoderAMF })
