@@ -79,45 +79,56 @@ func (e *Events) OnStarted(hook func()) {
 func (e *Events) HandleRecordState(outputState, outputPath string) {
 	switch outputState {
 	case OutputStarted:
-		e.mu.Lock()
-		// The instant first, then recording, then waking any waiter last, so a reader that sees
-		// recording can always read a start instant and a woken waiter sees both.
-		e.confirmedAt = e.clock.WallMillis()
-		e.hasConfirmed = true
-		// A new output owns the STOPPED path from here on. The reset at the start of StartRecording runs
-		// before its corrective stop of the previous recording, whose STOPPED would otherwise leave that
-		// file's path looking like this one's.
-		e.lastStopped = ""
-		e.startedPath = strings.TrimSpace(outputPath)
-		e.health.SetRecording(true)
-		if e.confirm != nil {
-			close(e.confirm)
-			e.confirm = nil
-		}
-		hook := e.onStarted
-		e.mu.Unlock()
+		hook := e.markStarted(outputPath)
 		e.log.Info("obs: recording confirmed started (OUTPUT_STARTED)")
 		hook()
 	case OutputStopped:
-		e.mu.Lock()
-		if strings.TrimSpace(outputPath) != "" {
-			e.lastStopped = outputPath
-		}
-		e.health.SetRecording(false)
-		// The instant before waking the waiter, so it can measure its settle from it.
-		e.lastStoppedNanos = e.clock.Nanos()
-		e.hasStoppedNanos = true
-		if e.stopped != nil {
-			select {
-			case <-e.stopped:
-			default:
-				close(e.stopped)
-			}
-		}
-		e.mu.Unlock()
+		e.markStopped(outputPath)
 		e.log.Info("obs: recording stopped", "path", outputPath)
 	default:
 		e.log.Debug("obs: record state", "state", outputState)
+	}
+}
+
+// markStarted records a confirmed start and returns the hook to run for it. The lock is deferred, as
+// it is in markStopped, because event delivery carries on past a panic, and a lock left held would
+// hang every start after it.
+func (e *Events) markStarted(outputPath string) func() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// The instant first, then recording, then waking any waiter last, so a reader that sees
+	// recording can always read a start instant and a woken waiter sees both.
+	e.confirmedAt = e.clock.WallMillis()
+	e.hasConfirmed = true
+	// A new output owns the STOPPED path from here on. The reset at the start of StartRecording runs
+	// before its corrective stop of the previous recording, whose STOPPED would otherwise leave that
+	// file's path looking like this one's.
+	e.lastStopped = ""
+	e.startedPath = strings.TrimSpace(outputPath)
+	e.health.SetRecording(true)
+	if e.confirm != nil {
+		close(e.confirm)
+		e.confirm = nil
+	}
+	return e.onStarted
+}
+
+func (e *Events) markStopped(outputPath string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if strings.TrimSpace(outputPath) != "" {
+		e.lastStopped = outputPath
+	}
+	e.health.SetRecording(false)
+	// The instant before waking the waiter, so it can measure its settle from it.
+	e.lastStoppedNanos = e.clock.Nanos()
+	e.hasStoppedNanos = true
+	if e.stopped != nil {
+		select {
+		case <-e.stopped:
+		default:
+			close(e.stopped)
+		}
 	}
 }
 
@@ -227,12 +238,7 @@ func (e *Events) awaitOutputIdle(timeout, settle time.Duration, cancel <-chan st
 		}
 	}
 
-	e.mu.Lock()
-	remaining := time.Duration(0)
-	if e.hasStoppedNanos {
-		remaining = settle - time.Duration(e.clock.Nanos()-e.lastStoppedNanos)
-	}
-	e.mu.Unlock()
+	remaining := e.settleRemaining(settle)
 	if remaining <= 0 {
 		return outputReady
 	}
@@ -244,6 +250,17 @@ func (e *Events) awaitOutputIdle(timeout, settle time.Duration, cancel <-chan st
 	case <-cancel:
 		return outputWaitCancelled
 	}
+}
+
+// settleRemaining is how much of settle is still to run since the latest OUTPUT_STOPPED. It reads the
+// clock under a deferred lock, so a panic there can't leave the lock held.
+func (e *Events) settleRemaining(settle time.Duration) time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.hasStoppedNanos {
+		return 0
+	}
+	return settle - time.Duration(e.clock.Nanos()-e.lastStoppedNanos)
 }
 
 // LastStoppedOutputPath is the path seen on a STOPPED event since the latest OUTPUT_STARTED.
