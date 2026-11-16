@@ -1187,6 +1187,26 @@ func TestNotRenderBrokenWhenTheProbeFailsOtherwise(t *testing.T) {
 	}
 }
 
+func TestRenderBrokenWhenOBSHadTheShotAndNeverDrewIt(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.client.shotErr = errTimeout
+
+	if !f.controller.IsRenderBroken() {
+		t.Fatal("a scene OBS had a whole budget to draw and didn't is the lost-device signature")
+	}
+}
+
+// The settings page's preview or audio list can hold the connection while a match arms, and a probe
+// that spent its budget behind them was never a fair test of the renderer.
+func TestNotRenderBrokenWhenTheShotWaitedBehindAnotherRequest(t *testing.T) {
+	f := newControllerFixture(t, nil)
+	f.client.shotErr = errQueued
+
+	if f.controller.IsRenderBroken() {
+		t.Fatal("a probe that waited out its budget in the queue says nothing about the renderer")
+	}
+}
+
 func TestRenderProbeUsesTheShortBudget(t *testing.T) {
 	f := newControllerFixture(t, nil)
 	f.client.shotBytes = []byte{1}

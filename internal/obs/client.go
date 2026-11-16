@@ -2,12 +2,18 @@ package obs
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
 // errTimeout means OBS didn't answer within the caller's budget. It's a real answer for this layer:
 // the render probe reads it as a refusal and the scene setup must not read it as a verdict.
 var errTimeout = errors.New("OBS did not respond in time")
+
+// errQueued is a timeout of a request that had to wait behind another one, since the connection sends
+// one at a time. OBS either never got it or got it with part of its budget already spent, so unlike a
+// plain timeout it says nothing about OBS, and the render probe reads it as unknown.
+var errQueued = fmt.Errorf("%w: the request waited behind another one", errTimeout)
 
 // errConnectionLost means the websocket went away while a request was waiting.
 var errConnectionLost = errors.New("the connection to OBS was lost")

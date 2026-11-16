@@ -205,12 +205,20 @@ func call[T any](s *session, timeout time.Duration, request func() (T, error)) (
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
+	// A request that has to wait its turn may run out of budget before OBS ever sees it, or with too
+	// little left for OBS to answer, and its timeout must say so rather than read as OBS's silence.
+	queued := false
 	select {
 	case s.gate <- struct{}{}:
-	case <-timer.C:
-		return zero, errTimeout
-	case <-s.lost:
-		return zero, errConnectionLost
+	default:
+		queued = true
+		select {
+		case s.gate <- struct{}{}:
+		case <-timer.C:
+			return zero, errQueued
+		case <-s.lost:
+			return zero, errConnectionLost
+		}
 	}
 
 	type outcome struct {
@@ -233,6 +241,9 @@ func call[T any](s *session, timeout time.Duration, request func() (T, error)) (
 	case result := <-done:
 		return result.value, classify(result.err)
 	case <-timer.C:
+		if queued {
+			return zero, errQueued
+		}
 		return zero, errTimeout
 	case <-s.lost:
 		return zero, errConnectionLost
