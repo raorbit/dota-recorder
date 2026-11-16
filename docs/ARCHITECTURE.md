@@ -120,7 +120,7 @@ renderer's client code is unchanged apart from the port.
 | `GET /status`, `GET /ws`                               | M2    | one snapshot source for both; a status frame every 5 s             |
 | `POST /recording/stop`                                 | M2    | force-finalize, and stop an output the machine lost track of       |
 | `GET /matches`, `/matches/{id}`, `/markers`, `/pauses` | M2    | filters: `bucket`, `result`, `q`, `from`, `to`                     |
-| `PATCH`, `DELETE /matches/{id}`                        | M2    | star; delete under the maintenance lock, files before rows         |
+| `PATCH`, `DELETE /matches/{id}`                        | M2    | star; delete under the lock, files before rows, or 202 queued      |
 | `GET /matches/{id}/video/stream`                       | M2    | HTTP Range, capped at 4 MB a response                              |
 | `GET /buckets/counts`                                  | M2    | always all seven keys                                              |
 | `GET /clips`, `/matches/{id}/clips`, `PATCH`, `DELETE` | M2    | `clip.deleted` goes to every open view                             |
@@ -135,9 +135,14 @@ renderer's client code is unchanged apart from the port.
 
 The frames on `/ws` are `status`, `match.recorded`, `match.deleted`, `match.enriched`,
 `match.enrichFailed`, `clip.created`, `clip.progress`, `clip.ready`, `clip.deleted`,
-`retention.swept` and `error` (the low-disk warning). A delete can wait minutes behind an archive
-pass that holds the maintenance lock, so the window doesn't time it out; `match.deleted` tells
-every open view when it lands. A client that stops reading is dropped rather than waited on, because events are
+`delete.failed`, `retention.swept` and `error` (the low-disk warning). An archive pass holds the
+maintenance lock for minutes, so deletes go through a queue in the core (`bridge.DeleteQueue`): one
+worker runs them in the order they came, a request waits at most half a minute for its own and is
+then answered 202 `queued`, and `/status` lists the pending ids so the window marks those rows.
+`match.deleted` / `clip.deleted` tell every open view when a delete lands, and `delete.failed` says
+why a queued one didn't, kept for the next window when none is open. A quit gives the pending deletes
+ten seconds to run once the storage passes stop, and the unattended update install waits until none
+is left. A client that stops reading is dropped rather than waited on, because events are
 published from inside the state machine.
 
 ## Background work
