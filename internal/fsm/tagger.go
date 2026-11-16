@@ -137,8 +137,14 @@ func emitBeyondMark(markers []PendingMarker, kind string, mark *highWaterCounter
 	return markers
 }
 
+// maxMarkersPerJump bounds the markers one counter jump emits. A real jump between two frames is a few
+// at most, a fight batched into one tick by dropped frames, so only a corrupt counter gets near it.
+// Without a bound such a counter would have the machine emit and journal a marker per unit under its
+// lock for as long as the number is large. The caller still moves the mark to the new total.
+const maxMarkersPerJump = 10
+
 func emitIncrements(markers []PendingMarker, kind string, delta int, offset float64, gameClock *int) []PendingMarker {
-	for range delta {
+	for range min(delta, maxMarkersPerJump) {
 		markers = append(markers, gsiMarker(kind, offset, gameClock))
 	}
 	return markers
