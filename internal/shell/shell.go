@@ -383,21 +383,21 @@ func (s *Shell) addWindow(window *application.WebviewWindow) bool {
 
 // rememberPlacement records where the window is, for the one that replaces it. A maximised or
 // minimised window is remembered at the place it restores to, so one maximised on another display
-// comes back on that display. A window Win32 can't be asked about keeps the rectangle remembered
-// before.
+// comes back on that display. A window Win32 can't be asked about keeps everything remembered before,
+// maximised or not: a second closing event for a window already torn down has no handle to ask, and
+// must not undo what the first one recorded.
 func (s *Shell) rememberPlacement(window *application.WebviewWindow) {
 	p, ok := readPlacement(window)
+	if !ok {
+		return
+	}
+	physical, maximised := normalBounds(p)
 	var bounds *rect
-	var maximised bool
-	if ok {
-		var physical rect
-		physical, maximised = normalBounds(p)
-		// Converted the way Wails converts GetWindowRect for Bounds, so the rectangle is in the units
-		// a window is created in and the work areas are measured in.
-		b := s.app.Screen.PhysicalToDipRect(application.Rect{X: physical.X, Y: physical.Y, Width: physical.Width, Height: physical.Height})
-		if b.Width > 0 && b.Height > 0 {
-			bounds = &rect{X: b.X, Y: b.Y, Width: b.Width, Height: b.Height}
-		}
+	// Converted the way Wails converts GetWindowRect for Bounds, so the rectangle is in the units a
+	// window is created in and the work areas are measured in.
+	b := s.app.Screen.PhysicalToDipRect(application.Rect{X: physical.X, Y: physical.Y, Width: physical.Width, Height: physical.Height})
+	if b.Width > 0 && b.Height > 0 {
+		bounds = &rect{X: b.X, Y: b.Y, Width: b.Width, Height: b.Height}
 	}
 
 	s.placementMu.Lock()
