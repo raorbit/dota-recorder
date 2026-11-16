@@ -501,6 +501,29 @@ func TestUnfinishedCopiesLeftByAnEarlierRunAreDeleted(t *testing.T) {
 	}
 }
 
+// A run that ended mid-copy was most likely moving the oldest unstarred recording, the same one the
+// budget sweep evicts first. Its copy has to go before the sweep deletes that recording and nulls its
+// row: after that nothing names the copy, and it would stay on the archive drive for good.
+func TestTheUnfinishedCopyOfTheRecordingTheSweepEvictsGoesInTheSamePass(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 1) // the budget is 1 GiB on each drive
+	f.setCapGB(1)
+	oldest := f.seedIn(f.videoDir, "a.mp4", "a.jpg", gib, 1_000, false)
+	f.seedIn(f.videoDir, "b.mp4", "b.jpg", gib, 2_000, false)
+	f.seedIn(f.videoDir, "c.mp4", "c.jpg", gib, 3_000, false)
+	video := plantFile(t, filepath.Join(archive, prefixed(oldest, "a.mp4")+partialSuffix))
+	thumb := plantFile(t, filepath.Join(archive, "thumbs", prefixed(oldest, "a.jpg")+partialSuffix))
+
+	f.archive(f.archiver(f.sweeper()))
+
+	if f.match(oldest).VideoPath != "" {
+		t.Fatal("the oldest should be swept")
+	}
+	if exists(video) || exists(thumb) {
+		t.Fatal("the swept recording's unfinished copies should be deleted")
+	}
+}
+
 // An archive folder can be the user's own, a whole drive even, and other tools give their in-flight
 // files the same suffix. Only the exact copy this archiver writes for a row whose own file is still in
 // place may go; anything that merely looks like one stays.
