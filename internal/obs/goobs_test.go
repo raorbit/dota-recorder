@@ -265,6 +265,29 @@ func TestARequestStuckInFlightMakesLaterCallsFailFast(t *testing.T) {
 	}
 }
 
+// A request that never got its turn, or got it too late to be answered, must say so, so the render probe
+// doesn't read a busy connection as a renderer that refused to draw.
+func TestARequestThatWaitedBehindAnotherTimesOutAsQueued(t *testing.T) {
+	f := newFakeServer(t)
+	f.respond = func(string, json.RawMessage) (int, any, bool) { return 0, nil, false }
+	c := dialFake(t, f, 30*time.Second, connectConfig{})
+	stuck := make(chan error, 1)
+	go func() {
+		_, err := c.GetRecordStatus(time.Second)
+		stuck <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // the first request holds the connection
+
+	err := c.SaveSourceScreenshot("Dota", "png", `C:\x.png`, 64, 36, 100*time.Millisecond)
+
+	if !errors.Is(err, errQueued) || !errors.Is(err, errTimeout) {
+		t.Fatalf("err = %v, want a queued timeout", err)
+	}
+	if first := <-stuck; !errors.Is(first, errTimeout) || errors.Is(first, errQueued) {
+		t.Fatalf("the request OBS had for its whole budget: err = %v, want a plain timeout", first)
+	}
+}
+
 // The hazard this whole guard exists for: a response that lands after the library gave up has no
 // reader, and would wedge goobs for good. The connection must be dropped instead.
 func TestALateResponseCannotWedgeTheClient(t *testing.T) {

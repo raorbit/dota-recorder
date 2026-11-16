@@ -32,8 +32,9 @@ func currentSceneName(c client, timeout time.Duration) string {
 // is 0x0 and OBS refuses to shoot it, whereas a scene always renders, black when nothing is hooked.
 // That is what lets a refusal mean the renderer is gone.
 //
-// A timeout counts as a refusal, as OBS has a scene and didn't draw it in time. Any other error comes
-// back to the caller as unknown.
+// A timeout counts as a refusal, as OBS has a scene and didn't draw it in time, unless the request
+// spent its budget waiting behind another one: OBS never had a fair chance to draw it, so that and any
+// other error come back to the caller as unknown.
 func screenshotProgramScene(c client, tempPrefix, format string, width, height int, timeout time.Duration, read func(path string) (float64, error)) (shotOutcome, float64, error) {
 	scene := currentSceneName(c, timeout)
 	if scene == "" {
@@ -49,6 +50,9 @@ func screenshotProgramScene(c client, tempPrefix, format string, width, height i
 	defer os.Remove(path)
 
 	if err := c.SaveSourceScreenshot(scene, format, path, width, height, timeout); err != nil {
+		if errors.Is(err, errQueued) {
+			return shotNoScene, 0, err
+		}
 		if errors.Is(err, errTimeout) || isRejected(err) {
 			return shotRefused, 0, nil
 		}
