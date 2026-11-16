@@ -274,6 +274,13 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    `settings.json.before-merge`, which makes the merge refuse: the undo then puts that back on its
    own, keeping the settings the merge had written as `settings.json.after-merge`, or removes it
    when a crash cut the copy short, and says which. The database is then as the merge found it.
+   An undo that was itself interrupted is finished the same way, by running it again. An undo, a
+   merge again and a second undo keep each merged library: before it changes anything, the merge
+   moves what the earlier undo left under the `.after-merge` names, the database with its `-wal`
+   and `-shm` files and the settings, to the same names followed by the date and time that
+   database was last written, `dota-recorder.sqlite.after-merge.<date>-<time>` and
+   `settings.json.after-merge.<date>-<time>`, and says where they went. Nothing is deleted, and a
+   move cut short is finished under the same names by the next merge or undo.
    Never rename these files by hand. Each database has to move together with its `-wal` and
    `-shm` files: the backup renamed into place beside the merged database's log has that log
    replayed into it, which corrupts it, and the backup moved without its own log loses the rows
@@ -299,7 +306,8 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      everything, whatever the cap says. Decide which recordings must stay, then: run
      `go run ./tools/import-legacy -undo-merge-back`; star the soak's recordings in the Go app's
      window (`bin\dotarec.exe`) and 0.1.x's own in 0.1.x's window; quit both from their tray icons;
-     run `go run ./tools/import-legacy -merge-back` again, which carries the stars. A starred
+     run `go run ./tools/import-legacy -merge-back` again, which carries the stars and moves the
+     first undo's `.after-merge` files to dated names, so this merge can be undone in turn. A starred
      recording still counts against the budget, so the first sweep then deletes that much more of
      the unstarred ones, oldest first. To let it delete the oldest instead, start 0.1.x as it is.
 

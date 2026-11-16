@@ -251,6 +251,7 @@ func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 	fmt.Printf("0.1.x's database and settings from before are kept beside them:\n  %s\n  %s\n"+
 		"To undo this, run again with -undo-merge-back while both apps are closed. Don't rename them by hand.\n",
 		result.BackupPath, result.SettingsBackupPath)
+	printEarlierUndo(result.EarlierUndo)
 	fmt.Println(budgetAdvice(result, filepath.Join(source, "settings.json")))
 	return nil
 }
@@ -322,6 +323,7 @@ func runUndoMergeBack(source, dataDir, databaseName, videoDir string) error {
 			}
 		}
 	}
+	printEarlierUndo(result.EarlierUndo)
 	if result.RecordedSince > 0 {
 		fmt.Printf("%s 0.1.x recorded after the merge %s only in the merged database. Their files stay where "+
 			"they are, and 0.1.x's next start adopts those in its video folder as bare recordings, without "+
@@ -333,6 +335,17 @@ func runUndoMergeBack(source, dataDir, databaseName, videoDir string) error {
 			"release had already run on: the merge-back waits for it.\n", legacy.ReleaseMarkerName)
 	}
 	return nil
+}
+
+// printEarlierUndo says where an earlier undo's merged library went, so it isn't taken for lost.
+func printEarlierUndo(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	fmt.Println("The merged library an earlier undo kept is now, whole and with its log, at:")
+	for _, path := range paths {
+		fmt.Println("  " + path)
+	}
 }
 
 func plural(n int, one, many string) string {

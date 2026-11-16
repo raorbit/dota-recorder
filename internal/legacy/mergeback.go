@@ -147,6 +147,9 @@ type MergeResult struct {
 	// BackupPath and SettingsBackupPath are 0.1.x's database and settings from before, blank when
 	// there was nothing to bring back and nothing was changed.
 	BackupPath, SettingsBackupPath string
+	// EarlierUndo is where the merged library an earlier undo kept under undoneSuffix now is, so an
+	// undo of this merge can keep its own there.
+	EarlierUndo []string
 }
 
 // changesSomething reports whether the merge has anything to write.
@@ -247,6 +250,12 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	}
 	updated, err := addOwnFolders(fields, old, own, &result)
 	if err != nil {
+		return MergeResult{}, err
+	}
+
+	// An earlier undo's merged library goes aside first, before anything else changes. An undo of
+	// this merge then finds those names free, and whatever it finds there is its own.
+	if result.EarlierUndo, err = setEarlierUndoAside(target+undoneSuffix, settingsPath+undoneSuffix, true, true); err != nil {
 		return MergeResult{}, err
 	}
 
@@ -1002,6 +1011,9 @@ type UndoResult struct {
 	// RemovedIncompleteCopy is set when the copy of 0.1.x's settings that merge-back kept had been
 	// cut short, and was removed: settings.json was then still the one it found.
 	RemovedIncompleteCopy bool
+	// EarlierUndo is where the files an earlier undo kept under undoneSuffix now are, so this one
+	// could keep its own there.
+	EarlierUndo []string
 }
 
 // UndoMergeBack puts 0.1.x's library back as the merge-back found it. Neither app may be running.
@@ -1020,28 +1032,51 @@ func UndoMergeBack(ctx context.Context, opts MergeOptions) (UndoResult, error) {
 
 	if _, err := os.Stat(backup); err != nil {
 		if _, settingsErr := os.Stat(settingsBackup); settingsErr == nil {
-			return undoSettings(settingsPath, settingsBackup, settingsAfter)
+			return undoSettings(settingsPath, settingsBackup, settingsAfter, after)
 		}
 		return UndoResult{}, fmt.Errorf("%w: %s isn't there", ErrNothingToUndo, backup)
 	}
-	for _, path := range []string{after, after + "-wal", after + "-shm", settingsAfter} {
-		if _, err := os.Stat(path); err == nil {
-			return UndoResult{}, fmt.Errorf("%s is there from an earlier undo. Move it somewhere else first", path)
-		}
-	}
 	_, statErr := os.Stat(target)
 	merged := statErr == nil
-	if !merged {
+	_, settingsErr := os.Stat(settingsPath)
+	var result UndoResult
+	if merged {
+		// The merge sets an earlier undo's files aside before it changes anything, so these are only
+		// there when something else left them. While the merged database is still under the real
+		// name, this undo hasn't moved anything yet, and none of them is its own.
+		earlier, err := setEarlierUndoAside(after, settingsAfter, true, settingsErr == nil)
+		if err != nil {
+			return UndoResult{}, err
+		}
+		result.EarlierUndo = earlier
+	} else {
 		// A merge stopped between its two renames leaves no database under the real name, and its
-		// backup is the library to put back. Only a log left on its own would be in the way.
+		// backup is the library to put back. So does this undo stopped between its own two, and then
+		// the database under undoneSuffix is the merged one it set aside. Only a log left on its own
+		// would be in the way. Settings there while settings.json is too would be replaced by the
+		// merged ones, so they go aside like an earlier undo's.
 		for _, suffix := range sidecarSuffixes[1:] {
 			if _, err := os.Stat(target + suffix); err == nil {
 				return UndoResult{}, fmt.Errorf("%s is there without its database. Move it somewhere else first", target+suffix)
 			}
 		}
+		earlier, err := setEarlierUndoAside(after, settingsAfter, false, settingsErr == nil)
+		if err != nil {
+			return UndoResult{}, err
+		}
+		result.EarlierUndo = earlier
+		if _, err := os.Stat(after); err == nil {
+			result.AfterPath = after
+		}
 	}
 
-	var result UndoResult
+	if !merged && result.AfterPath != "" {
+		since, err := countRecordedSince(ctx, after, settingsBackup)
+		if err != nil {
+			return UndoResult{}, err
+		}
+		result.RecordedSince = since
+	}
 	if merged {
 		since, err := countRecordedSince(ctx, target, settingsBackup)
 		if err != nil {
@@ -1083,7 +1118,7 @@ func UndoMergeBack(ctx context.Context, opts MergeOptions) (UndoResult, error) {
 // back after a rename failed. The database is the one the merge found, and settings.json may be the
 // merged one. Left as it was, the copy made the merge refuse to run again, and with no database
 // backup the undo found nothing to do.
-func undoSettings(settingsPath, settingsBackup, settingsAfter string) (UndoResult, error) {
+func undoSettings(settingsPath, settingsBackup, settingsAfter, after string) (UndoResult, error) {
 	result := UndoResult{SettingsOnly: true}
 	content, err := os.ReadFile(settingsBackup)
 	if err != nil {
@@ -1100,13 +1135,29 @@ func undoSettings(settingsPath, settingsBackup, settingsAfter string) (UndoResul
 		result.RemovedIncompleteCopy = true
 		return result, nil
 	}
-	if _, err := os.Stat(settingsAfter); err == nil {
-		return UndoResult{}, fmt.Errorf("%s is there from an earlier undo. Move it somewhere else first", settingsAfter)
+	// With settings.json gone, settings under undoneSuffix are the merged ones an undo stopped after
+	// setting aside, and only the copy is left to put back. With it there, they are an earlier
+	// undo's.
+	if _, err := os.Stat(settingsPath); err == nil {
+		earlier, err := setEarlierUndoAside(after, settingsAfter, false, true)
+		if err != nil {
+			return UndoResult{}, err
+		}
+		result.EarlierUndo = earlier
+	}
+	// The database under undoneSuffix is then the merged one an undo stopped after setting aside,
+	// once it had put the one from before the merge back: the merge sets an earlier undo's aside
+	// before it changes anything.
+	if _, err := os.Stat(after); err == nil {
+		result.AfterPath = after
+		result.SettingsOnly = false
 	}
 	if err := rename(settingsPath, settingsAfter); err == nil {
 		result.SettingsAfterPath = settingsAfter
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return UndoResult{}, fmt.Errorf("set the merged settings aside: %w", err)
+	} else if _, err := os.Stat(settingsAfter); err == nil {
+		result.SettingsAfterPath = settingsAfter
 	}
 	if err := rename(settingsBackup, settingsPath); err != nil {
 		return UndoResult{}, errors.Join(fmt.Errorf("put 0.1.x's settings from before the merge back: %w", err),
@@ -1128,6 +1179,92 @@ func redoSwap(target, backup, after string, merged bool) error {
 		return fmt.Errorf("move the merged database back from %s: %w", after, err)
 	}
 	return nil
+}
+
+// setEarlierUndoAside moves what an earlier undo kept under undoneSuffix, the merged database with
+// its log and shared-memory files and the merged settings, to the same names followed by the date
+// and time that database was last written (or, without one, those settings). The undo of the merge
+// after it then has those names to itself, and nothing is replaced or deleted: an undo, a star and a
+// merge again need no renaming by hand, however often they are repeated. withDatabase and
+// withSettings say which of the two to move: a file there whose own is gone from the real name is
+// the current undo's, half done, and stays.
+//
+// The database moves last, so a move cut short at any point still has it under undoneSuffix, with
+// the same time on it, and the next run finishes the move under the same name. A name that is
+// already taken by something else refuses the whole move first. A rename that fails puts back what
+// this run moved.
+func setEarlierUndoAside(after, settingsAfter string, withDatabase, withSettings bool) ([]string, error) {
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	anchor := ""
+	if withDatabase {
+		if exists(after) {
+			anchor = after
+		} else {
+			for _, suffix := range sidecarSuffixes[1:] {
+				if exists(after + suffix) {
+					return nil, fmt.Errorf("%s is there without its database. Move it somewhere else first", after+suffix)
+				}
+			}
+		}
+	}
+	if anchor == "" && withSettings && exists(settingsAfter) {
+		anchor = settingsAfter
+	}
+	if anchor == "" {
+		return nil, nil
+	}
+	info, err := os.Stat(anchor)
+	if err != nil {
+		return nil, fmt.Errorf("read the date of an earlier undo's %s: %w", filepath.Base(anchor), err)
+	}
+	stamp := "." + info.ModTime().Format("20060102-150405")
+
+	type move struct{ from, to string }
+	var moves []move
+	var kept []string
+	if withSettings {
+		moves = append(moves, move{settingsAfter, settingsAfter + stamp})
+	}
+	if anchor == after {
+		for _, suffix := range sidecarSuffixes[1:] {
+			moves = append(moves, move{after + suffix, after + stamp + suffix})
+		}
+		moves = append(moves, move{after, after + stamp})
+		kept = append(kept, after+stamp)
+	}
+	if withSettings {
+		kept = append(kept, settingsAfter+stamp)
+	}
+	for _, m := range moves {
+		if exists(m.from) && exists(m.to) {
+			return nil, fmt.Errorf("%s is there from an earlier undo, and %s, where it would go, is taken. "+
+				"Move one of them somewhere else first", m.from, m.to)
+		}
+	}
+	var done []move
+	for _, m := range moves {
+		if !exists(m.from) {
+			continue // there is none, or a run cut short moved it already
+		}
+		if err := rename(m.from, m.to); err != nil {
+			failure := fmt.Errorf("move an earlier undo's %s aside to %s: %w", filepath.Base(m.from), m.to, err)
+			for i := len(done) - 1; i >= 0; i-- {
+				failure = errors.Join(failure, restoreFile(done[i].to, done[i].from))
+			}
+			return nil, failure
+		}
+		done = append(done, m)
+	}
+	var out []string
+	for _, path := range kept {
+		if exists(path) {
+			out = append(out, path)
+		}
+	}
+	return out, nil
 }
 
 // restoreFile moves a file back, ignoring one that was never moved.
