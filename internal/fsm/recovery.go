@@ -3,7 +3,9 @@ package fsm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -498,21 +500,71 @@ func (r *Recovery) isGenuineMoveResidue(path, prefix, rowVideoPath, owner string
 }
 
 // isAttributableToLostVideo is the re-link version: the row's file is gone, so its stored fields
-// stand in for it. A row with no recorded name can never attribute a file.
+// stand in for it. A row with no recorded name can never attribute a file. While the folder the row's
+// file was in can't be reached (its drive unplugged, say), the copy must also not end in zeros: every
+// 0.1.x archiver up to 0.1.20 wrote its copy straight under the final "<id>-name" with CopyFileEx,
+// which sizes the file to full length before it writes to it, so a copy cut short there is full size
+// with a zeroed tail, and the row waits for its own file to come back. A recording an OS crash cut
+// short can end in zeros too, and with the original out of reach the two can't be told apart. Once
+// that folder is there without the file, the file is gone for good, and this is the row's recording
+// either way, whole or not.
 func (r *Recovery) isAttributableToLostVideo(path, prefix, rowVideoPath string, storedSize *int64, owner string) bool {
 	remainder, ok := leftoverRemainder(filepath.Base(path), prefix)
 	if !ok || strings.TrimSpace(rowVideoPath) == "" || remainder != filepath.Base(rowVideoPath) {
 		return false
 	}
-	if storedSize == nil {
-		return true // the basename match is the best attribution left
+	// With no recorded size to compare, the basename match and the file's end are all that's left.
+	if storedSize != nil {
+		info, err := os.Stat(path)
+		if err != nil {
+			r.log.Warn("fsm: could not stat an archive leftover", "path", path, "owner", owner, "err", err)
+			return false
+		}
+		if info.Size() != *storedSize {
+			return false
+		}
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		r.log.Warn("fsm: could not stat an archive leftover", "path", path, "owner", owner, "err", err)
+	return folderReachable(rowVideoPath) || endsInData(path)
+}
+
+// folderReachable reports whether the folder path is in is there: then a missing file was deleted or
+// moved off it, not left on a drive that is unplugged. The sweeper tells the two apart the same way.
+func folderReachable(path string) bool {
+	parent := filepath.Dir(path)
+	if parent == path || (parent == "." && !strings.ContainsAny(path, `\/`)) {
 		return false
 	}
-	return info.Size() == *storedSize
+	info, err := os.Stat(parent)
+	return err == nil && info.IsDir()
+}
+
+// tailSampleBytes is how much of a copy's end endsInData reads, as 0.1.x does.
+const tailSampleBytes = 64 * 1024
+
+// endsInData reports whether the last 64 KiB of path hold a byte that isn't zero. A file that is
+// empty or can't be read doesn't.
+func endsInData(path string) bool {
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return false
+	}
+	at := max(0, info.Size()-tailSampleBytes)
+	tail := make([]byte, info.Size()-at)
+	n, err := file.ReadAt(tail, at)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false
+	}
+	for _, b := range tail[:n] {
+		if b != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func leftoverRemainder(name, prefix string) (string, bool) {
