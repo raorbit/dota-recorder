@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -149,9 +152,9 @@ func Load(dir, defaultVideoDir string, logger *slog.Logger) (*Store, error) {
 	}
 	store := &Store{file: filepath.Join(dir, fileName), log: logger}
 
-	loaded := readOrNil(store.file)
+	loaded := readOrNil(store.file, logger)
 	if loaded == nil {
-		if loaded = readOrNil(store.file + bakSuffix); loaded != nil {
+		if loaded = readOrNil(store.file+bakSuffix, logger); loaded != nil {
 			logger.Warn("settings: settings.json unreadable, recovered from its backup")
 			// Heal the primary without rolling the backup, which is currently the only good copy.
 			// Left corrupt, the next save would copy it over that backup.
@@ -169,18 +172,98 @@ func Load(dir, defaultVideoDir string, logger *slog.Logger) (*Store, error) {
 	return store, nil
 }
 
-// readOrNil parses a settings file, or returns nil when it is absent, unreadable or corrupt. Decoding
-// over the defaults means a key the file doesn't have keeps its default.
-func readOrNil(path string) *Settings {
+// readOrNil parses a settings file, or returns nil when it is absent, unreadable or not a JSON object.
+func readOrNil(path string, logger *slog.Logger) *Settings {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	parsed := defaults()
-	if err := json.Unmarshal(content, &parsed); err != nil {
+	parsed, err := Decode(content, logger.With("file", filepath.Base(path)))
+	if err != nil {
 		return nil
 	}
-	return &parsed
+	return parsed
+}
+
+// Decode reads the content of a settings.json over the defaults, so a key the file doesn't have keeps
+// its default. Only content that isn't a JSON object is an error.
+//
+// A key counts only when it is exactly one of the settings, as 0.1.x's reader has it. encoding/json
+// matches keys ignoring case and lets the last one win, so a hand edit that left "retentionCapGB": 40
+// beside "retentionCapGb": 400 would have this app sweep to 40 GB where 0.1.x keeps 400, and write 40
+// back. A value of the wrong type costs only its own setting, which keeps its default: decoding the
+// file as a whole, one stray value lost every setting, the archive drives, the account and the GSI
+// token among them, and the next save wrote the defaults over the file. Each key left out is logged
+// by name, never with its value, which can be a token.
+func Decode(content []byte, logger *slog.Logger) (*Settings, error) {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(content, &fields); err != nil {
+		return nil, err
+	}
+	parsed := defaults()
+	value := reflect.ValueOf(&parsed).Elem()
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		index, declared := declaredKeys[key]
+		if !declared {
+			// Any other key is one this build doesn't have, a newer 0.1.x's say, and is left out
+			// as it always was.
+			for name := range declaredKeys {
+				if strings.EqualFold(key, name) {
+					logger.Warn("settings: ignored a key that only differs from a setting's in letter case",
+						"key", key, "setting", name)
+					break
+				}
+			}
+			continue
+		}
+		if !decodeField(fields[key], value.Field(index)) {
+			logger.Warn("settings: ignored a value that doesn't fit its setting, which keeps its default", "key", key)
+		}
+	}
+	return &parsed, nil
+}
+
+// declaredKeys maps each key of the settings file to its field in Settings.
+var declaredKeys = func() map[string]int {
+	keys := map[string]int{}
+	fields := reflect.TypeFor[Settings]()
+	for i := range fields.NumField() {
+		if name, _, _ := strings.Cut(fields.Field(i).Tag.Get("json"), ","); name != "" && name != "-" {
+			keys[name] = i
+		}
+	}
+	return keys
+}()
+
+// decodeField decodes raw into field, changing it only when the whole value decodes. It starts from
+// the field's current value, so a null leaves a number or a string as it was, as encoding/json does.
+func decodeField(raw json.RawMessage, field reflect.Value) bool {
+	decode := func(raw []byte) bool {
+		decoded := reflect.New(field.Type())
+		decoded.Elem().Set(field)
+		if json.Unmarshal(raw, decoded.Interface()) != nil {
+			return false
+		}
+		field.Set(decoded.Elem())
+		return true
+	}
+	if decode(raw) {
+		return true
+	}
+	// 0.1.x reads a whole number in quotes as that number, so a cap a hand edit quoted works there,
+	// and here it must not fall back to the 50 GB default.
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	if _, err := strconv.ParseInt(text, 10, 64); err != nil {
+		return false
+	}
+	return decode([]byte(text))
 }
 
 // backfill repairs what a legacy or hand-edited file can leave out or zero.
