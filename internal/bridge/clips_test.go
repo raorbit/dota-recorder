@@ -74,11 +74,12 @@ func outsideClipFile(t *testing.T, f *clipFixture, name string) string {
 	return path
 }
 
-// tapEvents registers a session on the Hub directly, so a test sees what a window would be sent
-// without opening a socket.
+// tapEvents registers a session on the Hub directly, so a test sees what the library's socket would
+// be sent without opening one.
 func tapEvents(t *testing.T, hub *Hub) *session {
 	t.Helper()
 	s := newSession()
+	s.takesKept = true
 	if !hub.add(s) {
 		t.Fatal("the hub refused a session")
 	}
