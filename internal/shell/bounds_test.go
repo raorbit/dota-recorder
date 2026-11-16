@@ -2,6 +2,56 @@ package shell
 
 import "testing"
 
+func TestNormalBounds(t *testing.T) {
+	// A primary display with the taskbar along its left edge, and a second display to its right with
+	// no taskbar, so its work area is the whole display.
+	primary, primaryWork := rect{0, 0, 1920, 1080}, rect{48, 0, 1872, 1080}
+	second := rect{1920, 0, 2560, 1440}
+	cases := []struct {
+		name          string
+		p             placement
+		want          rect
+		wantMaximised bool
+	}{
+		{
+			"a window in its normal state is where it is",
+			placement{showCmd: swShowNormal, normal: rect{0, 0, 900, 600}, current: rect{2100, 200, 1280, 820}, monitor: second, work: second},
+			rect{2100, 200, 1280, 820}, false,
+		},
+		{
+			"a window snapped to a side stays where it was snapped",
+			placement{showCmd: swShowNormal, normal: rect{300, 200, 1280, 820}, current: rect{1920, 0, 1280, 1440}, monitor: second, work: second},
+			rect{1920, 0, 1280, 1440}, false,
+		},
+		{
+			"a window maximised on the second display goes back to its place there",
+			placement{showCmd: swShowMaximized, normal: rect{2100, 200, 1280, 820}, current: rect{1912, -8, 2576, 1456}, monitor: second, work: second},
+			rect{2100, 200, 1280, 820}, true,
+		},
+		{
+			"workspace coordinates are moved out by the taskbar beside them",
+			placement{showCmd: swShowMaximized, normal: rect{52, 100, 1280, 820}, current: rect{40, -8, 1888, 1096}, monitor: primary, work: primaryWork},
+			rect{100, 100, 1280, 820}, true,
+		},
+		{
+			"a minimised window that was maximised comes back maximised",
+			placement{showCmd: swShowMinimized, flags: wpfRestoreToMaximized, normal: rect{2100, 200, 1280, 820}, current: rect{-32000, -32000, 160, 28}, monitor: second, work: second},
+			rect{2100, 200, 1280, 820}, true,
+		},
+		{
+			"a minimised window that wasn't comes back to its place",
+			placement{showCmd: swShowMinimized, normal: rect{2100, 200, 1280, 820}, current: rect{-32000, -32000, 160, 28}, monitor: second, work: second},
+			rect{2100, 200, 1280, 820}, false,
+		},
+	}
+	for _, tc := range cases {
+		got, maximised := normalBounds(tc.p)
+		if got != tc.want || maximised != tc.wantMaximised {
+			t.Errorf("%s: got %v maximised=%v, want %v maximised=%v", tc.name, got, maximised, tc.want, tc.wantMaximised)
+		}
+	}
+}
+
 func TestRestorableBounds(t *testing.T) {
 	primary := rect{X: 0, Y: 0, Width: 1920, Height: 1040}
 	second := rect{X: 1920, Y: 0, Width: 2560, Height: 1400}
