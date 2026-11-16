@@ -1,51 +1,12 @@
 import { useEffect, useState } from 'react';
 import './general-settings.css';
 import { useLibraryStore } from '../../store/library';
-import type { UpdateState } from '../../api/bridge-contract';
+import { updateSummary } from '../../lib/update-summary';
 
 // General (app behavior) settings. These are OS/window-level prefs the Electron main
 // process owns over IPC (window.dotarec), NOT the core's /settings — launch-at-login,
 // auto-update, and tray behavior are desktop concerns the core knows nothing about. Outside
 // Electron (plain browser dev) window.dotarec is undefined, so the controls degrade to disabled.
-
-// Map an update snapshot to the status card's title + description. `autoOn` disambiguates the
-// 'available' state, which persists without a download in two cases: auto-update is off (manual
-// "Check now" found one) or the download is deferred because a match is recording.
-function updateSummary(u: UpdateState | null, autoOn: boolean): { title: string; desc: string } {
-  switch (u?.status) {
-    case 'checking':
-      return { title: 'Checking for updates…', desc: 'Looking for a newer version.' };
-    case 'available':
-      return {
-        title: `Update available — v${u.version ?? ''}`,
-        desc: u.recording
-          ? "The download will start once you're not recording."
-          : u.unreachable
-            ? 'The download will start once the recorder is responding again.'
-            : autoOn
-              ? 'Starting download…'
-              : 'Turn on Automatic updates to download and install it.',
-      };
-    case 'downloading':
-      return { title: `Downloading update… ${u.percent ?? 0}%`, desc: 'You can keep using the app.' };
-    case 'downloaded':
-      return {
-        title: `Update ready — v${u.version ?? ''}`,
-        desc: autoOn
-          ? 'Restart to finish installing, or leave it: it installs on its own once the app has sat idle in the tray for a while.'
-          : 'Restart to finish installing.',
-      };
-    case 'error':
-      return { title: 'Update check failed', desc: u.error ?? 'Something went wrong.' };
-    case 'not-available':
-      return { title: 'Up to date', desc: "You're on the latest version." };
-    case 'idle':
-    default:
-      // Before the first check completes (and all session, if auto-update is off) — don't claim
-      // "up to date" without having actually checked.
-      return { title: 'Not checked yet', desc: 'No update check has completed yet.' };
-  }
-}
 
 export function GeneralSettings(): React.JSX.Element {
   // null = not yet loaded (the toggle is disabled until we know the real OS state).
