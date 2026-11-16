@@ -67,7 +67,9 @@ var appOnlyBasename = regexp.MustCompile(
 // video folder that had none when that boot began. So while the video folder had no stored floor at
 // this boot's start and such a recording waits, the release waits too: a file released now would be
 // there for that link to take. With a stored floor it doesn't wait, since a released file sits below
-// that floor, where no link or import reaches.
+// that floor, where no link or import reaches. Nothing bounds that wait (a video folder on a drive
+// that mounts after sign-in can't be read at any boot), so until the release has run in this process,
+// retention is held off the rows it would look at (AdoptedRowsHeldBefore).
 //
 // The marker is written only once the transaction commits, so a boot that fails retries. The cutoff
 // is the earliest floor the floors file held before this boot changed it, so a retry never releases
@@ -78,10 +80,17 @@ var appOnlyBasename = regexp.MustCompile(
 // before time sync) would release nothing and still write the marker.
 func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	if adoptedRowsReleased(r.dataDir) {
+		r.adoptedHeldBefore.Store(math.MinInt64)
 		return
 	}
 	// Read before the scan below adds or drops a root's floor.
 	before := r.floorsBeforeThisBoot()
+	cutoff := int64(math.MaxInt64)
+	for _, from := range before {
+		cutoff = min(cutoff, from)
+	}
+	// From here on retention is held off only the rows this release looks at.
+	r.adoptedHeldBefore.Store(cutoff)
 	config := r.settings.Get()
 	var archives []string
 	for _, location := range config.StorageLocations {
@@ -104,10 +113,6 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 			r.log.Info("fsm: releasing the rows adopted before the adoption floors once no crashed recording waits in the journal for a video folder with no floor")
 			return
 		}
-	}
-	cutoff := int64(math.MaxInt64)
-	for _, from := range before {
-		cutoff = min(cutoff, from)
 	}
 	adopted, err := r.store.FindAdoptedBefore(ctx, cutoff)
 	if err != nil {
@@ -173,6 +178,8 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 		failed(err)
 		return
 	}
+	// Released: what is left is the library's, the marker or not.
+	r.adoptedHeldBefore.Store(math.MinInt64)
 	for _, row := range deleted {
 		r.log.Warn("fsm: removed a match row adopted before the adoption floors, maybe the user's own recording; its file stays where it is",
 			"match", row.ID, "path", row.VideoPath)
@@ -188,6 +195,26 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	if err := writeAdoptionRelease(path, r.now(), released); err != nil {
 		r.log.Warn("fsm: could not record that the rows adopted before the adoption floors are released; the next boot looks again",
 			"path", path, "err", err)
+	}
+}
+
+// AdoptedRowsHeldBefore is for retention. While the release is still owed in this process (it hasn't
+// run yet, or it waits or failed), an unstarred gsi_only row created before the time this returns
+// (store.Match.AdoptedBefore) is one the release may take out, maybe the user's own OBS recording,
+// and the sweeper must not delete it nor the archiver move it: either would do to the user's file
+// what the release exists to stop. Once the release has run, or when none is owed, it returns
+// math.MinInt64, which holds no row.
+func (r *Recovery) AdoptedRowsHeldBefore() int64 {
+	return r.adoptedHeldBefore.Load()
+}
+
+// holdAdoptedRowsUntilReleased starts the hold when a release is owed, as the Recovery is built:
+// before ReconcileFolders gets to the release, and so before any retention pass can run. Until the
+// release reads the floors it is held off every adopted row.
+func (r *Recovery) holdAdoptedRowsUntilReleased() {
+	r.adoptedHeldBefore.Store(math.MinInt64)
+	if !adoptedRowsReleased(r.dataDir) {
+		r.adoptedHeldBefore.Store(math.MaxInt64)
 	}
 }
 

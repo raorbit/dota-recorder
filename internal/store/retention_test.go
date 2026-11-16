@@ -1,6 +1,9 @@
 package store
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func insertSweepMatch(t *testing.T, s *Store, videoPath, thumbPath string, size *int64, starred bool, playedAt int64) int64 {
 	t.Helper()
@@ -274,5 +277,38 @@ func TestClipSweepCandidatesAreUnstarredWithAFileOldestFirst(t *testing.T) {
 	}
 	if len(candidates) != 2 || candidates[0].ID != older || candidates[1].ID != newer {
 		t.Fatalf("candidates = %+v", candidates)
+	}
+}
+
+// A retention pass tells the rows the one-time release may take out by AdoptedBefore, so it must pick
+// out exactly the rows FindAdoptedBefore does.
+func TestAdoptedBeforeAgreesWithFindAdoptedBefore(t *testing.T) {
+	s := openMigratedForTest(t)
+	insertAdopted(t, s, "match", "gsi_only", `C:\v\a.mp4`, false, 1_000)
+	insertAdopted(t, s, "match", "gsi_only", `C:\v\b.mp4`, false, 2_000)
+	insertAdopted(t, s, "match", "gsi_only", `C:\v\c.mp4`, true, 1_000)  // starred
+	insertAdopted(t, s, "match", "gsi_only", "", false, 1_000)           // no video
+	insertAdopted(t, s, "match", "gsi_only", `C:\v\d.mp4`, false, 5_000) // at the cutoff
+	insertAdopted(t, s, "match", "pending", `C:\v\e.mp4`, false, 1_000)  // recorded
+	insertAdopted(t, s, "manual", "gsi_only", `C:\v\f.mp4`, false, 1_000)
+
+	for _, cutoff := range []int64{math.MinInt64, 1_000, 5_000, math.MaxInt64} {
+		adopted, err := s.FindAdoptedBefore(ctx, cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[int64]bool{}
+		for _, row := range adopted {
+			want[row.ID] = true
+		}
+		all, err := s.FindAllMatches(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range all {
+			if got := row.AdoptedBefore(cutoff); got != want[row.ID] {
+				t.Errorf("cutoff %d: row %+v AdoptedBefore = %v, want %v", cutoff, row, got, want[row.ID])
+			}
+		}
 	}
 }

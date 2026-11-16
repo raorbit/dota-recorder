@@ -27,6 +27,14 @@ func (s *Store) FindMatchSweepCandidates(ctx context.Context) ([]Match, error) {
 	return out, rows.Err()
 }
 
+// AdoptedBefore reports whether m is one of the rows FindAdoptedBefore returns for createdBeforeMs:
+// an unstarred gsi_only match row created before it that still holds a video. It is that query's
+// filter for a retention pass that already has the row in hand.
+func (m Match) AdoptedBefore(createdBeforeMs int64) bool {
+	return m.RecordKind == "match" && m.EnrichmentState == "gsi_only" && m.VideoPath != "" &&
+		!m.Starred && m.CreatedAt < createdBeforeMs
+}
+
 // ClaimMatchForSweep reports whether a match is still unstarred and still points at videoPath,
 // checked in one UPDATE that changes nothing, so a star that lands after the sweep read its
 // candidates always wins. The sweep deletes the video only after a claim and prunes the row with

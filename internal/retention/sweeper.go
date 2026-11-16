@@ -78,6 +78,11 @@ type SweeperOptions struct {
 	DiskSpace func(path string) (free, total uint64, err error)
 	// FileSize reports a file's size on disk. Defaults to os.Stat.
 	FileSize func(path string) (int64, error)
+	// AdoptedRowsHeldBefore is boot recovery's hold while its one-time release of the rows adopted
+	// before the adoption floors is still owed (fsm.Recovery.AdoptedRowsHeldBefore): an unstarred
+	// gsi_only row created before the time it returns may be the user's own OBS recording, so no pass
+	// deletes or moves it. Like a starred row it still counts against the budget. Nil holds nothing.
+	AdoptedRowsHeldBefore func() int64
 }
 
 // Sweeper enforces the global disk budget. Eviction is by age across every drive, never per drive:
@@ -92,6 +97,9 @@ type Sweeper struct {
 	log       *slog.Logger
 	diskSpace func(string) (uint64, uint64, error)
 	fileSize  func(string) (int64, error)
+	// heldBefore is AdoptedRowsHeldBefore. Recovery changes the hold only under lock, so a pass reads
+	// it once.
+	heldBefore func() int64
 
 	// firstMiss maps a row and the path it pointed at to when its file was first seen missing. Only a
 	// miss that lasts into a later pass, at least missConfirmationMinAgeMS later, may change the row.
@@ -117,16 +125,17 @@ type SweepResult struct {
 // NewSweeper returns a Sweeper.
 func NewSweeper(opts SweeperOptions) *Sweeper {
 	s := &Sweeper{
-		store:     opts.Store,
-		settings:  opts.Settings,
-		lock:      opts.Lock,
-		publisher: opts.Publisher,
-		lowDisk:   opts.LowDisk,
-		clock:     opts.Clock,
-		log:       opts.Logger,
-		diskSpace: opts.DiskSpace,
-		fileSize:  opts.FileSize,
-		firstMiss: map[string]firstMiss{},
+		store:      opts.Store,
+		settings:   opts.Settings,
+		lock:       opts.Lock,
+		publisher:  opts.Publisher,
+		lowDisk:    opts.LowDisk,
+		clock:      opts.Clock,
+		log:        opts.Logger,
+		diskSpace:  opts.DiskSpace,
+		fileSize:   opts.FileSize,
+		heldBefore: opts.AdoptedRowsHeldBefore,
+		firstMiss:  map[string]firstMiss{},
 	}
 	if s.publisher == nil {
 		s.publisher = noPublisher{}
@@ -142,6 +151,9 @@ func NewSweeper(opts SweeperOptions) *Sweeper {
 	}
 	if s.fileSize == nil {
 		s.fileSize = statSize
+	}
+	if s.heldBefore == nil {
+		s.heldBefore = func() int64 { return math.MinInt64 }
 	}
 	return s
 }
@@ -172,7 +184,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (SweepResult, error) {
 }
 
 // SweepProtecting runs one retention pass that never evicts match protectedID, even when it's the
-// oldest. Zero protects nothing.
+// oldest. Zero protects nothing. Nor does it evict a row boot recovery holds (AdoptedRowsHeldBefore).
 //
 // While stored video is over the budget it deletes the oldest unstarred recording's files and nulls
 // its paths, keeping the row, then deletes the oldest unstarred clips, files and rows. A file gone
@@ -207,6 +219,7 @@ func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResu
 	if err != nil {
 		return SweepResult{}, err
 	}
+	heldBefore := s.heldBefore()
 	deletedIDs := []int64{}
 	var freed int64
 	for _, m := range candidates {
@@ -215,6 +228,9 @@ func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResu
 		}
 		if protectedID != 0 && m.ID == protectedID {
 			continue
+		}
+		if m.AdoptedBefore(heldBefore) {
+			continue // maybe the user's own file, which the release would leave where it is
 		}
 		if s.unmanaged(m.VideoPath) {
 			// An unplugged drive, where deleting would see the path as already gone and orphan an
