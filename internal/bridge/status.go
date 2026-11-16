@@ -136,6 +136,11 @@ type Recorder interface {
 	StateReader
 	ForceFinalize()
 	StopOrphanedRecording() bool
+	// AutoEncoderFallbackFrom names the hardware encoder Auto swapped for x264 in this process, blank
+	// for none, and DropAutoEncoderFallback undoes that swap: the settings page shows the one and an
+	// encoder change does the other.
+	AutoEncoderFallbackFrom() string
+	DropAutoEncoderFallback()
 }
 
 // stopRecording is the user's way out of a match that never sends POST_GAME: a bot game or custom

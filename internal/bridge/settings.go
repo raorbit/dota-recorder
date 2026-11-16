@@ -37,6 +37,11 @@ type audioSourceJSON struct {
 }
 
 // settingsView is the read shape. The app-managed OBS connection is deliberately absent.
+//
+// AutoEncoderFallbackFrom is not a setting: with the encoder on Auto, it names the hardware encoder
+// Auto picked and replaced with x264 for the rest of this process, because OBS couldn't start
+// recording with it; null otherwise. The encoder still reads Auto, so the window says so beside it. It
+// is never stored, and a save that sends it back has it ignored, as the patch has no such field.
 type settingsView struct {
 	Resolution         string                     `json:"resolution"`
 	Encoder            string                     `json:"encoder"`
@@ -51,6 +56,23 @@ type settingsView struct {
 	AutoClipOnRampage  bool                       `json:"autoClipOnRampage"`
 	ClipPaddingSeconds int                        `json:"clipPaddingSeconds"`
 	RecordDemoMatches  bool                       `json:"recordDemoMatches"`
+
+	AutoEncoderFallbackFrom *string `json:"autoEncoderFallbackFrom"`
+}
+
+// settingsView is the read view of the current settings, with what Auto runs this process when the
+// encoder is on Auto.
+func (s *Server) settingsView(current *settings.Settings) settingsView {
+	view := toSettingsView(current)
+	if isAutoEncoder(current.Encoder) {
+		view.AutoEncoderFallbackFrom = nullable(s.recorder.AutoEncoderFallbackFrom())
+	}
+	return view
+}
+
+// isAutoEncoder reports whether an encoder setting is Auto, which every blank spelling is.
+func isAutoEncoder(encoder string) bool {
+	return strings.TrimSpace(encoder) == ""
 }
 
 func toSettingsView(s *settings.Settings) settingsView {
@@ -112,7 +134,7 @@ func (s *Server) registerSettingsRoutes() {
 }
 
 func (s *Server) getSettings(w http.ResponseWriter, _ *http.Request) error {
-	return writeJSON(w, http.StatusOK, toSettingsView(s.settings.Get()))
+	return writeJSON(w, http.StatusOK, s.settingsView(s.settings.Get()))
 }
 
 func validateSimpleFields(patch *settingsPatch) error {
@@ -183,10 +205,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
+	encoderChanged := false
 	err = s.settings.Try(func(current *settings.Settings) error {
 		if err := checkOverlap(&patch, current); err != nil {
 			return err
 		}
+		// The window sends the encoder back on every save, so only a different one counts as a change.
+		encoderChanged = patch.Encoder != nil && encoderSetting(*patch.Encoder) != encoderSetting(current.Encoder)
 		applyPatch(current, &patch, videoDir, archives)
 		return nil
 	})
@@ -194,6 +219,12 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
+	// An encoder the user picks applies as picked: Auto's swap to x264 for the rest of the process goes
+	// with the change, so back on Auto the probed hardware encoder is tried again, as a restart of the
+	// app would. Before the profile is rewritten below, so it names the encoder now in force.
+	if encoderChanged {
+		s.recorder.DropAutoEncoderFallback()
+	}
 	if s.obs != nil {
 		// Best-effort, and it's a no-op while OBS is down: the saved settings are the truth, and the
 		// next connect reconciles from them.
@@ -205,7 +236,15 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) error {
 			return serverError("settings saved but the OBS recording profile could not be updated")
 		}
 	}
-	return writeJSON(w, http.StatusOK, toSettingsView(s.settings.Get()))
+	return writeJSON(w, http.StatusOK, s.settingsView(s.settings.Get()))
+}
+
+// encoderSetting is an encoder setting with every blank spelling of Auto as "".
+func encoderSetting(encoder string) string {
+	if isAutoEncoder(encoder) {
+		return ""
+	}
+	return encoder
 }
 
 // checkOverlap applies the overlap rule to what the patch would leave in place. A videoDir-only patch

@@ -197,6 +197,35 @@ type noEncoderFallback struct{}
 
 func (noEncoderFallback) FallBackToX264() bool { return false }
 
+// EncoderFallbackState is what an EncoderFallback can also tell about its switch, for the Settings
+// page, where it is otherwise invisible: the encoder still reads Auto, and the switch holds for the
+// rest of the process, which can be days of a tray session.
+type EncoderFallbackState interface {
+	// AutoEncoderFallbackFrom names the hardware encoder Auto picked and FallBackToX264 replaced with
+	// x264, or returns blank while Auto runs the one it picked.
+	AutoEncoderFallbackFrom() string
+	// DropAutoEncoderFallback undoes the switch, for an encoder the user changed in Settings: their pick
+	// applies as picked, and back on Auto the probed encoder is tried again, as a restart of the app
+	// would. The caller rewrites the profile.
+	DropAutoEncoderFallback()
+}
+
+// AutoEncoderFallbackFrom names the hardware encoder Auto swapped for x264 in this process, or returns
+// blank when it swapped none or the EncoderFallback can't say.
+func (m *Machine) AutoEncoderFallbackFrom() string {
+	if state, ok := m.encoder.(EncoderFallbackState); ok {
+		return state.AutoEncoderFallbackFrom()
+	}
+	return ""
+}
+
+// DropAutoEncoderFallback undoes Auto's switch to x264, when the EncoderFallback can.
+func (m *Machine) DropAutoEncoderFallback() {
+	if state, ok := m.encoder.(EncoderFallbackState); ok {
+		state.DropAutoEncoderFallback()
+	}
+}
+
 // Options wires a Machine.
 type Options struct {
 	Recorder  Recorder
