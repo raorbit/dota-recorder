@@ -288,3 +288,31 @@ func TestTheGateIsFreeOnceACallReturns(t *testing.T) {
 		}
 	}
 }
+
+type panickyJob struct{}
+
+func (panickyJob) Assign(int) error { panic("assign") }
+
+// The launch recovers from a panic after OBS has started. That OBS is still running, so its exit has
+// to be seen, or it would read as running for good and never be relaunched.
+func TestAChildIsWatchedEvenWhenTheStepAfterItsStartPanics(t *testing.T) {
+	f := newSupervisorFixture(t)
+	f.opts.Job = panickyJob{}
+	s := NewSupervisor(f.opts)
+
+	func() {
+		defer func() { recover() }()
+		s.Start()
+	}()
+
+	returnsWithin(t, "IsRunning", func() {
+		if !s.IsRunning() {
+			t.Error("the OBS that started should read as running")
+		}
+	})
+
+	f.spawner.child(0).exit(1)
+
+	waitFor(t, "the exit to be noted", func() bool { return !s.IsRunning() })
+	waitFor(t, "the exit to be reported", func() bool { return f.exits.Load() == 1 })
+}
