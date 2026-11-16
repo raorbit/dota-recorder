@@ -715,8 +715,10 @@ func TestUntilTheReleaseHasRunRetentionIsHeldOffTheRowsItMayTakeOut(t *testing.T
 	}
 }
 
-// With the release already done, by either app, or no data folder to do it in, no row is ever held.
-func TestWithNoReleaseOwedRetentionIsHeldOffNothing(t *testing.T) {
+// With the release already done, by either app, a boot still owes the rows adopted past the floors, so
+// every adopted row is held until the release has looked, and then none is. With no data folder to do
+// it in, no row is ever held.
+func TestWithTheReleaseDoneRetentionIsHeldOnlyUntilTheBootHasLooked(t *testing.T) {
 	for _, owed := range []string{"marker there", "no data folder"} {
 		t.Run(owed, func(t *testing.T) {
 			f := newFixture(t)
@@ -738,8 +740,12 @@ func TestWithNoReleaseOwedRetentionIsHeldOffNothing(t *testing.T) {
 				DataDir:  dataDir,
 			})
 
-			if got := recovery.AdoptedRowsHeldBefore(); got != math.MinInt64 {
-				t.Fatalf("held before %d once the Recovery is built, want nothing held", got)
+			want := int64(math.MaxInt64)
+			if dataDir == "" {
+				want = math.MinInt64
+			}
+			if got := recovery.AdoptedRowsHeldBefore(); got != want {
+				t.Fatalf("held before %d once the Recovery is built, want %d", got, want)
 			}
 			recovery.Run(ctx)
 			if got := recovery.AdoptedRowsHeldBefore(); got != math.MinInt64 {
@@ -908,5 +914,54 @@ func TestAMarkerThatCannotBeReadReleasesNothingAndKeepsRetentionOff(t *testing.T
 				t.Errorf("no warning logged:\n%s", f.logs.text())
 			}
 		})
+	}
+}
+
+// 0.1.x from before the floors, run again on this data folder after them, adopted the user's own
+// recordings by name: their files predate their folders' floors and their rows came after. A boot with
+// the release done takes those rows out too, by the same rules. A crash orphan this app adopted under
+// the floor, and a row adopted before a folder's floor, are left alone.
+func TestARowAdoptedPastTheFloorsIsReleasedOnABootAfterTheRelease(t *testing.T) {
+	f := newFixture(t)
+	videos := f.chooseVideoDir("Videos")
+	archive := f.chooseArchive("hdd")
+	floor := time.Now().Add(-24 * time.Hour).UnixMilli()
+	f.seedAdoptionFloor(videos, floor)
+	f.seedAdoptionFloor(archive, floor)
+	content := f.releaseMarkerFrom(floor+60_000, 2)
+	afterTheFloors := floor + 60*60_000
+	personal := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-01 18-30-12.mkv"), "the user's own"), longAgo())
+	pastTheFloor := f.adoptedBeforeTheFloors(personal, afterTheFloors)
+	source := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-06-01 18-30-12.mp4"), "the user's own, moved"), longAgo())
+	moved := f.adoptedBeforeTheFloors(source, afterTheFloors)
+	movedFile := modifiedAt(t, writeFile(t, filepath.Join(archive, fmt.Sprintf("%d-2024-06-01 18-30-12.mp4", moved)), "the user's own, moved"), longAgo())
+	if err := os.Remove(source); err != nil {
+		t.Fatal(err)
+	}
+	f.moveRowTo(moved, movedFile, "")
+	orphan := modifiedAt(t, writeFile(t, filepath.Join(videos, "2026-11-14 09-00-00.mp4"), "a crash orphan"), floor+60_000)
+	underTheFloor := f.adoptedBeforeTheFloors(orphan, afterTheFloors)
+	older := modifiedAt(t, writeFile(t, filepath.Join(videos, "2024-05-02 18-30-12.mkv"), "adopted before the floor"), longAgo())
+	beforeTheFloor := f.adoptedBeforeTheFloors(older, floor-60_000)
+
+	recovery := f.newRecovery()
+	if !f.keptRow(pastTheFloor).AdoptedBefore(recovery.AdoptedRowsHeldBefore()) {
+		t.Fatal("a row adopted past the floors should be held from retention until the boot has looked")
+	}
+	recovery.Run(ctx)
+
+	f.wantReleased(pastTheFloor)
+	f.wantReleased(moved)
+	for _, id := range []int64{underTheFloor, beforeTheFloor} {
+		if row := f.keptRow(id); row.VideoPath == "" {
+			t.Errorf("row %d = %+v, want it kept", id, row)
+		}
+	}
+	wantUntouched(t, personal, movedFile, orphan, older)
+	if got := recovery.AdoptedRowsHeldBefore(); got != math.MinInt64 {
+		t.Errorf("held before %d once the boot has looked, want nothing held", got)
+	}
+	if got, err := os.ReadFile(f.releaseMarkerPath()); err != nil || string(got) != content {
+		t.Errorf("marker = %q, %v, want it as it was: it counts only the one-time release", got, err)
 	}
 }
