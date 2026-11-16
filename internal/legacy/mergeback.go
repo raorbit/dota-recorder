@@ -324,9 +324,12 @@ func checkReleaseDone(path string) error {
 	if len(marker.Retry) > 0 {
 		return fmt.Errorf("%w: %s lists %s 0.1.x held back from that release while a clip was being cut from "+
 			"them, and 0.1.x decides them again at its next start, by an id the merge could hand to one of this "+
-			"app's recordings. Start 0.1.x again, wait until its window shows the library and it has finished "+
-			"any clip it is cutting, quit it from its tray icon, and run this again. If the file still lists "+
-			"them, 0.1.x's log says why", ErrReleasePending, path, plural(len(marker.Retry), "recording", "recordings"))
+			"app's recordings. It decides them only as it starts, before it cuts the clips its last run left, so "+
+			"it takes two starts: start 0.1.x, wait until its window shows the library and it has finished "+
+			"cutting its clips, quit it from its tray icon, then start it once more and quit it again once its "+
+			"window shows the library, and run this again. If its clips were already cut before it last quit, "+
+			"the first of those starts clears the list. If the file still lists them after both, 0.1.x's log "+
+			"says why", ErrReleasePending, path, plural(len(marker.Retry), "recording", "recordings"))
 	}
 	return nil
 }
