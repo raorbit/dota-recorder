@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"sync"
@@ -49,8 +50,28 @@ func run() int {
 	return 0
 }
 
+// keepCrashTrace sends what the runtime prints as the process dies, from a panic nothing recovered or
+// a fatal error in any goroutine, to a file beside the log, and says so when the last run left one.
+// A crash ends the recording with the app, and the release build has no stderr to print it to.
+func keepCrashTrace(logger *slog.Logger, logDir string) {
+	file, lastCrash, err := logging.OpenCrashFile(logDir)
+	if lastCrash != "" {
+		logger.Warn("dotarec: the last run crashed, and the runtime's account of it is kept", "file", lastCrash)
+	}
+	if err != nil {
+		logger.Warn("dotarec: a crash in this run won't leave a trace", "err", err)
+		return
+	}
+	// SetCrashOutput keeps a duplicate of the handle, so this one can go.
+	defer file.Close()
+	if err := debug.SetCrashOutput(file, debug.CrashOptions{}); err != nil {
+		logger.Warn("dotarec: a crash in this run won't leave a trace", "err", err)
+	}
+}
+
 func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 	logger.Info("dotarec: starting", "version", appinfo.Version, "pid", os.Getpid())
+	keepCrashTrace(logger, logDir)
 
 	webviewData, err := appinfo.WebviewDataDir()
 	if err != nil {
