@@ -253,11 +253,15 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    To undo it, or to finish one that was interrupted, quit both apps and run
    `go run ./tools/import-legacy -undo-merge-back`. It moves the merged database aside as
    `dota-recorder.sqlite.after-merge` and the merged settings as `settings.json.after-merge`, and
-   puts the two backups back. Never rename these files by hand. Each database has to move together
-   with its `-wal` and `-shm` files: the backup renamed into place beside the merged database's log
-   has that log replayed into it, which corrupts it, and the backup moved without its own log loses
-   the rows only that log held. The undo says how many matches 0.1.x recorded after the merge; they
-   stay in the `.after-merge` database. It doesn't run 0.1.x's one-time release again, and
+   puts the two backups back. A merge that stopped before it set 0.1.x's database aside leaves only
+   `settings.json.before-merge`, which makes the merge refuse: the undo then puts that back on its
+   own, keeping the settings the merge had written as `settings.json.after-merge`, or removes it
+   when a crash cut the copy short, and says which. The database is then as the merge found it.
+   Never rename these files by hand. Each database has to move together with its `-wal` and
+   `-shm` files: the backup renamed into place beside the merged database's log has that log
+   replayed into it, which corrupts it, and the backup moved without its own log loses the rows
+   only that log held. The undo says how many matches 0.1.x recorded after the merge; they stay in
+   the `.after-merge` database. It doesn't run 0.1.x's one-time release again, and
    `orphan-adoption-release.json` stays: the database it puts back is the one the merge found,
    which the release had already run on.
 
