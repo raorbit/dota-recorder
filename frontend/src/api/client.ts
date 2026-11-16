@@ -93,6 +93,15 @@ export interface StatusSnapshot {
   readonly storage?: {
     readonly lowDisk: LowDiskStatus | null;
   };
+  // The recordings and clips whose delete the core has accepted and not finished: queued behind its
+  // storage-maintenance lock, or running. A window shows those rows as being deleted, one opened after
+  // the delete was asked for too. Optional only for a core predating it; the parser fills it in.
+  readonly deletes?: PendingDeletes;
+}
+
+export interface PendingDeletes {
+  readonly matchIds: readonly number[];
+  readonly clipIds: readonly number[];
 }
 
 // A low-disk observation as /status carries it: the warning fields plus the wall-clock time of the
@@ -367,12 +376,11 @@ async function postJsonBody<TBody, TResult>(path: string, body: TBody): Promise<
   return (await res.json()) as TResult;
 }
 
-// How long a delete may wait. The core takes its maintenance lock first, and an archive pass holds
-// that lock while it copies recordings to a slower drive, which can take many minutes, so the bound
-// is wide: it is there for a core that has hung, which would otherwise leave the delete, and the rest
-// of a bulk delete behind it, pending with nothing on screen. The core finishes a delete even after
-// the request gives up, and publishes match.deleted / clip.deleted when it lands, so every open view
-// catches up even if the window that asked was closed in the meantime.
+// How long a delete request may take. The core answers one within about half a minute: it waits that
+// long for its maintenance lock (an archive pass holds it while it copies recordings to a slower
+// drive, which can take many minutes), then queues the delete, answers 'queued', and does it once the
+// lock frees, its match.deleted / clip.deleted frame saying so. So this only bounds a core that has
+// hung, which would otherwise leave the row marked as being deleted with nothing on screen to say why.
 const DELETE_TIMEOUT_MS = 10 * 60_000;
 
 // Sends a delete. Resolves null when the core has no such row (404): it is gone already, deleted
@@ -403,11 +411,6 @@ async function deleteRequest(path: string, headers: Record<string, string>): Pro
     throw new Error(detail ?? `DELETE ${path} failed: ${res.status} ${res.statusText}`);
   }
   return res;
-}
-
-// DELETE returning no body (204/200).
-async function delVoid(path: string): Promise<void> {
-  await deleteRequest(path, {});
 }
 
 export function fetchHealth(): Promise<Health> {
@@ -674,9 +677,15 @@ export function createClip(
   return postJsonBody<typeof body, Clip>(`/matches/${matchId}/clips`, body);
 }
 
-// Permanently deletes a clip (DELETE /clips/{id}): unlinks the .mp4 then drops the row.
-export function deleteClip(clipId: number): Promise<void> {
-  return delVoid(`/clips/${clipId}`);
+// What DELETE /clips/{id} did: 'deleted', or 'queued' when the core does it later, as for a recording
+// (see MatchDeleteOutcome); its clip.deleted frame then says it is done.
+export type ClipDeleteOutcome = 'deleted' | 'queued';
+
+// Permanently deletes a clip (DELETE /clips/{id}): unlinks the .mp4 then drops the row. A clip the
+// core no longer has counts as deleted.
+export async function deleteClip(clipId: number): Promise<ClipDeleteOutcome> {
+  const res = await deleteRequest(`/clips/${clipId}`, { Accept: 'application/json' });
+  return res !== null && res.status === 202 ? 'queued' : 'deleted';
 }
 
 // Toggles the star on a match (PATCH /matches/{id}) and returns the updated row.
@@ -698,8 +707,10 @@ export function setClipStarred(clipId: number, starred: boolean): Promise<Clip> 
 }
 
 // Which branch DELETE /matches/{id} took: 'deleted' = the row went entirely (it had no clips);
-// 'stubbed' = the row survives videoless because its clips still need it.
-export type MatchDeleteOutcome = 'deleted' | 'stubbed';
+// 'stubbed' = the row survives videoless because its clips still need it; 'queued' = not yet: the core
+// waits for its maintenance lock and does the delete once it frees, and its match.deleted frame then
+// says which of the other two it was.
+export type MatchDeleteOutcome = 'deleted' | 'stubbed' | 'queued';
 
 // Permanently deletes a recording (DELETE /matches/{id}) — and only the recording; clips are their
 // own objects with their own delete. Clipless: the row + markers/pauses (FK cascade) and the .mp4 +
@@ -713,6 +724,7 @@ export type MatchDeleteOutcome = 'deleted' | 'stubbed';
 export async function deleteMatch(id: number): Promise<MatchDeleteOutcome | null> {
   const res = await deleteRequest(`/matches/${id}`, { Accept: 'application/json' });
   if (res === null) return 'deleted'; // no such row: it is gone already
+  if (res.status === 202) return 'queued';
   try {
     const body: unknown = await res.json();
     const outcome = isRecord(body) ? body.outcome : null;
@@ -743,6 +755,17 @@ export interface DiskWarning {
 }
 
 export type DiskWarningListener = (warning: DiskWarning) => void;
+
+// A delete the core queued behind its maintenance lock and then could not do (a `delete.failed`
+// frame): no request is left to carry the reason, so the frame does. `kind` names what it was deleting,
+// as the core does: 'match' (a recording) or 'clip'.
+export interface DeleteFailure {
+  readonly kind: 'match' | 'clip';
+  readonly id: number;
+  readonly message: string;
+}
+
+export type DeleteFailureListener = (failure: DeleteFailure) => void;
 
 // Clip lifecycle frames fanned out to onClipEvent() subscribers. Four kinds:
 //   'clip.created'  — payload is the new Clip (status 'pending')
@@ -846,7 +869,19 @@ function parseStatusSnapshot(payload: unknown): StatusSnapshot | null {
     // storage is optional on the wire (an older core omits it); a missing or malformed lowDisk reads
     // as healthy rather than rejecting the frame.
     storage: { lowDisk: parseLowDiskStatus(payload.storage) },
+    // deletes likewise: absent (an older core) or malformed reads as none pending.
+    deletes: parsePendingDeletes(payload.deletes),
   };
+}
+
+// deletes from a status payload: the recording and clip ids with a delete pending in the core. A list
+// that is absent or malformed reads as empty, and an entry that isn't a number is left out.
+function parsePendingDeletes(deletes: unknown): PendingDeletes {
+  const ids = (list: unknown): number[] =>
+    Array.isArray(list) ? list.filter((id): id is number => typeof id === 'number') : [];
+  return isRecord(deletes)
+    ? { matchIds: ids(deletes.matchIds), clipIds: ids(deletes.clipIds) }
+    : { matchIds: [], clipIds: [] };
 }
 
 // storage.lowDisk from a /status body: the DiskWarning fields plus observedAtMs, or null when the
@@ -897,6 +932,15 @@ function parseDiskWarning(payload: unknown): DiskWarning | null {
   return { freeBytes, thresholdBytes, message };
 }
 
+// Validate a delete.failed frame against the fields the banner reads: what was being deleted (a known
+// kind and a numeric id) and why. A missing message reads as none; anything else malformed is dropped.
+function parseDeleteFailure(payload: unknown): DeleteFailure | null {
+  if (!isRecord(payload)) return null;
+  const { kind, id, message } = payload;
+  if ((kind !== 'match' && kind !== 'clip') || typeof id !== 'number') return null;
+  return { kind, id, message: typeof message === 'string' ? message : '' };
+}
+
 // The routing decision for a parsed /ws frame, split out as a PURE function so the fan-out in
 // StatusSocket.onmessage stays a thin switch and the routing itself is unit-testable without a live
 // socket. Returns null for a malformed envelope or an unknown/unhandled type — the same tolerance the
@@ -908,7 +952,8 @@ export type RoutedFrame =
   | { readonly kind: 'status'; readonly status: Status }
   | { readonly kind: 'libraryEvent'; readonly envelope: WsEnvelope }
   | { readonly kind: 'clip'; readonly event: ClipEvent }
-  | { readonly kind: 'diskWarning'; readonly warning: DiskWarning };
+  | { readonly kind: 'diskWarning'; readonly warning: DiskWarning }
+  | { readonly kind: 'deleteFailed'; readonly failure: DeleteFailure };
 
 export function classifyWsFrame(parsed: unknown): RoutedFrame | null {
   if (!isRecord(parsed) || typeof parsed.type !== 'string') return null;
@@ -940,6 +985,10 @@ export function classifyWsFrame(parsed: unknown): RoutedFrame | null {
     const warning = parseDiskWarning(payload);
     return warning === null ? null : { kind: 'diskWarning', warning };
   }
+  if (type === 'delete.failed') {
+    const failure = parseDeleteFailure(payload);
+    return failure === null ? null : { kind: 'deleteFailed', failure };
+  }
   return null;
 }
 
@@ -957,6 +1006,7 @@ export class StatusSocket {
   private readonly stateListeners = new Set<StateListener>();
   private readonly matchEventListeners = new Set<MatchEventListener>();
   private readonly diskWarningListeners = new Set<DiskWarningListener>();
+  private readonly deleteFailureListeners = new Set<DeleteFailureListener>();
   // Clip-event subscribers keyed by the match they care about; a 0 key means "all
   // matches". onClipEvent() adds to a per-match set and returns a detacher.
   private readonly clipEventListeners = new Map<number, Set<ClipEventListener>>();
@@ -994,6 +1044,13 @@ export class StatusSocket {
   onDiskWarning(listener: DiskWarningListener): () => void {
     this.diskWarningListeners.add(listener);
     return () => this.diskWarningListeners.delete(listener);
+  }
+
+  // Subscribe to delete.failed frames: a delete the core queued and then could not do. Mirrors
+  // onDiskWarning(): returns a detacher. The library wiring turns these into the delete-failure banner.
+  onDeleteFailed(listener: DeleteFailureListener): () => void {
+    this.deleteFailureListeners.add(listener);
+    return () => this.deleteFailureListeners.delete(listener);
   }
 
   // Subscribe to clip lifecycle frames (clip.created / clip.progress / clip.ready /
@@ -1060,6 +1117,9 @@ export class StatusSocket {
           break;
         case 'diskWarning':
           for (const listener of this.diskWarningListeners) listener(routed.warning);
+          break;
+        case 'deleteFailed':
+          for (const listener of this.deleteFailureListeners) listener(routed.failure);
           break;
       }
     };

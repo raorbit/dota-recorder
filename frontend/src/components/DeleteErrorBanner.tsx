@@ -2,8 +2,10 @@ import { useLibraryStore } from '../store/library';
 import './delete-error-banner.css';
 
 // A dismissible bar across the top of the main column saying a recording or clip delete failed, and
-// why. The store sets `deleteError` when a delete is refused or the core can't be reached, and reloads
-// the list at the same time, so the rows on screen are what the core actually holds. Without this a
+// why. The store sets `deleteError` when a delete is refused or the core can't be reached, or when a
+// delete the core queued behind its maintenance lock fails later (its delete.failed frame, kept for
+// the next window when none was open), and reloads the list at the same time, so the rows on screen
+// are what the core actually holds. Without this a
 // failed delete changed nothing on screen and said nothing, which read as the click being ignored.
 // Dismissing it clears the slice, and so does starting another delete. Error tone (--loss), unlike
 // the amber low-disk banner, because the user's own action did not happen.
