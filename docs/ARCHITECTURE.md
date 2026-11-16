@@ -193,6 +193,15 @@ isn't adopted only stays on disk. One gap is left: a personal OBS recording save
 after its floor can still be adopted. 0.1.x writes the same file in the same format, so the floors
 carry over at cut-over.
 
+The floors only stop new adoptions. Rows that 0.1.x versions from before them already adopted, as
+plain matches with no metadata, may be the user's own OBS recordings, and retention would still
+delete or move them. So the first boot with saved floors releases them once: an unstarred adopted
+row older than its folder's floor leaves the library and its file stays where it is (a row with
+clips keeps itself and its clips and drops only its video). This app's own residue, the source of a
+whole archived copy whose row stays, and a row with a clip still being cut are kept. The boot
+writes `orphan-adoption-release.json` in the data folder after the change commits, and either app
+skips the release once that file exists, so it runs once whichever app boots first.
+
 ## What the window can't do for itself
 
 The page reaches the recorder over the loopback API. A few things need the process instead, and
