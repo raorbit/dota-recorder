@@ -1,6 +1,8 @@
 package fsm
 
 import (
+	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -12,7 +14,8 @@ import (
 // A hardware encoder OBS offers but can't open: OBS accepts every StartRecord and never starts the
 // output, before and after a restart. The machine restarts OBS on the first such start; once a second
 // run of OBS in a row fails the same way, it first asks the encoder fallback to switch an auto-picked
-// hardware encoder to x264, so the OBS that restart relaunches records with x264.
+// hardware encoder to x264, so the OBS that restart relaunches records with x264. An encoder whose
+// driver crashes OBS instead gets x264 at the first crash, with no restart.
 
 type restarterFunc func(reason string) bool
 
@@ -22,8 +25,24 @@ type fallbackFunc func() bool
 
 func (f fallbackFunc) FallBackToX264() bool { return f() }
 
+// crashingOBS is the fake OBS whose unconfirmed starts can end with that OBS gone, as the controller
+// reports a start whose OBS exited during the wait.
+type crashingOBS struct {
+	*fakeOBS
+	crashes bool
+}
+
+func (o *crashingOBS) StartRecording() error {
+	err := o.fakeOBS.StartRecording()
+	if o.crashes && errors.Is(err, ErrStartNotConfirmed) {
+		return fmt.Errorf("%w: %w", ErrStartNotConfirmed, ErrOBSExitedDuringStart)
+	}
+	return err
+}
+
 type fallbackFixture struct {
 	*fixture
+	rec *crashingOBS
 	// asked is the restarts and encoder fallbacks the machine asked for, in order.
 	asked []string
 	// switches is what the fallback answers. False models a Settings pick it keeps, or x264 already.
@@ -37,8 +56,9 @@ type fallbackFixture struct {
 func newFallbackFixture(t *testing.T) *fallbackFixture {
 	t.Helper()
 	f := &fallbackFixture{fixture: newFixture(t), switches: true, restarts: true}
+	f.rec = &crashingOBS{fakeOBS: f.obs}
 	f.machine = New(Options{
-		Recorder:  f.obs,
+		Recorder:  f.rec,
 		Thumbs:    f.thumbs,
 		Store:     f.store,
 		Settings:  f.settings,
@@ -216,4 +236,63 @@ func TestWithoutAFallbackTheMachineStillRestartsOBS(t *testing.T) {
 	if got := f.restarter.count(); got != 3 {
 		t.Fatalf("restarts = %d", got)
 	}
+}
+
+// A driver that crashes OBS in the encoder's setup: the OBS that took the start exits during the wait,
+// and the supervisor relaunches it. A heal would only end that fresh relaunch and spend one more of the
+// few relaunches the supervisor allows a crashing OBS.
+func TestAnOBSThatCrashesStartingTheRecordingGetsX264AtOnceAndNoRestart(t *testing.T) {
+	f := newFallbackFixture(t)
+	f.obs.startNotConfirmed = true
+	f.rec.crashes = true
+
+	f.machine.OnFrame(f.playing())
+	f.wantAsked("x264") // at the first crash, and no restart
+	f.wantState(StateIdle)
+
+	// The relaunch read the profile before the switch, so it crashes the same way.
+	f.relaunchOBS()
+	f.machine.OnFrame(f.playing())
+	f.wantAsked("x264", "x264")
+
+	// The relaunch after it loads x264 and records.
+	f.relaunchOBS()
+	f.rec.crashes = false
+	f.obs.startNotConfirmed = false
+	f.machine.OnFrame(f.playing())
+	f.wantState(StateRecording)
+}
+
+// An encoder picked in Settings is kept, so OBS keeps crashing. Only the supervisor relaunches it then,
+// and it stops after a few crashes in a row.
+func TestCrashesThatGoOnNeverAskForARestartWhateverTheFallbackSays(t *testing.T) {
+	f := newFallbackFixture(t)
+	f.switches = false
+	f.obs.startNotConfirmed = true
+	f.rec.crashes = true
+
+	for range 3 {
+		f.machine.OnFrame(f.playing())
+		f.relaunchOBS()
+	}
+
+	f.wantAsked("x264", "x264", "x264")
+}
+
+// The OBS relaunched after a crash failing without crashing is a first run of a streak: a dialog it
+// opened is cleared by the heal, and only a second fresh OBS failing points at the encoder again.
+func TestAStartThatFailsAfterACrashIsTheFirstOfANewStreak(t *testing.T) {
+	f := newFallbackFixture(t)
+	f.switches = false
+	f.obs.startNotConfirmed = true
+	f.rec.crashes = true
+	f.machine.OnFrame(f.playing())
+	f.relaunchOBS()
+
+	f.rec.crashes = false
+	f.machine.OnFrame(f.playing())
+	f.wantAsked("x264", "restart")
+
+	f.machine.OnFrame(f.playing())
+	f.wantAsked("x264", "restart", "x264", "restart")
 }

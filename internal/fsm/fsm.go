@@ -101,11 +101,17 @@ func (s State) String() string {
 
 // ErrStartNotConfirmed means OBS took StartRecord and then did nothing: its outputs are disabled by a
 // dialog left open, or its renderer is gone, which a fresh OBS fixes, unlike a rejected request. Or it
-// can't open its encoder, which a fresh OBS alone doesn't fix: once a second run of OBS fails this way
+// can't open its encoder, which a fresh OBS alone doesn't fix: once a second run of OBS fails this
+// way, or the OBS that took the request crashed while it started the output (ErrOBSExitedDuringStart),
 // the machine switches an auto-picked hardware encoder to x264 (see EncoderFallback). A video folder
 // that is missing or full fails the same way, before OBS opens any encoder; the fallback leaves the
 // encoder alone then.
 var ErrStartNotConfirmed = errors.New("OBS accepted StartRecord but never confirmed OUTPUT_STARTED")
+
+// ErrOBSExitedDuringStart comes wrapped with ErrStartNotConfirmed when the OBS that accepted the start
+// exited before confirming it. It crashed while it started the output, which is where it opens the
+// encoder: some drivers crash OBS there instead of failing the start.
+var ErrOBSExitedDuringStart = errors.New("the OBS that accepted StartRecord exited before confirming it")
 
 // RecordOutputStatus is a live snapshot of the record output. DurationMs and OutputBytes are nil when
 // OBS omitted them.
@@ -656,7 +662,22 @@ func (m *Machine) startRecording(frame gsi.Frame) {
 //
 // Runs are told apart by their connection: a relaunched OBS is reached over a new one. A socket blip
 // to the same OBS makes a new connection too, which can only bring the switch early, never skip it.
+//
+// An OBS that exited before confirming crashed while it started the output, where it opens the
+// encoder. That asks for x264 at once: waiting for a second run let such crashes use up the
+// relaunches the supervisor allows before x264 was written, which left OBS down for the rest of the
+// Dota session. Nor is OBS restarted: the supervisor relaunched it as soon as it exited, so a heal
+// would only end that fresh OBS and spend one more of those relaunches. The relaunch may have read the
+// profile before the switch, and then crashes the same way once more; the one after it loads x264.
+// This can't loop either: a crash never asks for a restart, so only the supervisor relaunches OBS, and
+// it stops after a few crashes in a row.
 func (m *Machine) startNotConfirmed(err error, epoch uint64) {
+	if errors.Is(err, ErrOBSExitedDuringStart) {
+		m.log.Warn("fsm: recording not confirmed, and the OBS it went to has exited, so it crashed starting the recording; not restarting OBS, which was relaunched when it exited", "err", err)
+		m.unconfirmedRuns = 0
+		m.encoder.FallBackToX264()
+		return
+	}
 	m.log.Warn("fsm: recording not confirmed by OBS, restarting it", "err", err)
 	if !m.unconfirmedRunCounted || epoch != m.unconfirmedEpoch {
 		m.unconfirmedRuns++

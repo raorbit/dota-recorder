@@ -80,6 +80,10 @@ type Controller struct {
 	// under its own lock and must not wait behind a start.
 	epoch atomic.Uint64
 
+	// exits counts the OBS processes that ended on their own, as the supervisor saw them, so a start
+	// can tell that the OBS it went to died during its wait. Written without mu, which the start holds.
+	exits atomic.Uint64
+
 	audioWanted        atomic.Bool
 	audioWantedAtNanos atomic.Int64
 }
@@ -262,6 +266,16 @@ func (c *Controller) ConnectionEpoch() uint64 {
 	return c.epoch.Load()
 }
 
+// NoteOBSExited is told when the OBS process ends without a stop request: a crash, or the healer
+// ending it. It runs before the supervisor relaunches OBS. A start waiting for OBS to confirm stops
+// waiting, since an OBS that is gone confirms nothing, and reports that its OBS exited, so the state
+// machine neither heals the relaunch nor waits out the rest of the 15 seconds before it switches the
+// encoder for it.
+func (c *Controller) NoteOBSExited() {
+	c.exits.Add(1)
+	c.events.abandonConfirmWait()
+}
+
 // EnsureConnected makes sure there is a live, protocol-checked connection, and never fails loudly on
 // a down OBS.
 func (c *Controller) EnsureConnected() bool {
@@ -381,6 +395,10 @@ func (c *Controller) StartRecording() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	// Read first, so an OBS that exits at any point of this start counts as gone by its end. Nothing is
+	// relaunched before the exit is noted, so an OBS that accepts this start is never one that exited
+	// earlier.
+	exitsBefore := c.exits.Load()
 	// Without this the second match on a connection would anchor on the first's start.
 	c.events.Reset()
 	cl, err := c.requireClient()
@@ -410,6 +428,12 @@ func (c *Controller) StartRecording() error {
 	}
 	// Success so far only means OBS accepted the request. Frames are real at OUTPUT_STARTED.
 	if _, confirmed := c.events.AwaitRecordConfirmed(c.startConfirmWait); !confirmed {
+		if c.exits.Load() != exitsBefore {
+			// Its output died with it, so there is nothing to stop, and a request over the dead socket
+			// would only hold the lock longer.
+			c.log.Warn("obs: the OBS that accepted StartRecord exited before confirming it")
+			return fmt.Errorf("%w: %w", fsm.ErrStartNotConfirmed, fsm.ErrOBSExitedDuringStart)
+		}
 		c.log.Warn("obs: StartRecord was accepted but never confirmed; stopping", "timeout", c.startConfirmWait)
 		c.stopQuietly(cl)
 		return fmt.Errorf("%w within %v", fsm.ErrStartNotConfirmed, c.startConfirmWait)
