@@ -270,3 +270,21 @@ func TestARequestThatPanicsFailsTheCallAndDropsTheSession(t *testing.T) {
 	}
 	returnsWithin(t, "taking the gate", func() { s.gate <- struct{}{} })
 }
+
+// A request sent straight after another must not find the gate still held: it would read as one that
+// had to wait its turn, and a render probe that then timed out would pass for unknown, not broken.
+func TestTheGateIsFreeOnceACallReturns(t *testing.T) {
+	s := &session{log: quietLog(), gate: make(chan struct{}, 1), lost: make(chan struct{})}
+
+	for round := range 2000 {
+		if _, err := call(s, time.Second, func() (json.RawMessage, error) { return nil, nil }); err != nil {
+			t.Fatalf("round %d: %v", round, err)
+		}
+		select {
+		case s.gate <- struct{}{}:
+			<-s.gate
+		default:
+			t.Fatalf("round %d: the gate was still held after the call returned", round)
+		}
+	}
+}
