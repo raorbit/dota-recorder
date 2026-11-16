@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -98,6 +99,132 @@ func TestTheInstallerReadsItsArgumentsThroughTheProbedMacro(t *testing.T) {
 	for _, own := range []string{"${GetOptions}", "${GetParameters}"} {
 		if strings.Contains(script, own) {
 			t.Errorf("installer.nsi calls %s itself, which the probe doesn't cover; read the command line in update-args.nsh", own)
+		}
+	}
+}
+
+// An install clears the obs folder in the folder it installs into, and an uninstall removes the obs
+// and ffmpeg folders there, so the installer goes only into a folder that is empty or missing, an
+// earlier install of this app, or the default folder. The probe is built from the installer's macro
+// and started the ways the installer is: with /D= naming a folder (a script, or the directory page's
+// folder), and with no /D= from the two updaters, which leaves $INSTDIR at the folder already
+// installed in (here, the default one).
+func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
+	makensis := findMakensis(t)
+	dir := t.TempDir()
+	probe := filepath.Join(dir, "probe.exe")
+	script := filepath.Join("testdata", "install-dir-probe.nsi")
+	if out, err := exec.Command(makensis, "-V2", "-DOUT="+probe, script).CombinedOutput(); err != nil {
+		t.Fatalf("compile the probe: %v\n%s", err, out)
+	}
+
+	const defaultFolder = "dota-recorder-go"
+	cases := []struct {
+		name   string
+		flags  string   // the command line before any /D=
+		folder string   // $INSTDIR, in dir; /D= names it unless it is the default folder
+		files  []string // what the folder holds; nil leaves it missing
+		want   string
+	}{
+		{"a first install into the default folder", "", defaultFolder, nil, "usable=1"},
+		{"this app's updater, with leftovers in the default folder", "/S /UPDATE", defaultFolder, []string{`obs\bin\64bit\obs64.exe`}, "usable=1"},
+		{"0.1.x's updater handing over into the default folder", "--updated /S --force-run", defaultFolder, []string{`obs\data\obs.ini`}, "usable=1"},
+		{"a folder that doesn't exist yet", "/S", "new folder", nil, "usable=1"},
+		{"an empty folder", "/S", "empty", []string{}, "usable=1"},
+		{"an earlier install somewhere else", "/S /UPDATE", `Apps\recorder`, []string{"dotarec.exe", "uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}, "usable=1"},
+		{"a folder holding the user's own OBS", "/S", "Tools", []string{`obs\bin\64bit\obs64.exe`}, "usable=0"},
+		{"a typed folder holding the user's own ffmpeg", "", "My Tools", []string{`ffmpeg\ffprobe.exe`}, "usable=0"},
+		{"a folder holding a file", "/S", "Documents", []string{"notes.txt"}, "usable=0"},
+		{"another program's install, uninstaller and all", "/S", "obs-studio", []string{"uninstall.exe", `bin\64bit\obs64.exe`}, "usable=0"},
+	}
+	result := filepath.Join(dir, "result.txt")
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			folder := filepath.Join(dir, c.folder)
+			if err := os.RemoveAll(folder); err != nil {
+				t.Fatal(err)
+			}
+			if c.files != nil {
+				if err := os.MkdirAll(folder, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, file := range c.files {
+				path := filepath.Join(folder, file)
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Remove(result); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+
+			// NSIS takes /D= only last and unquoted, even with spaces in it, which exec would quote,
+			// so the command line is written out whole.
+			line := `"` + probe + `" ` + c.flags
+			if c.folder != defaultFolder {
+				line += " /D=" + folder
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, probe)
+			cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: line}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("run %s: %v\n%s", line, err, out)
+			}
+			got, err := os.ReadFile(result)
+			if err != nil {
+				t.Fatalf("the probe wrote no result: %v", err)
+			}
+			if string(got) != c.want {
+				t.Fatalf("with %s the installer decided %q, want %q", line, got, c.want)
+			}
+		})
+	}
+}
+
+// The probe tests the macro, so the installer has to check the folder with it, on the directory page
+// and again before a silent install changes anything.
+func TestTheInstallerChecksTheFolderBeforeItClearsAnything(t *testing.T) {
+	body, err := os.ReadFile("installer.nsi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := strings.ReplaceAll(string(body), "\r\n", "\n")
+	for _, want := range []string{
+		`!include "install-dir.nsh"`,
+		`InstallDir "${DEFAULT_INSTALL_DIR}"`,
+		"!define MUI_PAGE_CUSTOMFUNCTION_LEAVE LeaveInstallDirPage\n!insertmacro MUI_PAGE_DIRECTORY",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("installer.nsi has no %q", want)
+		}
+	}
+	block := func(from, to string) string {
+		start := strings.Index(script, from)
+		if start < 0 {
+			t.Fatalf("installer.nsi has no %s", from)
+		}
+		end := strings.Index(script[start:], to)
+		if end < 0 {
+			t.Fatalf("installer.nsi's %s has no %s", from, to)
+		}
+		return script[start : start+end]
+	}
+	if leave := block("Function LeaveInstallDirPage", "FunctionEnd"); !strings.Contains(leave, "!insertmacro CheckInstallDir") {
+		t.Error("the directory page's leave function doesn't check the folder")
+	}
+	install := block(`Section "Install"`, "SectionEnd")
+	check := strings.Index(install, "!insertmacro CheckInstallDir")
+	if check < 0 {
+		t.Fatal(`Section "Install" doesn't check the folder`)
+	}
+	for _, later := range []string{"!insertmacro StopRunningApp", "SetOutPath", "RMDir"} {
+		if i := strings.Index(install, later); i >= 0 && i < check {
+			t.Errorf(`Section "Install" runs %s before it checks the folder`, later)
 		}
 	}
 }

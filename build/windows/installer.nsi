@@ -28,6 +28,8 @@ SetCompressor /SOLID lzma
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 ; The WebView2 runtime's entry in Edge Update's client list.
 !define WEBVIEW2_CLIENT "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+; Where a first install goes, unless the user picks another folder.
+!define DEFAULT_INSTALL_DIR "$LOCALAPPDATA\Programs\dota-recorder-go"
 
 ; What `task fetch` downloads. They can be pointed elsewhere on the makensis command line; a build
 ; without them stops here rather than shipping an app that can't record or cut a clip.
@@ -40,11 +42,13 @@ SetCompressor /SOLID lzma
 
 ; FindRunningApp and EndRunningApp: the app as this user runs it.
 !include "running-app.nsh"
+; CheckInstallDir: whether the chosen folder is one the installer may clear folders in.
+!include "install-dir.nsh"
 
 Name "${PRODUCT_NAME}"
 OutFile "..\..\bin\Dota-2-Recorder-Go-Setup-${VERSION}.exe"
 RequestExecutionLevel user
-InstallDir "$LOCALAPPDATA\Programs\dota-recorder-go"
+InstallDir "${DEFAULT_INSTALL_DIR}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 ShowInstDetails show
 ManifestDPIAware true
@@ -62,6 +66,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 !define MUI_UNICON "..\icon.ico"
 !define MUI_ABORTWARNING
 
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE LeaveInstallDirPage
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${PRODUCT_EXE}"
@@ -71,6 +76,17 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 !insertmacro MUI_UNPAGE_INSTFILES
 
 !insertmacro MUI_LANGUAGE "English"
+
+!define INSTALL_DIR_TAKEN "$INSTDIR already holds other files.$\n$\nChoose an empty folder, or the one ${PRODUCT_NAME} is installed in. Installing replaces the obs folder in it, and uninstalling removes the obs and ffmpeg folders."
+
+; Keeps the user on the directory page until the folder is one install-dir.nsh allows.
+Function LeaveInstallDirPage
+  !insertmacro CheckInstallDir
+  ${If} $InstallDirUsable != 1
+    MessageBox MB_OK|MB_ICONEXCLAMATION "${INSTALL_DIR_TAKEN}"
+    Abort
+  ${EndIf}
+FunctionEnd
 
 ; Scopes the managed OBS control port to loopback. obs-websocket binds every interface and has no
 ; bind-address option; Windows never filters loopback traffic, so an inbound block rule on the port
@@ -154,6 +170,15 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 !macroend
 
 Section "Install"
+  ; The directory page has checked the folder already. A silent run shows no pages, so this turns
+  ; away its /D= (or a registered folder) before anything is closed or changed, exiting with 2.
+  !insertmacro CheckInstallDir
+  ${If} $InstallDirUsable != 1
+    MessageBox MB_OK|MB_ICONSTOP "${INSTALL_DIR_TAKEN}" /SD IDOK
+    SetErrorLevel 2
+    Abort "$INSTDIR already holds other files."
+  ${EndIf}
+
   !insertmacro StopRunningApp
 
   SetOutPath "$INSTDIR"
