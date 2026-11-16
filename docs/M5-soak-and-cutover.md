@@ -97,8 +97,9 @@ is still empty. What it guarantees:
   is older than raorbit/dota-recorder#111, or hasn't started since it was updated), the import
   says so: if the Go app has none either, its first start runs the release on the imported library
   and those recordings leave the Go library, their files staying where they are, while 0.1.x keeps
-  listing them until it has been updated and started once; if the Go app already has one, it doesn't run it again, and may
-  go on listing recordings that 0.1.x later leaves out. Either way no file is touched.
+  listing them until it has been updated and started once; if the Go app already has one, it
+  doesn't run it again, and may go on listing recordings that 0.1.x later leaves out. Either way
+  no recording's file is touched.
 - A recording 0.1.x is in the middle of is left out, so the Go app's crash recovery can't claim it.
 - It refuses if the Go library already has recordings, or if the Go app records into a folder 0.1.x
   also uses.
@@ -274,7 +275,8 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    - **It deletes nothing.** The Go app's folder is only read. 0.1.x's database and settings are
      kept beside the new ones as `dota-recorder.sqlite.before-merge` and
      `settings.json.before-merge`. A failure puts both back by itself.
-   - **It refuses** until 0.1.x has run its one-time release (above), while the Go app is in the
+   - **It refuses** until 0.1.x has run its one-time release and has no recording left to decide
+     again (above), while the Go app is in the
      middle of a recording or a clip, while it is still set to start at sign-in, and a second time
      while its backup is there. For unfinished work, start `bin\dotarec.exe` from a tree where
      `task fetch` and `task build` have run (it uses the same data folder as the installed build
@@ -364,8 +366,12 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      versions adopted before any floor existed (rows only; the files stay where they are). The Go
      app's crash recovery now runs the same one-time release itself, on a boot whose floors are
      saved, after the journal is replayed and before the orphan scan, under the same file name,
-     place and contents (`{"version":1,"releasedAtMs":<epoch ms>,"rows":<rows released>}`), and
-     skips it while the file is there. So it is a no-op wherever a 0.1.x with the fix has started
+     place and contents (`{"version":1,"releasedAtMs":<epoch ms>,"rows":<rows released>}`, to
+     which 0.1.x adds `"retry":[<row ids>]` only while it held rows back because a clip was being
+     cut from them), and skips the whole release while the file is there. The rows listed under
+     `"retry"` are decided again at each later start, by 0.1.x and, reading the same file, by the
+     Go app, until none waits and the file is written again without the list. So it is a no-op
+     wherever a 0.1.x with the fix has started
      once: on every machine that ran the soak, since step 2 waits for that, and wherever the
      release of step 7 started before the hand-over reached it. Where 0.1.x's release never ran,
      or failed or found its floors unsaved, the Go app's first launch does it, before its sweeper
