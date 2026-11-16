@@ -369,7 +369,8 @@ func (a *Archiver) moveToLocation(ctx context.Context, mv movable, targetDir str
 // attributable name, and the file again after the rename, which has the file system write its
 // metadata, the new name included, so the delete on the source's volume can't outlive a rename lost
 // on this one. Whichever of the repoint and the delete survive, the row then reaches an intact file.
-// Both flushes are best effort, for the reason flush gives.
+// Both flushes are best effort, for the reason flush gives, but the copy is checked again after the
+// second, so one that went with its drive fails the move.
 func (a *Archiver) stage(src, dst string) (bool, error) {
 	err := a.rename(src, dst)
 	if err == nil {
@@ -390,6 +391,15 @@ func (a *Archiver) stage(src, dst string) (bool, error) {
 		return false, err
 	}
 	a.flush(dst)
+	// A flush can also fail because the copy is out of reach: the drive dropped off between the rename
+	// and the flush, and the rename may never have reached it, so once it's back it holds only the
+	// partial. Going on would repoint the row at a file that is gone and delete the source, the only
+	// whole copy left. So the copy must still be there at the source's size, or the move fails and the
+	// caller leaves the row and the source as they were. A drive that is there but rejects flushes
+	// still passes. Whatever is left under the archived name is overwritten by the next attempt.
+	if err := sameSize(dst, src); err != nil {
+		return false, err
+	}
 	// Put back last, once nothing needs the file writable. Failing to only loses the attribute, and
 	// failing the move over it would copy the whole file again on every pass.
 	if readOnly {
@@ -426,6 +436,22 @@ func (a *Archiver) copyVerified(src, dst string) (readOnly bool, err error) {
 		return false, fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
 	}
 	return readOnly, nil
+}
+
+// sameSize checks that copied is still there and as big as its source.
+func sameSize(copied, src string) error {
+	copiedSize, err := statSize(copied)
+	if err != nil {
+		return fmt.Errorf("the archived copy is gone after the flush: %w", err)
+	}
+	srcSize, err := statSize(src)
+	if err != nil {
+		return err
+	}
+	if copiedSize != srcSize {
+		return fmt.Errorf("the archived copy %s no longer matches %s after the flush", copied, src)
+	}
+	return nil
 }
 
 // flush writes a copy through to the disk. It's a durability improvement, not a gate: a drive whose
