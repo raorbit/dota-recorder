@@ -14,6 +14,9 @@ type StatusSnapshot struct {
 	OBS     OBSStatus     `json:"obs"`
 	FSM     FSMStatus     `json:"fsm"`
 	Storage StorageStatus `json:"storage"`
+	// Deletes lists the deletes the core still has to do, so a window opened while one waits for the
+	// maintenance lock marks its row too.
+	Deletes PendingDeletes `json:"deletes"`
 }
 
 // GSIStatus is the feed's liveness. LastFrameAgoMs is null until the first frame.
@@ -85,6 +88,8 @@ type StatusSources struct {
 	Wanted func() bool
 	// LowDisk returns the latest observation, or nil. Nil means no retention sweeper is running.
 	LowDisk func() *LowDisk
+	// Deletes lists the pending deletes (DeleteQueue.Pending). Nil reads as none.
+	Deletes func() PendingDeletes
 }
 
 // Snapshot reads the current status.
@@ -97,6 +102,10 @@ func (s StatusSources) Snapshot() StatusSnapshot {
 	if s.LowDisk != nil {
 		lowDisk = s.LowDisk()
 	}
+	deletes := PendingDeletes{MatchIDs: []int64{}, ClipIDs: []int64{}}
+	if s.Deletes != nil {
+		deletes = s.Deletes()
+	}
 	return StatusSnapshot{
 		GSI: GSIStatus{Connected: s.Heartbeat.IsAlive(), LastFrameAgoMs: lastFrameAgo},
 		OBS: OBSStatus{
@@ -108,6 +117,7 @@ func (s StatusSources) Snapshot() StatusSnapshot {
 		},
 		FSM:     FSMStatus{State: s.Machine.State().String()},
 		Storage: StorageStatus{LowDisk: lowDisk},
+		Deletes: deletes,
 	}
 }
 

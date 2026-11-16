@@ -123,9 +123,26 @@ func TestTheSnapshotShapeIsStable(t *testing.T) {
 	want := `{"gsi":{"connected":false,"lastFrameAgoMs":null},` +
 		`"obs":{"connected":false,"sceneActive":false,"recording":false,"captureBlack":false,"wanted":false},` +
 		`"fsm":{"state":"IDLE","activeMatchId":null},` +
-		`"storage":{"lowDisk":null}}`
+		`"storage":{"lowDisk":null},` +
+		`"deletes":{"matchIds":[],"clipIds":[]}}`
 	if string(encoded) != want {
 		t.Fatalf("snapshot = %s\nwant       %s", encoded, want)
+	}
+}
+
+// A window opened while a delete waits for the maintenance lock marks that row from this list.
+func TestTheSnapshotListsThePendingDeletes(t *testing.T) {
+	sources := statusSources()
+	sources.Deletes = func() PendingDeletes {
+		return PendingDeletes{MatchIDs: []int64{7, 3}, ClipIDs: []int64{12}}
+	}
+
+	encoded, err := json.Marshal(sources.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `"deletes":{"matchIds":[7,3],"clipIds":[12]}`; !strings.Contains(string(encoded), want) {
+		t.Fatalf("snapshot %s lacks %s", encoded, want)
 	}
 }
 
