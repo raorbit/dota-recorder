@@ -340,6 +340,58 @@ func TestAReadOnlyRecordingIsArchivedAcrossVolumesAndStaysReadOnly(t *testing.T)
 	}
 }
 
+// A failed repoint leaves the finished copy under the archived name, read-only like its source. A
+// rename can't replace a read-only file, so unless the next attempt can, every pass would copy the
+// whole file again and fail.
+func TestAReadOnlyCopyLeftByAFailedRepointDoesNotBlockTheNextAttempt(t *testing.T) {
+	f := newArchiveFixture(t)
+	archive := f.addArchive("hdd", 2)
+	f.setCapGB(1)
+	// The newer recording is too big for the archive's cap, so only the oldest is tried.
+	oldest := f.seedIn(f.videoDir, "old.mp4", "old.jpg", 4*1024, 1_000, false)
+	f.seedIn(f.videoDir, "new.mp4", "new.jpg", 5*gib/2, 2_000, false)
+	srcVideo, srcThumb := f.at("old.mp4"), filepath.Join(f.videoDir, "thumbs", "old.jpg")
+	for _, path := range []string{srcVideo, srcThumb} {
+		if err := os.Chmod(path, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dstVideo := filepath.Join(archive, prefixed(oldest, "old.mp4"))
+	dstThumb := filepath.Join(archive, "thumbs", prefixed(oldest, "old.jpg"))
+	hooked := &hookedStore{Store: f.db, failRepoint: true}
+	archiver := f.archiver(f.sweeper(func(o *SweeperOptions) { o.Store = hooked }), crossVolume)
+
+	if result := f.archive(archiver); len(result.MovedIDs) != 0 {
+		t.Fatalf("moved = %v, the repoint failed", result.MovedIDs)
+	}
+	if !exists(srcVideo) || f.match(oldest).VideoPath != srcVideo {
+		t.Fatal("the source and its row must stay while the row doesn't point at the copy")
+	}
+
+	hooked.failRepoint = false
+	result := f.archive(archiver)
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{oldest}) {
+		t.Fatalf("moved = %v, the next attempt should move it", result.MovedIDs)
+	}
+	row := f.match(oldest)
+	if row.VideoPath != dstVideo || row.ThumbPath != dstThumb || exists(srcVideo) || exists(srcThumb) {
+		t.Fatalf("row = %+v, the files should be archived and the sources gone", row)
+	}
+	for _, path := range []string{dstVideo, dstThumb} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0o200 != 0 {
+			t.Errorf("%s lost the read-only attribute the user set", path)
+		}
+		if exists(path + partialSuffix) {
+			t.Errorf("%s was left behind", path+partialSuffix)
+		}
+	}
+}
+
 func TestAFailedFlushIsLoggedAndTheMoveStillCompletes(t *testing.T) {
 	// A drive whose driver rejects flushes must still take files, or the active drive never empties.
 	cases := map[string]int{"the data": 1, "the name": 2}

@@ -3,7 +3,9 @@ package retention
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -340,7 +342,8 @@ func (a *Archiver) moveToLocation(ctx context.Context, mv movable, targetDir str
 	}
 	if err != nil {
 		// A rename within the volume already took the source, so put it back while the row still
-		// points there.
+		// points there. A copy across volumes is left under its archived name, a whole duplicate,
+		// and the next attempt replaces it.
 		if videoRenamed {
 			a.renameBack(dstVideo, src)
 		}
@@ -395,6 +398,15 @@ func (a *Archiver) stage(src, dst string) (bool, error) {
 		os.Remove(partial)
 		return false, err
 	}
+	// Whatever already holds the archived name can only be this file's own earlier copy: one whose
+	// repoint failed, say, after a read-only source's copy was made read-only again. A rename can't
+	// replace a read-only file, so left as it is, it would fail every later attempt after a whole new
+	// copy. The row never points at it, since the row still points at src, so it is made writable to be
+	// replaced. Nothing is deleted here, and a failure only fails this attempt.
+	if err := makeReplaceable(dst); err != nil {
+		os.Remove(partial)
+		return false, err
+	}
 	// The partial sits beside dst, so this is always a rename within one volume.
 	if err := os.Rename(partial, dst); err != nil {
 		os.Remove(partial)
@@ -446,6 +458,23 @@ func (a *Archiver) copyVerified(src, dst string) (readOnly bool, err error) {
 		return false, fmt.Errorf("copy size mismatch moving %s -> %s", src, dst)
 	}
 	return readOnly, nil
+}
+
+// makeReplaceable clears the read-only attribute of a regular file at path, so a rename can replace
+// it. A path with nothing there is left alone, as is anything that isn't a regular file, which the
+// rename then fails on.
+func makeReplaceable(path string) error {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o200 != 0 {
+		return nil
+	}
+	return os.Chmod(path, 0o666)
 }
 
 // sameSize checks that copied is still there and as big as its source.
