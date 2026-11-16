@@ -150,6 +150,60 @@ describe('startLibrary storage-events wiring', () => {
   });
 });
 
+describe('startLibrary frame reloads', () => {
+  it('reloads in place on a library frame, unlike the first load', async () => {
+    const teardown = startLibrary();
+    // The first load has nothing to show yet, so it shows the loading state.
+    expect(useLibraryStore.getState().loadState).toBe('loading');
+    await flush();
+    expect(useLibraryStore.getState().loadState).toBe('ready');
+    // Hold the frame's reload in flight to see what the table shows meanwhile.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    fetchMock.mockImplementation(async (url: unknown) => {
+      await held;
+      return answerAsCore(url);
+    });
+    const before = matchesCallCount();
+
+    for (const frame of [
+      { type: 'match.deleted', payload: { id: 7, outcome: 'deleted' } },
+      { type: 'match.recorded', payload: { id: 8 } },
+      {
+        type: 'clip.ready',
+        payload: { clipId: 3, parentMatchId: 8, status: 'ready', videoPath: null },
+      },
+    ]) {
+      FakeWebSocket.instances[0].emitMessage(frame);
+      await vi.advanceTimersByTimeAsync(200); // scheduleReload's coalescing delay
+
+      // The reload is in flight and the rows stay up: the loading state would unmount them all.
+      expect(useLibraryStore.getState().loadState).toBe('ready');
+    }
+    expect(matchesCallCount()).toBeGreaterThan(before);
+    release();
+    await flush();
+    expect(useLibraryStore.getState().loadState).toBe('ready');
+    teardown();
+  });
+
+  it('still shows the error state when a frame reload cannot reach the core', async () => {
+    const teardown = startLibrary();
+    await flush();
+    fetchMock.mockImplementation(() => Promise.reject(new TypeError('Failed to fetch')));
+
+    FakeWebSocket.instances[0].emitMessage({
+      type: 'retention.swept',
+      payload: { deletedIds: [] },
+    });
+    await vi.advanceTimersByTimeAsync(200);
+    await flush();
+
+    expect(useLibraryStore.getState().loadState).toBe('error');
+    teardown();
+  });
+});
+
 describe('startLibrary match.deleted wiring', () => {
   it('refetches the library on a match.deleted frame', async () => {
     // The frame a delete that waited behind an archive pass sends once it lands, whichever window
