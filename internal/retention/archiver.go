@@ -154,12 +154,23 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 	a.sweeper.lock.Lock()
 	defer a.sweeper.lock.Unlock()
 
+	locations := a.locations()
+	var archives []location
+	if len(locations) > 1 {
+		archives = locations[1:]
+	}
+	// Before the budget sweep, while each row still has the file its copy was made from. A run that
+	// ended mid-copy was most likely moving the oldest unstarred recording, which is also the first one
+	// the sweep evicts, and once it is deleted and its row nulled nothing names the copy any more.
+	if err := a.removeStalePartials(ctx, archives); err != nil {
+		return ArchiveResult{MovedIDs: []int64{}}, err
+	}
+
 	if _, err := a.sweeper.sweepLocked(ctx, protectedID); err != nil {
 		return ArchiveResult{MovedIDs: []int64{}}, err
 	}
 
-	locations := a.locations()
-	if len(locations) <= 1 {
+	if len(archives) == 0 {
 		return ArchiveResult{MovedIDs: []int64{}}, nil
 	}
 
@@ -196,8 +207,6 @@ func (a *Archiver) archive(ctx context.Context, protectedID int64) (ArchiveResul
 			size: a.sizeOf(c.VideoPath, c.FileSizeBytes), starred: c.Starred, ageKey: c.CreatedAt,
 		})
 	}
-
-	a.removeStalePartials(locations[1:], matches, clips)
 
 	const active = 0
 	used := make([]int64, len(locations))
@@ -476,8 +485,9 @@ func (a *Archiver) flush(path string) {
 // row points at is kept even so: boot recovery's thumbnail lookup matches by the id prefix alone, so
 // it can link a row to a partial thumbnail. So is one in a read-only folder. Only a run that ended
 // mid-copy leaves one, so each folder is cleared once per run; one that can't be read now (an
-// unplugged drive) is tried on a later pass.
-func (a *Archiver) removeStalePartials(archives []location, matches []store.Match, clips []store.Clip) {
+// unplugged drive) is tried on a later pass. It runs ahead of the pass's budget sweep, which could
+// otherwise evict the very recording a leftover copies and leave nothing that names the copy.
+func (a *Archiver) removeStalePartials(ctx context.Context, archives []location) error {
 	var pending []location
 	for _, archive := range archives {
 		if a.partialsSwept[settings.NormalizePath(archive.dir)] {
@@ -489,7 +499,15 @@ func (a *Archiver) removeStalePartials(archives []location, matches []store.Matc
 		pending = append(pending, archive)
 	}
 	if len(pending) == 0 {
-		return
+		return nil
+	}
+	matches, err := a.store.FindAllMatches(ctx)
+	if err != nil {
+		return err
+	}
+	clips, err := a.store.FindAllClips(ctx)
+	if err != nil {
+		return err
 	}
 	copies := newPartialCopies(matches, clips)
 	current := a.settings.Get()
@@ -520,6 +538,7 @@ func (a *Archiver) removeStalePartials(archives []location, matches []store.Matc
 			}
 		}
 	}
+	return nil
 }
 
 // partialCopies are the copies the archiver can have left unfinished for the current rows, by file
