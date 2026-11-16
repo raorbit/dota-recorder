@@ -427,3 +427,29 @@ func TestQuittingGivesUpOnADeleteTheLockStillHolds(t *testing.T) {
 		t.Fatal("a delete ran after Close had given up on it")
 	}
 }
+
+func TestAQueuedDeleteThatFailsWithNoWindowOpenIsToldToTheNextOne(t *testing.T) {
+	hub := NewHub(quietLog())
+	hub.SetStatus(func() StatusSnapshot { return StatusSnapshot{} })
+	t.Cleanup(hub.Close)
+	lock := &sync.Mutex{}
+	q := NewDeleteQueue(lock, hub, quietLog())
+	q.lockWait = 20 * time.Millisecond
+	release := holdLock(t, lock)
+
+	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindClip, 4}, failingDelete(badRequest("the file is in use")), func(string) {}); !queued {
+		t.Fatal("the delete wasn't queued")
+	}
+	release()
+	waitUntilIdle(t, q)
+
+	// The window, closed to the tray meanwhile, is opened again.
+	tap := tapEvents(t, hub)
+	var got deleteFailure
+	if err := json.Unmarshal(nextFrameOf(t, tap, "delete.failed").Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != "clip" || got.ID != 4 || got.Message != "the file is in use" {
+		t.Fatalf("delete.failed = %+v", got)
+	}
+}

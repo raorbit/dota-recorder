@@ -17,6 +17,9 @@ const (
 	sessionBuffer = 64
 
 	writeTimeout = 5 * time.Second
+
+	// maxKeptFrames bounds what PublishOrKeep holds for the next client, the oldest dropped first.
+	maxKeptFrames = 20
 )
 
 // envelope is the shape of every frame.
@@ -35,6 +38,8 @@ type Hub struct {
 	mu       sync.Mutex
 	sessions map[*session]struct{}
 	closed   bool
+	// kept holds what PublishOrKeep sent while no client was connected, oldest first, for the next one.
+	kept [][]byte
 }
 
 type session struct {
@@ -89,6 +94,31 @@ func (h *Hub) hasSessions() bool {
 	return len(h.sessions) > 0
 }
 
+// PublishOrKeep sends a one-off event a window must see even if none is open now: with no client
+// connected it is kept, and the next client to connect gets it right after its first status frame.
+// It's for news nothing else carries, such as a queued delete that failed while the window was closed
+// to the tray: the row would be back in the list with nothing to say why.
+func (h *Hub) PublishOrKeep(kind string, payload any) {
+	frame, err := encodeFrame(kind, payload)
+	if err != nil {
+		h.log.Warn("bridge: could not encode an event", "type", kind, "err", err)
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	if len(h.sessions) == 0 {
+		h.kept = append(h.kept, frame)
+		if over := len(h.kept) - maxKeptFrames; over > 0 {
+			h.kept = h.kept[over:]
+		}
+		return
+	}
+	h.sendLocked(frame)
+}
+
 func (h *Hub) broadcast(kind string, payload any) {
 	frame, err := encodeFrame(kind, payload)
 	if err != nil {
@@ -97,6 +127,11 @@ func (h *Hub) broadcast(kind string, payload any) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.sendLocked(frame)
+}
+
+// sendLocked queues a frame for every client. Call it with mu held.
+func (h *Hub) sendLocked(frame []byte) {
 	for s := range h.sessions {
 		select {
 		case s.frames <- frame:
@@ -112,7 +147,9 @@ func encodeFrame(kind string, payload any) ([]byte, error) {
 	return json.Marshal(envelope{Type: kind, Payload: payload})
 }
 
-// add registers a session, and refuses once the Hub has closed.
+// add registers a session, and refuses once the Hub has closed. The session gets what PublishOrKeep
+// kept for it, under the same lock as registering it, so a kept frame comes after the status frame
+// already queued and before any broadcast, and none is both kept and sent, or neither.
 func (h *Hub) add(s *session) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -120,6 +157,14 @@ func (h *Hub) add(s *session) bool {
 		return false
 	}
 	h.sessions[s] = struct{}{}
+	for _, frame := range h.kept {
+		select {
+		case s.frames <- frame:
+		default:
+			// Can't happen: the buffer holds more than the status frame and every kept one.
+		}
+	}
+	h.kept = nil
 	return true
 }
 

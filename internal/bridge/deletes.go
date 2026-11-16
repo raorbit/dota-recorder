@@ -263,7 +263,7 @@ func (q *DeleteQueue) finish(item *pendingDelete, outcome string, err error) {
 		// Not run because the app is quitting, which Close has logged. No window is left to tell.
 	case queued:
 		q.log.Warn("bridge: a queued delete failed", "delete", item.key.String(), "err", err)
-		q.hub.Publish("delete.failed", deleteFailure{Kind: string(item.key.kind), ID: item.key.id, Message: failureText(err)})
+		q.hub.PublishOrKeep("delete.failed", deleteFailure{Kind: string(item.key.kind), ID: item.key.id, Message: failureText(err)})
 	}
 	if queued {
 		q.hub.PublishStatus()

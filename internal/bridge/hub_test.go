@@ -195,6 +195,65 @@ func TestPublishingCostsNothingWhileNoWindowIsOpen(t *testing.T) {
 	}
 }
 
+// A queued delete that fails while the window is closed to the tray would otherwise leave its row back
+// in the list with nothing to say why.
+func TestAFrameNoWindowGotGoesToTheNextOneThatConnects(t *testing.T) {
+	f := newFixture(t)
+	f.hub.PublishOrKeep("delete.failed", map[string]any{"kind": "match", "id": 7, "message": "nope"})
+
+	client := hubDial(t, hubServer(t, f))
+	if first := client.mustRead(); first.Type != "status" {
+		t.Fatalf("first frame = %q, want the status", first.Type)
+	}
+	kept := client.mustRead()
+	if kept.Type != "delete.failed" || string(kept.Payload) != `{"id":7,"kind":"match","message":"nope"}` {
+		t.Fatalf("second frame = %s %s, want the kept failure", kept.Type, kept.Payload)
+	}
+
+	// Only once: a window opened after it doesn't hear of it again.
+	later := hubDial(t, hubServer(t, f))
+	later.mustRead()
+	hubWaitForSessions(t, f.hub, 2)
+	f.hub.Publish("match.recorded", map[string]any{"id": 8})
+	if next := later.mustRead(); next.Type != "match.recorded" {
+		t.Fatalf("frame after the status = %q, want the broadcast", next.Type)
+	}
+}
+
+func TestAFrameAWindowGotIsNotKept(t *testing.T) {
+	hub := NewHub(quietLog())
+	open := newSession()
+	hub.add(open)
+
+	hub.PublishOrKeep("delete.failed", map[string]any{"id": 7})
+	<-open.frames
+	hub.remove(open)
+
+	next := newSession()
+	hub.add(next)
+	select {
+	case frame := <-next.frames:
+		t.Fatalf("the next window got %s, which the open one already had", frame)
+	default:
+	}
+}
+
+func TestOnlyTheNewestKeptFramesAreKept(t *testing.T) {
+	hub := NewHub(quietLog())
+	for i := range maxKeptFrames + 5 {
+		hub.PublishOrKeep("delete.failed", map[string]any{"id": i})
+	}
+
+	next := newSession()
+	hub.add(next)
+	if got := len(next.frames); got != maxKeptFrames {
+		t.Fatalf("%d frames kept, want %d", got, maxKeptFrames)
+	}
+	if first := <-next.frames; string(first) != `{"type":"delete.failed","payload":{"id":5}}` {
+		t.Fatalf("oldest kept frame = %s, want the sixth one", first)
+	}
+}
+
 // Publish runs inside the state machine, so a window that has stopped reading must cost it nothing.
 func TestAClientThatStopsReadingIsDroppedWithoutBlockingThePublisher(t *testing.T) {
 	hub := NewHub(quietLog())
