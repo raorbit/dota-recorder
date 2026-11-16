@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -22,12 +23,16 @@ import (
 // archiver's move. Once, on the first boot whose floors are saved, those rows are released: each
 // leaves the library and its file stays where it is, below its folder's floor, as the floors would
 // have had it. Then adoptionReleaseFile is written next to the floors, exactly
-// {"version":1,"releasedAtMs":<epoch ms>,"rows":<rows released>}, and while that file is there the
-// release never runs again, even if the floors file goes.
+// {"version":1,"releasedAtMs":<epoch ms>,"rows":<rows released>}, with "retry":[<ids>] added only
+// when the release kept rows back for a clip still being cut from them, and while that file is there
+// the release never runs again, even if the floors file goes: a later boot decides again only the rows
+// in retry, and rewrites the file in the same form, adding what it released to rows and dropping retry
+// once nothing waits.
 //
-// 0.1.x (CrashRecoveryRunner.releaseRowsAdoptedBeforeTheFloors) does the same under the same file, so
-// whichever app boots first on a library does the release and the other then skips it. Both only
-// check that the file is there: one that can't be checked counts as there.
+// 0.1.x does the same under the same file, so whichever app boots first on a library does the release
+// and the other then skips it, taking up the retry list where the first left it. A file that is there
+// but can't be read releases nothing, and retention stays off the rows the release would look at, since
+// it can't be told whether rows still wait.
 const adoptionReleaseFile = "orphan-adoption-release.json"
 
 const adoptionReleaseVersion = 1
@@ -58,7 +63,9 @@ var appOnlyBasename = regexp.MustCompile(
 //     row stays would be deleted by the orphan scan as one left behind;
 //   - a row whose file its folder's floor admits (modified since): released, it would only be adopted
 //     again;
-//   - a row with a clip still to be cut from its video, or one starred or moved since it was read.
+//   - a row with a clip still to be cut from its video, or one starred or moved since it was read. The
+//     first of these, and a row kept only by the copy of one, is written to the marker's retry list
+//     and decided again on a later boot.
 //
 // It runs after the journal is replayed, since a link may reach back before the floor and never takes
 // a file a row still has, and before the orphan scan, under the maintenance lock. A recording that
@@ -79,18 +86,23 @@ var appOnlyBasename = regexp.MustCompile(
 // this boot's own clock could only add its error, and a boot running behind (a reset CMOS clock
 // before time sync) would release nothing and still write the marker.
 func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
-	if adoptedRowsReleased(r.dataDir) {
+	state, done := readAdoptionRelease(r.dataDir)
+	switch state {
+	case releaseImpossible:
 		r.adoptedHeldBefore.Store(math.MinInt64)
 		return
+	case releaseUnreadable:
+		r.log.Warn("fsm: could not read the record of the release of the rows adopted before the adoption floors; releasing nothing and keeping retention off those rows until it can be read",
+			"path", filepath.Join(r.dataDir, adoptionReleaseFile))
+		return
 	}
+	first := state == releaseOwed
 	// Read before the scan below adds or drops a root's floor.
 	before := r.floorsBeforeThisBoot()
 	cutoff := int64(math.MaxInt64)
 	for _, from := range before {
 		cutoff = min(cutoff, from)
 	}
-	// From here on retention is held off only the rows this release looks at.
-	r.adoptedHeldBefore.Store(cutoff)
 	config := r.settings.Get()
 	var archives []string
 	for _, location := range config.StorageLocations {
@@ -103,7 +115,44 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	failed := func(err error) {
 		r.log.Warn("fsm: could not release the rows adopted before the adoption floors; the next boot tries again", "err", err)
 	}
-	if _, stored := before[adoptionFloorKey(config.VideoDir)]; !stored && strings.TrimSpace(config.VideoDir) != "" {
+	candidates, err := r.store.FindAdoptedBefore(ctx, math.MaxInt64)
+	if err != nil {
+		failed(err)
+		return
+	}
+	retry := map[int64]bool{}
+	for _, id := range done.retry {
+		retry[id] = true
+	}
+	// The rows the one-time release looks at, which its marker accounts for: on the first release those
+	// created before the cutoff, and later the ones it kept for a clip still being cut. A row in retry
+	// created since the release is another one under a reused id.
+	once := map[int64]bool{}
+	var adopted []store.Match
+	held := int64(math.MinInt64)
+	switch {
+	case first:
+		held = cutoff
+	case len(retry) > 0:
+		held = done.releasedAtMs
+	}
+	for _, row := range candidates {
+		onceRow := row.CreatedAt < cutoff
+		if !first {
+			onceRow = retry[row.ID] && row.CreatedAt < done.releasedAtMs
+		}
+		if onceRow {
+			once[row.ID] = true
+			adopted = append(adopted, row)
+		}
+	}
+	// From here on retention is held off only the rows this release looks at.
+	r.adoptedHeldBefore.Store(held)
+	if !first && len(adopted) == 0 && len(retry) == 0 {
+		return
+	}
+	if _, stored := before[adoptionFloorKey(config.VideoDir)]; !stored && strings.TrimSpace(config.VideoDir) != "" &&
+		(first || len(adopted) > 0) {
 		waiting, err := r.crashedRecordingStillJournaled(ctx)
 		if err != nil {
 			failed(err)
@@ -113,11 +162,6 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 			r.log.Info("fsm: releasing the rows adopted before the adoption floors once no crashed recording waits in the journal for a video folder with no floor")
 			return
 		}
-	}
-	adopted, err := r.store.FindAdoptedBefore(ctx, cutoff)
-	if err != nil {
-		failed(err)
-		return
 	}
 	copies, err := r.readArchivedCopies(ctx)
 	if err != nil {
@@ -144,6 +188,9 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	}
 
 	var deleted, dropped []store.Match
+	// The rows kept only until a clip is cut from them, or from the row holding their copy: once it is,
+	// a later boot decides them again.
+	waiting := map[int64]bool{}
 	err = r.store.InTx(ctx, func(tx *store.Tx) error {
 		for len(undecided) > 0 {
 			i := nextToDecide(undecided, staying)
@@ -152,6 +199,9 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 			if intersects(next.copyOwners, staying) {
 				kept++ // a row that stays holds a whole copy of its file
 				staying[next.row.ID] = true
+				if intersects(next.copyOwners, waiting) {
+					waiting[next.row.ID] = true
+				}
 				continue
 			}
 			ok, err := tx.DeleteAdopted(ctx, next.row.ID, next.row.VideoPath)
@@ -171,6 +221,13 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 			}
 			kept++ // starred or moved since it was read, or a clip is being cut from it
 			staying[next.row.ID] = true
+			cutting, err := tx.HasClipBeingCut(ctx, next.row.ID)
+			if err != nil {
+				return err
+			}
+			if cutting {
+				waiting[next.row.ID] = true
+			}
 		}
 		return nil
 	})
@@ -191,15 +248,40 @@ func (r *Recovery) releaseRowsAdoptedBeforeTheFloors(ctx context.Context) {
 	released := len(deleted) + len(dropped)
 	r.log.Info("fsm: released the match rows adopted before the adoption floors; their files stay where they are",
 		"released", released, "kept", kept)
+	var stillWaiting []int64
+	for id := range waiting {
+		if once[id] {
+			stillWaiting = append(stillWaiting, id)
+		}
+	}
+	slices.Sort(stillWaiting)
+	if !first && slices.Equal(stillWaiting, done.retry) {
+		return
+	}
+	releasedOnce := 0
+	for _, row := range append(deleted, dropped...) {
+		if once[row.ID] {
+			releasedOnce++
+		}
+	}
+	if len(stillWaiting) > 0 {
+		r.log.Info("fsm: keeping match rows adopted before the adoption floors until the clips being cut from them are done; a later boot looks at them again",
+			"rows", stillWaiting)
+	}
+	releasedAtMs, rows := r.now(), releasedOnce
+	if !first {
+		releasedAtMs, rows = done.releasedAtMs, done.rows+releasedOnce
+	}
 	path := filepath.Join(r.dataDir, adoptionReleaseFile)
-	if err := writeAdoptionRelease(path, r.now(), released); err != nil {
+	if err := writeAdoptionRelease(path, releasedAtMs, rows, stillWaiting); err != nil {
 		r.log.Warn("fsm: could not record that the rows adopted before the adoption floors are released; the next boot looks again",
 			"path", path, "err", err)
 	}
 }
 
 // AdoptedRowsHeldBefore is for retention. While the release is still owed in this process (it hasn't
-// run yet, or it waits or failed), an unstarred gsi_only row created before the time this returns
+// run yet, or it waits or failed, or rows in its retry list are still to be decided, or its marker
+// can't be read), an unstarred gsi_only row created before the time this returns
 // (store.Match.AdoptedBefore) is one the release may take out, maybe the user's own OBS recording,
 // and the sweeper must not delete it nor the archiver move it: either would do to the user's file
 // what the release exists to stop. Once the release has run, or when none is owed, it returns
@@ -213,7 +295,8 @@ func (r *Recovery) AdoptedRowsHeldBefore() int64 {
 // release reads the floors it is held off every adopted row.
 func (r *Recovery) holdAdoptedRowsUntilReleased() {
 	r.adoptedHeldBefore.Store(math.MinInt64)
-	if !adoptedRowsReleased(r.dataDir) {
+	state, done := readAdoptionRelease(r.dataDir)
+	if state == releaseOwed || state == releaseUnreadable || (state == releaseDone && len(done.retry) > 0) {
 		r.adoptedHeldBefore.Store(math.MaxInt64)
 	}
 }
@@ -353,23 +436,63 @@ func fileModifiedMs(path string) int64 {
 	return info.ModTime().UnixMilli()
 }
 
-// adoptedRowsReleased reports whether the release already ran on this data folder, or can't run at all
-// for want of one. A marker that can't be checked counts as there.
-func adoptedRowsReleased(dataDir string) bool {
+// releaseState is what the marker says of the release on this data folder.
+type releaseState int
+
+const (
+	// releaseOwed: no marker, so the one-time release is still to run.
+	releaseOwed releaseState = iota
+	// releaseDone: the marker was read.
+	releaseDone
+	// releaseUnreadable: a marker is there but can't be read, so which rows still wait can't be told.
+	releaseUnreadable
+	// releaseImpossible: there is no data folder to keep a marker in.
+	releaseImpossible
+)
+
+// adoptionRelease is the marker's content: when the one-time release ran, how many rows it and the
+// boots that took up its retry list have released, and the rows still kept for a clip being cut.
+type adoptionRelease struct {
+	releasedAtMs int64
+	rows         int
+	retry        []int64 // sorted
+}
+
+// readAdoptionRelease reads the marker. releasedAtMs and rows must be whole numbers, and retry, when
+// there and not null, a list of them.
+func readAdoptionRelease(dataDir string) (releaseState, adoptionRelease) {
 	if strings.TrimSpace(dataDir) == "" {
-		return true
+		return releaseImpossible, adoptionRelease{}
 	}
-	_, err := os.Stat(filepath.Join(dataDir, adoptionReleaseFile))
-	return !errors.Is(err, fs.ErrNotExist)
+	content, err := os.ReadFile(filepath.Join(dataDir, adoptionReleaseFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return releaseOwed, adoptionRelease{}
+	}
+	if err != nil {
+		return releaseUnreadable, adoptionRelease{}
+	}
+	var marker struct {
+		ReleasedAtMs *int64  `json:"releasedAtMs"`
+		Rows         *int    `json:"rows"`
+		Retry        []int64 `json:"retry"`
+	}
+	if err := json.Unmarshal(content, &marker); err != nil || marker.ReleasedAtMs == nil || marker.Rows == nil {
+		return releaseUnreadable, adoptionRelease{}
+	}
+	retry := slices.Clone(marker.Retry)
+	slices.Sort(retry)
+	return releaseDone, adoptionRelease{releasedAtMs: *marker.ReleasedAtMs, rows: *marker.Rows, retry: slices.Compact(retry)}
 }
 
 // writeAdoptionRelease writes the marker as the floors are written, through a temp file and a rename.
-func writeAdoptionRelease(path string, releasedAtMs int64, rows int) error {
+// retry is written only when it holds a row.
+func writeAdoptionRelease(path string, releasedAtMs int64, rows int, retry []int64) error {
 	content, err := json.MarshalIndent(struct {
-		Version      int   `json:"version"`
-		ReleasedAtMs int64 `json:"releasedAtMs"`
-		Rows         int   `json:"rows"`
-	}{adoptionReleaseVersion, releasedAtMs, rows}, "", "  ")
+		Version      int     `json:"version"`
+		ReleasedAtMs int64   `json:"releasedAtMs"`
+		Rows         int     `json:"rows"`
+		Retry        []int64 `json:"retry,omitempty"`
+	}{adoptionReleaseVersion, releasedAtMs, rows, retry}, "", "  ")
 	if err != nil {
 		return err
 	}

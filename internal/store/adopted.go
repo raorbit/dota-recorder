@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -69,4 +71,19 @@ func (t *Tx) DropAdoptedVideo(ctx context.Context, id int64, videoPath string) (
 		return false, fmt.Errorf("drop the video of adopted match %d: %w", id, err)
 	}
 	return changed == 1, nil
+}
+
+// HasClipBeingCut reports, as part of the transaction, whether a clip is still to be cut (pending or
+// generating) from match id's video.
+func (t *Tx) HasClipBeingCut(ctx context.Context, id int64) (bool, error) {
+	var one int
+	err := t.tx.QueryRowContext(ctx, `SELECT 1 FROM clips WHERE parent_match_id = ?
+		AND status IN ('pending', 'generating') LIMIT 1`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look for a clip being cut from match %d: %w", id, err)
+	}
+	return true, nil
 }
