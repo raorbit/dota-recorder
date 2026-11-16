@@ -237,8 +237,11 @@ func TestMergeBackBringsTheSoakIntoThe01xLibrary(t *testing.T) {
 	s := newSoaked(t)
 	ownFolder := folderState(t, s.opts.DataDir)
 	originalSettings := s.legacySettings(t)
+	opts := s.mergeOptions()
+	// Every drive holds 100 GB, less than 0.1.x's archive drive's cap.
+	opts.DiskSpace = func(string) (uint64, uint64, error) { return 1 << 30, 100 << 30, nil }
 
-	result, err := MergeBack(ctx, s.mergeOptions())
+	result, err := MergeBack(ctx, opts)
 
 	if err != nil {
 		t.Fatal(err)
@@ -253,8 +256,8 @@ func TestMergeBackBringsTheSoakIntoThe01xLibrary(t *testing.T) {
 	if want := int64(2_000_000_000 + 1_000_000_000 + 50_000_000 + 30_000_000 + 40_000_000); result.Bytes != want {
 		t.Errorf("bytes = %d, want %d", result.Bytes, want)
 	}
-	if result.LegacyCapGB != 80+500 {
-		t.Errorf("0.1.x's budget = %d GB, want its 80 and its archive's 500", result.LegacyCapGB)
+	if want := (Budget{VideoDir: s.old.videoDir, ActiveBytes: 80 << 30, ArchiveBytes: 100 << 30, VideoDriveBytes: 100 << 30}); result.Budget != want {
+		t.Errorf("0.1.x's budget = %+v, want its 80 GB and its archive drive's 500 GB cut to the drive's 100: %+v", result.Budget, want)
 	}
 	if after := folderState(t, s.opts.DataDir); !reflect.DeepEqual(after, ownFolder) {
 		t.Fatalf("this app's folder changed:\nbefore %v\nafter  %v", ownFolder, after)

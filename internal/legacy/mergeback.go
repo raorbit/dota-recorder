@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/raorbit/dota-recorder-go/internal/procs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
@@ -105,7 +106,10 @@ type MergeOptions struct {
 	DatabaseName string
 	// DefaultVideoDir is this app's video folder when its settings don't name one.
 	DefaultVideoDir string
-	Logger          *slog.Logger
+	// DiskSpace reports a folder's free and total bytes, for 0.1.x's budget. Defaults to
+	// procs.DiskSpace, which this app's sweeper measures its own drives with.
+	DiskSpace func(path string) (free, total uint64, err error)
+	Logger    *slog.Logger
 }
 
 // MergeResult is what a merge-back did.
@@ -134,8 +138,12 @@ type MergeResult struct {
 	// VideoDirs and ArchiveDirs are this app's folders, now among 0.1.x's previous video and archive
 	// folders, so the files in them play, delete and count against its budget there.
 	VideoDirs, ArchiveDirs []string
-	// LegacyCapGB is 0.1.x's whole budget: its recording drive's cap and every archive drive's.
-	LegacyCapGB int
+	// StoredBytes is what 0.1.x's sweeper will count against Budget once the merged library is in
+	// place: every recording and clip in it, of either app, on a drive that answers.
+	StoredBytes int64
+	// Budget is what 0.1.x's sweeper holds the library to. Its first sweep, 30 seconds after it
+	// starts, deletes the oldest unstarred recordings while StoredBytes is over it.
+	Budget Budget
 	// BackupPath and SettingsBackupPath are 0.1.x's database and settings from before, blank when
 	// there was nothing to bring back and nothing was changed.
 	BackupPath, SettingsBackupPath string
@@ -152,6 +160,9 @@ func (r MergeResult) changesSomething() bool {
 func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	if opts.DiskSpace == nil {
+		opts.DiskSpace = procs.DiskSpace
 	}
 	if settings.NormalizePath(opts.LegacyDataDir) == settings.NormalizePath(opts.DataDir) {
 		return MergeResult{}, errors.New("the 0.1.x folder and this app's folder are the same folder")
@@ -227,10 +238,7 @@ func MergeBack(ctx context.Context, opts MergeOptions) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, err
 	}
-	result.LegacyCapGB = old.RetentionCapGB
-	for _, location := range old.StorageLocations {
-		result.LegacyCapGB += location.CapGB
-	}
+	result.Budget = legacyBudget(old, opts.DiskSpace)
 	if !result.changesSomething() {
 		return result, nil
 	}
@@ -388,6 +396,9 @@ func mergeInto(ctx context.Context, staged, sourceCopy string, own *settings.Set
 		return MergeResult{}, fmt.Errorf("close the copy of this app's database: %w", err)
 	}
 	if err := verifyMerged(ctx, conn, orphansBefore); err != nil {
+		return MergeResult{}, err
+	}
+	if result.StoredBytes, err = storedBytes(ctx, conn); err != nil {
 		return MergeResult{}, err
 	}
 	if err := closeFolded(ctx, conn, db, staged); err != nil {
