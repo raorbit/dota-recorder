@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/raorbit/dota-recorder-go/internal/store"
@@ -43,9 +44,17 @@ import (
 // floor at the scan would turn away the very file the journal is about to claim. The link is still
 // held to its recording's own window. The reach-back is never stored, and the folder's floor is the
 // scan's like any other, because the floor also gates the import of unclaimed orphans: stored, it
-// would admit every default-named file the user's own OBS wrote there from the crashed match on. So
-// a recording whose recovery fails on that boot can't link a file from before the floor on a later
-// one; the file stays on disk. An existing floor is never lowered, and archive drives aren't
+// would admit every default-named file the user's own OBS wrote there from the crashed match on.
+//
+// So the journal's recovery reads the video folder once, before any link, and works the links' floor
+// out from that read without saving it (planLink): a link needs no saved floor, since one that isn't
+// saved only comes later next boot. The folder's first floor is saved by the full scan, from its own
+// read, except while a recording with no path is still journaled once the journal's recovery is done
+// (its recovery failed, or it waits for its folder): then the folder gets no new floor and adopts
+// nothing this boot, so the next boot can still reach back for that recording's file, and no import
+// splits the file off into a row of its own (heldVideoKey). A video folder that read can't list (a
+// drive not mounted yet) leaves such recordings in the journal for a boot that can, rather than
+// committing them without their files. An existing floor is never lowered, and archive drives aren't
 // recorded into, so they never reach back.
 //
 // The floors live in their own file in the data folder, never in settings.json: that file is shared
@@ -80,24 +89,34 @@ func (f adoptionFloor) admits(modifiedMs int64) bool {
 }
 
 // adoptionFloors is one scan's view of the floors file. Nil floors admit nothing: a scan that
-// couldn't save its floors adopts nothing at all, the safe side in every case.
+// couldn't save its floors adopts nothing at all, the safe side in every case. Nor does the held root,
+// a video folder a pathless recording is still journaled for.
 type adoptionFloors struct {
 	floors map[string]int64
+	held   string
 }
 
 func (f adoptionFloors) of(root string) adoptionFloor {
 	if f.floors == nil {
 		return adoptionFloor{}
 	}
-	from, ok := f.floors[adoptionFloorKey(root)]
+	key := adoptionFloorKey(root)
+	if f.held != "" && key == f.held {
+		return adoptionFloor{}
+	}
+	from, ok := f.floors[key]
 	return adoptionFloor{fromMs: from, set: ok}
+}
+
+func hasNoPath(session store.Session) bool {
+	return strings.TrimSpace(session.VideoPath) == ""
 }
 
 // noteJournalEvidence keeps, from the unfinished sessions about to be recovered, the earliest time a
 // pathless one can link a file from: its record start less the link window's grace.
 func (r *Recovery) noteJournalEvidence(unfinished []store.Session) {
 	for _, session := range unfinished {
-		if strings.TrimSpace(session.VideoPath) != "" || session.RecordStartedWallMs <= 0 {
+		if !hasNoPath(session) || session.RecordStartedWallMs <= 0 {
 			continue
 		}
 		from := session.RecordStartedWallMs - linkWindowGraceMS
@@ -118,11 +137,72 @@ func (r *Recovery) linkFloor(videoDir string, stored adoptionFloor) adoptionFloo
 	return adoptionFloor{fromMs: r.journalFromMs, set: true}
 }
 
+// linkPlan is the journal's recovery's one read of the video folder, which every link this boot works
+// from: a second look could find a drive back that the first missed.
+type linkPlan struct {
+	dir string
+	// unreadable says a video folder is set and couldn't be listed, so the recordings with no path
+	// wait in the journal for a boot that can list it.
+	unreadable bool
+	files      []recorderFile
+	// floor is what the links are held to: the folder's stored floor, or the first floor this boot
+	// would give it, reached back by linkFloor. It is never saved from here.
+	floor adoptionFloor
+}
+
+// planLink reads the video folder for the pathless sessions about to be recovered, before any of
+// them is linked, and saves nothing (see the notes at the top).
+func (r *Recovery) planLink(unfinished []store.Session) {
+	if !slices.ContainsFunc(unfinished, hasNoPath) {
+		return
+	}
+	videoDir := r.settings.Get().VideoDir
+	r.link = linkPlan{dir: videoDir}
+	if strings.TrimSpace(videoDir) == "" {
+		return // no folder to wait for, and none to link from
+	}
+	files, err := recorderFiles(videoDir)
+	if err != nil {
+		r.link.unreadable = true
+		r.log.Warn("fsm: could not read the video folder for crashed recordings' files", "dir", videoDir, "err", err)
+		return
+	}
+	r.link.files = files
+	if strings.TrimSpace(r.dataDir) == "" {
+		r.log.Warn("fsm: no data folder to keep orphan adoption floors in, linking no orphan recordings")
+		return
+	}
+	path := filepath.Join(r.dataDir, adoptionFloorsFile)
+	floors, err := readAdoptionFloors(path)
+	if err != nil {
+		r.log.Warn("fsm: could not read the orphan adoption floors, the video folder's floor starts again from now", "path", path, "err", err)
+		floors = map[string]int64{}
+	}
+	key := adoptionFloorKey(videoDir)
+	if from, ok := floors[key]; ok {
+		r.link.floor = adoptionFloor{fromMs: from, set: true}
+		return
+	}
+	if r.flooredThisBoot == nil {
+		r.flooredThisBoot = map[string]bool{}
+	}
+	r.flooredThisBoot[key] = true
+	r.link.floor = r.linkFloor(videoDir, adoptionFloor{fromMs: firstFloor(r.now(), files), set: true})
+}
+
+// holdVideoFloor keeps the planned video folder from getting a new floor, and from adopting anything,
+// for the rest of this boot: a pathless recording is still journaled for it.
+func (r *Recovery) holdVideoFloor() {
+	if strings.TrimSpace(r.link.dir) != "" {
+		r.heldVideoKey = adoptionFloorKey(r.link.dir)
+	}
+}
+
 // adoptionFloors gives every root that has no floor and can be read one (firstFloor), and makes that
 // durable before returning, so no file is adopted against a floor a crash could lose. A root it can't
-// read keeps the floor it has, or gets none yet. The roots it floors are remembered for linkFloor.
-// everyRoot says these are all the folders the scans read, so the floor of any other folder is
-// dropped; a scan of part of them, as the link is, must leave the others alone.
+// read keeps the floor it has, or gets none yet, and so does the held video folder. The roots it
+// floors are remembered for linkFloor. everyRoot says these are all the folders the scans read, so
+// the floor of any other folder is dropped; a scan of part of them must leave the others alone.
 func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot bool) adoptionFloors {
 	startMs := r.now()
 	roots := append([]string{videoDir}, archives...)
@@ -146,6 +226,10 @@ func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot 
 		key := adoptionFloorKey(root)
 		current[key] = struct{}{}
 		if _, ok := floors[key]; ok {
+			continue
+		}
+		if key == r.heldVideoKey {
+			r.log.Info("fsm: not giving the video folder its first orphan adoption floor yet, a crashed recording whose file it may hold is still journaled", "dir", root)
 			continue
 		}
 		held, err := recorderFiles(root)
@@ -182,7 +266,7 @@ func (r *Recovery) adoptionFloors(videoDir string, archives []string, everyRoot 
 			r.flooredThisBoot[key] = true
 		}
 	}
-	return adoptionFloors{floors: floors}
+	return adoptionFloors{floors: floors, held: r.heldVideoKey}
 }
 
 // recorderFile is a recorder-named recording directly in a root, with its modification time.
@@ -191,8 +275,9 @@ type recorderFile struct {
 	modifiedMs int64
 }
 
-// recorderFiles lists the regular files directly in dir that this recorder could have written, the
-// ones a new root's first floor is kept after. An error means dir can't be read now.
+// recorderFiles lists the regular files directly in dir that this recorder could have written: the
+// ones a new root's first floor is kept after, and the ones a crashed recording's link chooses from.
+// An error means dir can't be read now.
 func recorderFiles(dir string) ([]recorderFile, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
