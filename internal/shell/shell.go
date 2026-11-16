@@ -66,8 +66,13 @@ type Config struct {
 	Logger         *slog.Logger
 	// WailsLogger receives the framework's own log lines.
 	WailsLogger *slog.Logger
-	// OnShutdown runs while the app is quitting, before the process exits.
+	// OnShutdown runs while the app is quitting, before the process exits. It runs once, whichever
+	// way the app goes: a quit, or a failure in Wails that ends the process.
 	OnShutdown func()
+	// OnFatal tells the user the app has to close: Wails hit an error it can't go on from, and ends
+	// the process as soon as the shell hands it back. It runs after OnShutdown, on a thread of its
+	// own, and not when the app was quitting anyway.
+	OnFatal func(err error)
 	// Status reads the recorder's live status for the background toasts. It reports false while the
 	// recorder has nothing to say, which before it has started is always.
 	Status func() (StatusReading, bool)
@@ -91,6 +96,15 @@ type Shell struct {
 	// done closes when the app shuts down.
 	done chan struct{}
 
+	// The ways out (fatal.go). shutdownOnce makes the quit's shutdown and a failure's the same one.
+	onShutdown   func()
+	onFatal      func(error)
+	wailsLog     *slog.Logger
+	shutdownOnce sync.Once
+	failOnce     sync.Once
+	// exit ends the process after a panic Wails would otherwise carry on from. Nil is os.Exit.
+	exit func(code int)
+
 	mu            sync.Mutex
 	window        *application.WebviewWindow // nil whenever no window exists
 	trayHintShown bool
@@ -106,6 +120,14 @@ type Shell struct {
 // New builds the application. It takes the single-instance lock, so a second launch signals the
 // first and exits inside this call: main must not claim any ports before it.
 func New(cfg Config) *Shell {
+	s := newShell(cfg)
+	s.app = application.New(s.appOptions(cfg))
+	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
+	return s
+}
+
+// newShell is the shell before Wails is built around it.
+func newShell(cfg Config) *Shell {
 	s := &Shell{
 		notifier: notifications.New(),
 		icon:     cfg.Icon,
@@ -115,10 +137,12 @@ func New(cfg Config) *Shell {
 		status:   cfg.Status,
 		prefs:    cfg.Prefs,
 		done:     make(chan struct{}),
+
+		onShutdown: cfg.OnShutdown,
+		onFatal:    cfg.OnFatal,
+		wailsLog:   cfg.WailsLogger,
 	}
 	s.notifier.OnNotificationResponse(s.onToastResponse)
-	s.app = application.New(s.appOptions(cfg))
-	s.app.Event.OnApplicationEvent(events.Common.ApplicationStarted, s.onStarted)
 	return s
 }
 
@@ -145,13 +169,21 @@ func (s *Shell) appOptions(cfg Config) application.Options {
 			WebviewUserDataPath:           cfg.WebviewDataDir,
 			AdditionalBrowserArgs:         strings.Fields(debugBrowserArgs),
 		},
-		OnShutdown: func() {
-			s.beginShutdown()
-			if cfg.OnShutdown != nil {
-				cfg.OnShutdown()
-			}
-		},
+		OnShutdown:   s.shutdown,
+		ErrorHandler: s.onWailsError,
+		PanicHandler: s.onWailsPanic,
 	}
+}
+
+// shutdown runs main's shutdown once, for a quit or for a failure in Wails that ends the process,
+// whichever comes first. A second caller waits until the first one's has finished.
+func (s *Shell) shutdown() {
+	s.shutdownOnce.Do(func() {
+		s.beginShutdown()
+		if s.onShutdown != nil {
+			s.onShutdown()
+		}
+	})
 }
 
 // beginShutdown marks the app as quitting. Only the tray's Quit and an update set the flag before

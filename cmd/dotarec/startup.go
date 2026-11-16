@@ -23,8 +23,18 @@ func (e *listenError) Unwrap() error { return e.err }
 // showStartupFailure tells the user the app couldn't start. A launch at sign-in has no window, so
 // without this the process would vanish while the user believes it is recording.
 func showStartupFailure(err error, logDir string) {
+	showFailure(startupFailureMessage(err, logDir))
+}
+
+// showFatalFailure tells the user the app had to close while it ran, for the same reason: it mostly
+// sits in the tray, and nobody would see it go.
+func showFatalFailure(err error, logDir string) {
+	showFailure(fatalFailureMessage(err, logDir))
+}
+
+func showFailure(message string) {
 	// A NUL would end the text early, and UTF16PtrFromString refuses one.
-	text, _ := windows.UTF16PtrFromString(strings.ReplaceAll(startupFailureMessage(err, logDir), "\x00", ""))
+	text, _ := windows.UTF16PtrFromString(strings.ReplaceAll(message, "\x00", ""))
 	caption, _ := windows.UTF16PtrFromString(appinfo.ProductName)
 	_, _ = windows.MessageBox(0, text, caption, windows.MB_OK|windows.MB_ICONERROR|windows.MB_TOPMOST|windows.MB_SETFOREGROUND)
 }
@@ -38,10 +48,24 @@ func startupFailureMessage(err error, logDir string) string {
 		b.WriteString(cause + "\n\n")
 	}
 	b.WriteString("What went wrong: " + err.Error())
+	writeLogDir(&b, logDir)
+	return b.String()
+}
+
+// fatalFailureMessage is what the dialog says when the app had to close while it ran: that it has
+// stopped recording and what to do, then the error and where the log is.
+func fatalFailureMessage(err error, logDir string) string {
+	var b strings.Builder
+	b.WriteString(appinfo.ProductName + " ran into an error it couldn't recover from and closed, so it isn't recording any more. Start it again to go on recording.\n\n")
+	b.WriteString("What went wrong: " + err.Error())
+	writeLogDir(&b, logDir)
+	return b.String()
+}
+
+func writeLogDir(b *strings.Builder, logDir string) {
 	if logDir != "" {
 		b.WriteString("\n\nThe log in " + logDir + " has the details.")
 	}
-	return b.String()
 }
 
 func plainCause(err error) string {
