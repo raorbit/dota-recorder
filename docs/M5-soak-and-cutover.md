@@ -79,10 +79,13 @@ is still empty. What it guarantees:
   removes it from the Go library and leaves the file.
 - **Each app keeps what is its own.** The OBS connection, the GSI token and every folder setting
   are not copied. The Go app keeps recording into `Videos\Dota2RecGo`.
-- **The settings are read as 0.1.x reads them.** A key counts only under its exact name, so one
-  that only differs from a setting in letter case (`retentionCapGB` beside `retentionCapGb`) is left
-  out, and a value of the wrong type keeps the Go app's default for that setting alone. Each is
-  logged by its key. The Go app reads its own `settings.json` the same way.
+- **Settings keys and numbers are read as 0.1.x reads them.** A key counts only under its exact
+  name, inside each archive drive and audio source too, so one that only differs from a setting in
+  letter case (`retentionCapGB` beside `retentionCapGb`) is left out and logged by its key. A number
+  setting takes a whole number in quotes, and a number with a fraction cut to a whole one, as 0.1.x
+  does. Any other value that doesn't fit its setting makes the file unreadable: the import refuses
+  and names the key. The Go app reads its own `settings.json` the same way, and falls back to
+  `settings.json.bak` for an unreadable one, and to its defaults only when that is unreadable too.
 - A recording 0.1.x is in the middle of is left out, so the Go app's crash recovery can't claim it.
 - It refuses if the Go library already has recordings, or if the Go app records into a folder 0.1.x
   also uses.
