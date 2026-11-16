@@ -203,12 +203,13 @@ func (s *Server) deleteMatch(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.findMatch(r.Context(), id); err != nil {
+	probe, err := s.findMatch(r.Context(), id)
+	if err != nil {
 		return err
 	}
 
-	outcome, queued, err := s.deletes.do(r.Context(), deleteKey{deleteKindMatch, id},
-		func(ctx context.Context) (string, error) { return s.deleteMatchUnderLock(ctx, id) },
+	outcome, queued, err := s.deletes.do(r.Context(), deleteKey{deleteKindMatch, id, probe.CreatedAt},
+		func(ctx context.Context) (string, error) { return s.deleteMatchUnderLock(ctx, id, probe.CreatedAt) },
 		func(outcome string) { s.hub.Publish("match.deleted", map[string]any{"id": id, "outcome": outcome}) })
 	if err != nil {
 		return err
@@ -220,16 +221,28 @@ func (s *Server) deleteMatch(w http.ResponseWriter, r *http.Request) error {
 }
 
 // deleteMatchUnderLock does the delete, with the maintenance lock held, and says which branch it
-// took: "deleted" when the row went, "stubbed" when it stays for its clips. A row that went while the
-// delete was queued leaves nothing to unlink.
-func (s *Server) deleteMatchUnderLock(ctx context.Context, id int64) (string, error) {
+// took: "deleted" when the row went, "stubbed" when it stays for its clips.
+//
+// It deletes the recording the request found, the one with that id created at createdAt. SQLite gives
+// a new row the highest id in use plus one (the schema has no AUTOINCREMENT), so if another holder of
+// the lock removes the row asked for while this delete waits (boot recovery releasing an adopted row,
+// or the sweeper), the next recording stored can take its id: one the state machine finalizes, which
+// doesn't take the lock. A row that is gone, or is another recording now, is left as it is with its
+// files and clips, and the delete is done: "deleted", since the row asked for is gone.
+func (s *Server) deleteMatchUnderLock(ctx context.Context, id, createdAt int64) (string, error) {
 	match, err := s.store.FindMatch(ctx, id)
-	if err == nil {
-		s.deleteFileQuietly(match.VideoPath, "match")
-		s.deleteFileQuietly(match.ThumbPath, "match")
-	} else if !errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, store.ErrNotFound) {
+		return "deleted", nil
+	}
+	if err != nil {
 		return "", err
 	}
+	if match.CreatedAt != createdAt {
+		return "deleted", nil
+	}
+	s.deleteFileQuietly(match.VideoPath, "match")
+	s.deleteFileQuietly(match.ThumbPath, "match")
+	// Every other delete of a row holds the lock too, so the id still names this recording below.
 
 	clips, err := s.store.FindClipsByMatch(ctx, id)
 	if err != nil {

@@ -254,6 +254,91 @@ func TestASecondDeleteOfAPendingRowRunsNothing(t *testing.T) {
 	noFrameOf(t, tap, "match.deleted")
 }
 
+// SQLite gives a new row the highest id in use plus one, so a row a storage pass drops while its delete
+// waits can hand its id to the next one stored. The queued delete must leave that newer row alone.
+
+func TestAQueuedClipDeleteLeavesANewerClipThatTookItsID(t *testing.T) {
+	f := newClipFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	id := f.clipAt(f.storedFile("clip-old.mp4", 3), "")
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/clips/%d", id)), hubTestTimeout))
+	// The pass holding the lock drops the clip, and a clip cut meanwhile takes its id.
+	if err := f.db.DeleteClip(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	newer := f.storedFile("clip-new.mp4", 3)
+	newerID := f.insertClip(store.NewClip{ParentMatchID: f.matchID, EndOffsetS: 5, VideoPath: newer, CreatedAt: 2_000})
+	if newerID != id {
+		t.Fatalf("the newer clip is %d, not %d, so the test proves nothing", newerID, id)
+	}
+	release()
+
+	nextFrameOf(t, tap, "clip.deleted")
+	waitUntilIdle(t, f.server.deletes)
+	if f.clipIsGone(newerID) || !fileExists(newer) {
+		t.Fatal("the queued delete removed the newer clip that took its id")
+	}
+}
+
+func TestAQueuedMatchDeleteLeavesANewerRecordingThatTookItsID(t *testing.T) {
+	f := newFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	id := f.insertMatch(store.NewMatch{VideoPath: f.storedFile("old.mp4", 3)})
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", id)), hubTestTimeout))
+	// The holder of the lock releases the row, and the next match finalized takes its id.
+	if _, err := f.db.DeleteMatch(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	newer := f.storedFile("new.mp4", 3)
+	newerID := f.insertMatch(store.NewMatch{VideoPath: newer, CreatedAt: 2_000})
+	if newerID != id {
+		t.Fatalf("the newer recording is %d, not %d, so the test proves nothing", newerID, id)
+	}
+	release()
+
+	gotID, outcome := matchDeletedOutcome(t, nextFrameOf(t, tap, "match.deleted"))
+	if gotID != id || outcome != "deleted" {
+		t.Fatalf("match.deleted for %d (%s), want %d deleted", gotID, outcome, id)
+	}
+	waitUntilIdle(t, f.server.deletes)
+	if matchIsGone(t, f, newerID) || !fileExists(newer) {
+		t.Fatal("the queued delete removed the newer recording that took its id")
+	}
+}
+
+func TestADeleteOfTheNewerRowThatTookAnIDIsItsOwn(t *testing.T) {
+	f := newClipFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	id := f.clipAt("", "")
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/clips/%d", id)), hubTestTimeout))
+	if err := f.db.DeleteClip(context.Background(), id); err != nil {
+		t.Fatal(err)
+	}
+	newer := f.storedFile("clip-new.mp4", 3)
+	if newerID := f.insertClip(store.NewClip{ParentMatchID: f.matchID, EndOffsetS: 5, VideoPath: newer, CreatedAt: 2_000}); newerID != id {
+		t.Fatalf("the newer clip is %d, not %d, so the test proves nothing", newerID, id)
+	}
+	// Not the pending delete asked for again: it would run nothing and leave the newer clip.
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/clips/%d", id)), time.Second))
+	if got := f.server.deletes.Pending().ClipIDs; !slices.Equal(got, []int64{id}) {
+		t.Fatalf("pending = %v, want clip %d once", got, id)
+	}
+	release()
+
+	waitUntilIdle(t, f.server.deletes)
+	if !f.clipIsGone(id) || fileExists(newer) {
+		t.Fatal("the delete of the newer clip didn't remove it and its file")
+	}
+}
+
 func TestADeleteWhoseWindowWentIsStillDone(t *testing.T) {
 	// Closing the window destroys WebView2 and every request it had open. The delete is the core's by
 	// then, so it carries on.
@@ -315,7 +400,7 @@ func TestAQueuedDeleteThatFailsSaysWhy(t *testing.T) {
 			q, lock, tap := queueFixture(t)
 			release := holdLock(t, lock)
 
-			_, queued, err := q.do(context.Background(), deleteKey{deleteKindMatch, 7}, failingDelete(tc.err),
+			_, queued, err := q.do(context.Background(), deleteKey{deleteKindMatch, 7, 0}, failingDelete(tc.err),
 				func(string) { t.Error("a failed delete was announced as done") })
 			if err != nil || !queued {
 				t.Fatalf("queued = %v, err = %v, want it queued", queued, err)
@@ -338,7 +423,7 @@ func TestADeleteThatFailsWithinTheWaitIsTheRequestsToReport(t *testing.T) {
 	q.lockWait = time.Minute
 	refused := badRequest("the file is in use")
 
-	_, queued, err := q.do(context.Background(), deleteKey{deleteKindClip, 3}, failingDelete(refused), func(string) {})
+	_, queued, err := q.do(context.Background(), deleteKey{deleteKindClip, 3, 0}, failingDelete(refused), func(string) {})
 
 	if queued || !errors.Is(err, refused) {
 		t.Fatalf("queued = %v, err = %v, want the refusal", queued, err)
@@ -351,7 +436,7 @@ func TestThePendingListKeepsTheOrderDeletesCameIn(t *testing.T) {
 	release := holdLock(t, lock)
 	done := func(context.Context) (string, error) { return "deleted", nil }
 
-	for _, key := range []deleteKey{{deleteKindMatch, 9}, {deleteKindClip, 4}, {deleteKindMatch, 2}, {deleteKindClip, 9}} {
+	for _, key := range []deleteKey{{deleteKindMatch, 9, 0}, {deleteKindClip, 4, 0}, {deleteKindMatch, 2, 0}, {deleteKindClip, 9, 0}} {
 		if _, queued, err := q.do(context.Background(), key, done, func(string) {}); err != nil || !queued {
 			t.Fatalf("%v: queued = %v, err = %v", key, queued, err)
 		}
@@ -372,7 +457,7 @@ func TestQuittingRunsTheDeletesStillPending(t *testing.T) {
 	q, lock, _ := queueFixture(t)
 	release := holdLock(t, lock)
 	var ran atomic.Bool
-	_, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 7},
+	_, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 7, 0},
 		func(context.Context) (string, error) { ran.Store(true); return "deleted", nil }, func(string) {})
 	if !queued {
 		t.Fatal("the delete wasn't queued")
@@ -395,7 +480,7 @@ func TestQuittingRunsTheDeletesStillPending(t *testing.T) {
 	if !ran.Load() {
 		t.Fatal("the app quit without doing a delete it had accepted")
 	}
-	if _, _, err := q.do(context.Background(), deleteKey{deleteKindMatch, 8}, failingDelete(nil), func(string) {}); !errors.Is(err, errDeletesClosed) {
+	if _, _, err := q.do(context.Background(), deleteKey{deleteKindMatch, 8, 0}, failingDelete(nil), func(string) {}); !errors.Is(err, errDeletesClosed) {
 		t.Fatalf("a delete after Close: err = %v, want it refused", err)
 	}
 }
@@ -407,7 +492,7 @@ func TestQuittingGivesUpOnADeleteTheLockStillHolds(t *testing.T) {
 	q.drainLimit = 50 * time.Millisecond
 	release := holdLock(t, lock)
 	var ran atomic.Bool
-	_, queued, _ := q.do(context.Background(), deleteKey{deleteKindClip, 7},
+	_, queued, _ := q.do(context.Background(), deleteKey{deleteKindClip, 7, 0},
 		func(context.Context) (string, error) { ran.Store(true); return "deleted", nil }, func(string) {})
 	if !queued {
 		t.Fatal("the delete wasn't queued")
@@ -439,7 +524,7 @@ func TestAQueuedDeleteThatFailsWithNoWindowOpenIsToldToTheNextOne(t *testing.T) 
 	q.lockWait = 20 * time.Millisecond
 	release := holdLock(t, lock)
 
-	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindClip, 4}, failingDelete(badRequest("the file is in use")), func(string) {}); !queued {
+	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindClip, 4, 0}, failingDelete(badRequest("the file is in use")), func(string) {}); !queued {
 		t.Fatal("the delete wasn't queued")
 	}
 	release()
@@ -498,10 +583,10 @@ func TestQuittingWaitsForTheDeleteThatIsRunning(t *testing.T) {
 	q.drainLimit = 50 * time.Millisecond
 	running := newHeldRun(t)
 	var nextRan atomic.Bool
-	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 7}, running.run, func(string) {}); !queued {
+	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 7, 0}, running.run, func(string) {}); !queued {
 		t.Fatal("the running delete wasn't answered queued")
 	}
-	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 8},
+	if _, queued, _ := q.do(context.Background(), deleteKey{deleteKindMatch, 8, 0},
 		func(context.Context) (string, error) { nextRan.Store(true); return "deleted", nil }, func(string) {}); !queued {
 		t.Fatal("the delete behind it wasn't queued")
 	}
@@ -558,7 +643,7 @@ func TestQuittingSaysSoWhenARunningDeleteDoesNotFinishInTime(t *testing.T) {
 	q.drainLimit = 50 * time.Millisecond
 	q.runSettle = 100 * time.Millisecond
 	running := newHeldRun(t)
-	q.do(context.Background(), deleteKey{deleteKindClip, 7}, running.run, func(string) {})
+	q.do(context.Background(), deleteKey{deleteKindClip, 7, 0}, running.run, func(string) {})
 	running.waitStarted(t)
 
 	closed := make(chan struct{})

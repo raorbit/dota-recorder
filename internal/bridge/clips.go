@@ -176,8 +176,10 @@ func (s *Server) deleteClip(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 
-	_, queued, err := s.deletes.do(r.Context(), deleteKey{deleteKindClip, id},
-		func(ctx context.Context) (string, error) { return "deleted", s.deleteClipUnderLock(ctx, id) },
+	_, queued, err := s.deletes.do(r.Context(), deleteKey{deleteKindClip, id, probe.CreatedAt},
+		func(ctx context.Context) (string, error) {
+			return "deleted", s.deleteClipUnderLock(ctx, id, probe.CreatedAt, probe.ParentMatchID)
+		},
 		func(string) {
 			s.hub.Publish("clip.deleted", map[string]any{"clipId": id, "parentMatchId": probe.ParentMatchID})
 		})
@@ -191,15 +193,28 @@ func (s *Server) deleteClip(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// deleteClipUnderLock does the delete with the maintenance lock held.
-func (s *Server) deleteClipUnderLock(ctx context.Context, id int64) error {
+// deleteClipUnderLock does the delete with the maintenance lock held, of the clip the request found:
+// the one with that id, created at createdAt and cut from parentMatchID.
+//
+// SQLite gives a new row the highest id in use plus one (the schema has no AUTOINCREMENT), and a
+// clip's row is added without the lock (a manual cut, a finalized match's auto clips). So if a storage
+// pass drops the clip asked for while this delete waits (the sweeper drops one whose file went
+// missing), the next clip cut can take its id. Finding another clip there, the delete leaves it and
+// its files alone and is done, as for a clip already gone.
+func (s *Server) deleteClipUnderLock(ctx context.Context, id, createdAt, parentMatchID int64) error {
 	clip, err := s.store.FindClip(ctx, id)
-	if err == nil {
-		s.deleteFileQuietly(clip.VideoPath, "clip")
-		s.deleteFileQuietly(clip.ThumbPath, "clip")
-	} else if !errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
+	if clip.CreatedAt != createdAt || clip.ParentMatchID != parentMatchID {
+		return nil
+	}
+	s.deleteFileQuietly(clip.VideoPath, "clip")
+	s.deleteFileQuietly(clip.ThumbPath, "clip")
+	// Every other delete of a row holds the lock too, so the id still names this clip here.
 	return s.store.DeleteClip(ctx, id)
 }
 
