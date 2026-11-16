@@ -149,6 +149,7 @@ func (r *Recovery) RecoverJournal(ctx context.Context) {
 func (r *Recovery) ReconcileFolders(ctx context.Context) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
+	r.releaseRowsAdoptedBeforeTheFloors(ctx)
 	r.reconcileOrphanVods(ctx)
 }
 
