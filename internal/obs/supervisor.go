@@ -133,12 +133,12 @@ func (s *Supervisor) Start() error {
 		return err
 	}
 
-	go s.watchExit(child)
 	return s.waitForOBS(child)
 }
 
-// spawn starts the child under the lock, so a stop can't slip in between. The lock is deferred: the
-// launch recovers from a panic, and a lock left held would hang every later look at this supervisor.
+// spawn starts the child under the lock, so a stop can't slip in between, and sets the watch on its
+// exit. The lock is deferred: the launch recovers from a panic, and a lock left held would hang every
+// later look at this supervisor.
 func (s *Supervisor) spawn(exe string) (process, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -152,6 +152,9 @@ func (s *Supervisor) spawn(exe string) (process, error) {
 		return nil, err
 	}
 	s.child = child
+	// Watched from the moment it is remembered. The launch recovers from a panic in the steps below,
+	// and a child nobody watched would read as running for good once it had exited.
+	go s.watchExit(child)
 	if s.opts.Job != nil {
 		// Tying OBS to this process means the OS reaps it on a hard crash.
 		if err := s.opts.Job.Assign(child.PID()); err != nil {
