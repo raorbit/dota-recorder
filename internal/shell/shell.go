@@ -71,7 +71,8 @@ type Config struct {
 	OnShutdown func()
 	// OnFatal tells the user the app has to close: Wails hit an error it can't go on from, and ends
 	// the process as soon as the shell hands it back. It runs after OnShutdown, on a thread of its
-	// own, and not when the app was quitting anyway.
+	// own, and not when the app was quitting anyway. The process, and Wails' single-instance lock
+	// with it, lasts until it returns.
 	OnFatal func(err error)
 	// Status reads the recorder's live status for the background toasts. It reports false while the
 	// recorder has nothing to say, which before it has started is always.

@@ -26,7 +26,7 @@ func showStartupFailure(err error, logDir string) {
 	showFailure(startupFailureMessage(err, logDir))
 }
 
-// showFatalFailure tells the user the app had to close while it ran, for the same reason: it mostly
+// showFatalFailure tells the user the app has to close while it runs, for the same reason: it mostly
 // sits in the tray, and nobody would see it go.
 func showFatalFailure(err error, logDir string) {
 	showFailure(fatalFailureMessage(err, logDir))
@@ -52,11 +52,13 @@ func startupFailureMessage(err error, logDir string) string {
 	return b.String()
 }
 
-// fatalFailureMessage is what the dialog says when the app had to close while it ran: that it has
-// stopped recording and what to do, then the error and where the log is.
+// fatalFailureMessage is what the dialog says when the app has to close while it runs: that it has
+// stopped recording and what to do, then the error and where the log is. The process ends only once
+// the dialog is closed, and until then it still holds the single-instance lock, so a launch made
+// meanwhile only reaches this one and exits. The dialog says to start the app after closing it.
 func fatalFailureMessage(err error, logDir string) string {
 	var b strings.Builder
-	b.WriteString(appinfo.ProductName + " ran into an error it couldn't recover from and closed, so it isn't recording any more. Start it again to go on recording.\n\n")
+	b.WriteString(appinfo.ProductName + " ran into an error it couldn't recover from and has stopped recording. It closes when you close this message; start it again after that to go on recording.\n\n")
 	b.WriteString("What went wrong: " + err.Error())
 	writeLogDir(&b, logDir)
 	return b.String()
