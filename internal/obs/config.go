@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/raorbit/dota-recorder-go/internal/fsm"
 	"github.com/raorbit/dota-recorder-go/internal/procs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 )
@@ -139,6 +140,8 @@ func (w *ConfigWriter) resolveEncoder(s *settings.Settings) string {
 	}
 	return w.autoEncoder
 }
+
+var _ fsm.EncoderFallback = (*ConfigWriter)(nil)
 
 // obsMinFreeBytes is the free space below which OBS 32.1.2 turns a record start down: 50 MB
 // (MBYTES_LEFT_STOP_REC, in MiB, in OBSBasic_Recording.cpp).
