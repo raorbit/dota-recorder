@@ -71,6 +71,8 @@ func (g *BlackFrameGuard) Stop() {
 }
 
 func (g *BlackFrameGuard) runCheck() {
+	// It only ever warns, so a check that fails is just one warning missed.
+	defer logPanic(g.log, "the black-frame check")
 	if !g.health.IsRecording() {
 		return
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -124,18 +125,31 @@ func (s *Supervisor) Start() error {
 		return fmt.Errorf("OBS executable not found: %s", exe)
 	}
 
+	child, err := s.spawn(exe)
+	if err != nil {
+		if !errors.Is(err, ErrStartAborted) {
+			s.opts.Log("OBS failed to launch: " + err.Error())
+		}
+		return err
+	}
+
+	go s.watchExit(child)
+	return s.waitForOBS(child)
+}
+
+// spawn starts the child under the lock, so a stop can't slip in between. The lock is deferred: the
+// launch recovers from a panic, and a lock left held would hang every later look at this supervisor.
+func (s *Supervisor) spawn(exe string) (process, error) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.stopping {
-		s.mu.Unlock()
-		return ErrStartAborted
+		return nil, ErrStartAborted
 	}
 	s.stdout = newScrubWriter(s.opts.Log, s.opts.Password)
 	s.stderr = newScrubWriter(s.opts.Log, s.opts.Password)
 	child, err := s.opts.spawn(exe, s.launchArgs(), s.opts.Layout.BinDir(), s.stdout, s.stderr)
 	if err != nil {
-		s.mu.Unlock()
-		s.opts.Log("OBS failed to launch: " + err.Error())
-		return err
+		return nil, err
 	}
 	s.child = child
 	if s.opts.Job != nil {
@@ -144,32 +158,39 @@ func (s *Supervisor) Start() error {
 			s.opts.Log("could not tie OBS to this process: " + err.Error())
 		}
 	}
-	s.mu.Unlock()
-
-	go s.watchExit(child)
-	return s.waitForOBS(child)
+	return child, nil
 }
 
 func (s *Supervisor) watchExit(child process) {
+	// A panic here would end the app. Past one, the demand tick still relaunches an OBS that is gone.
+	defer func() {
+		if failure := recover(); failure != nil {
+			s.opts.Log(fmt.Sprintf("watching OBS's exit panicked, carrying on: %v\n%s", failure, debug.Stack()))
+		}
+	}()
 	<-child.Done()
 
-	s.mu.Lock()
-	wasCurrent := s.child == child
-	if wasCurrent {
-		// A final line written without a newline still reaches the log, masked.
-		s.stdout.Flush()
-		s.stderr.Flush()
-		s.child = nil
-	}
-	stopping := s.stopping
-	s.mu.Unlock()
-
-	if !stopping {
+	if !s.release(child) {
 		s.opts.Log(fmt.Sprintf("OBS exited unexpectedly (code=%d)", child.ExitCode()))
 		if s.opts.OnUnexpectedExit != nil {
 			s.opts.OnUnexpectedExit(ExitInfo{Code: child.ExitCode()})
 		}
 	}
+}
+
+// release forgets a child that has exited and reports whether a stop was asked for. The child is
+// forgotten before its last output is flushed, and the lock is deferred, so a panic while flushing
+// still leaves the supervisor reading as not running rather than wedged.
+func (s *Supervisor) release(child process) (stopping bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.child == child {
+		s.child = nil
+		// A final line written without a newline still reaches the log, masked.
+		s.stdout.Flush()
+		s.stderr.Flush()
+	}
+	return s.stopping
 }
 
 func (s *Supervisor) waitForOBS(child process) error {

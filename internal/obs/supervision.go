@@ -3,6 +3,7 @@ package obs
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,11 +72,16 @@ func (r *relauncher) Launch() {
 		if finished {
 			return
 		}
-		// A start that panicked mustn't leave every later launch skipped as a duplicate.
+		// A start that panicked mustn't end the app, nor leave every later launch skipped as a
+		// duplicate. The demand tick launches again once its retry spacing allows.
+		failure := recover()
 		r.mu.Lock()
 		r.launching = false
 		r.relaunchQueue = false
 		r.mu.Unlock()
+		if failure != nil {
+			r.deps.log(fmt.Sprintf("OBS launch panicked, carrying on: %v\n%s", failure, debug.Stack()))
+		}
 	}()
 
 	for {
@@ -127,32 +133,40 @@ func (r *relauncher) HandleCrash(info ExitInfo) {
 	}
 	r.deps.log(fmt.Sprintf("OBS crash detected (code=%d)", info.Code))
 
+	attempt, queued, ok := r.spendAttempt()
+	if !ok {
+		r.deps.log("OBS exceeded its restart attempts, leaving it down")
+		return
+	}
+	r.deps.log(fmt.Sprintf("OBS relaunching (attempt %d/%d)", attempt, maxOBSRestarts))
+	if !queued {
+		go r.Launch()
+	}
+}
+
+// spendAttempt takes one relaunch from the budget. queued means the launch still in flight will run
+// it, and ok false means the budget is spent. The lock is deferred, so a panic here can't leave it
+// held against every later launch.
+func (r *relauncher) spendAttempt() (attempt int, queued, ok bool) {
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	now := r.deps.now()
 	if r.lastRelaunch == nil || now-*r.lastRelaunch >= obsStable {
 		r.attempts = 0 // it ran fine since the last relaunch: not a crash loop
 	}
 	if r.attempts >= maxOBSRestarts {
 		r.gaveUp = true
-		r.mu.Unlock()
-		r.deps.log("OBS exceeded its restart attempts, leaving it down")
-		return
+		return 0, false, false
 	}
 	r.attempts++
-	attempt := r.attempts
 	r.lastRelaunch = &now
 	if r.launching {
 		// The child that crashed belongs to the launch still in flight, which is about to fail.
 		// Queue this, or the budget is spent and nothing retries.
 		r.relaunchQueue = true
-		r.mu.Unlock()
-		r.deps.log(fmt.Sprintf("OBS relaunching (attempt %d/%d)", attempt, maxOBSRestarts))
-		return
+		return r.attempts, true, true
 	}
-	r.mu.Unlock()
-
-	r.deps.log(fmt.Sprintf("OBS relaunching (attempt %d/%d)", attempt, maxOBSRestarts))
-	go r.Launch()
+	return r.attempts, false, true
 }
 
 // demandReading is one poll of whether OBS is needed.
@@ -385,15 +399,26 @@ func (m *Manager) stopSupervisor() {
 func (m *Manager) Run(ctx context.Context) {
 	ticker := time.NewTicker(obsDemandPoll)
 	defer ticker.Stop()
-	m.demand.Tick()
+	m.tick()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.demand.Tick()
+			m.tick()
 		}
 	}
+}
+
+// tick runs one demand poll and carries on past a panic in it. Each poll reads the demand afresh and
+// every lock it takes is released on the way out, so skipping one is safe.
+func (m *Manager) tick() {
+	defer func() {
+		if failure := recover(); failure != nil {
+			m.opts.Log(fmt.Sprintf("the demand check panicked, carrying on: %v\n%s", failure, debug.Stack()))
+		}
+	}()
+	m.demand.Tick()
 }
 
 // Shutdown stops OBS and keeps it stopped.

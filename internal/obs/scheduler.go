@@ -80,7 +80,14 @@ func (s *Scheduler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.Tick()
+			s.safeTick()
 		}
 	}
+}
+
+// safeTick runs one pass under logPanic. The next pass starts over from the connection's state, and
+// the controller's lock is always released on the way out, so skipping one is safe.
+func (s *Scheduler) safeTick() {
+	defer logPanic(s.log, "the connection tick")
+	s.Tick()
 }

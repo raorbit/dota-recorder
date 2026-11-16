@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -72,6 +73,12 @@ func queryGPUNames() ([]string, error) {
 	}
 	done := make(chan result, 1)
 	go func() {
+		// The query goes through COM, and a panic in it must cost only the hardware encoder, not the app.
+		defer func() {
+			if failure := recover(); failure != nil {
+				done <- result{nil, fmt.Errorf("the GPU query panicked: %v\n%s", failure, debug.Stack())}
+			}
+		}()
 		var controllers []win32VideoController
 		err := wmi.Query("SELECT Name FROM Win32_VideoController", &controllers)
 		names := make([]string, 0, len(controllers))

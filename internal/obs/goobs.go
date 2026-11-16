@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"regexp"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -102,6 +103,12 @@ func dialGoobs(cfg connectConfig, responseTimeout time.Duration, logger *slog.Lo
 	}
 	done := make(chan result, 1)
 	go func() {
+		defer func() {
+			if failure := recover(); failure != nil {
+				logger.Error("obs: connecting panicked, carrying on", "panic", failure, "stack", string(debug.Stack()))
+				done <- result{nil, fmt.Errorf("connect to OBS panicked: %v", failure)}
+			}
+		}()
 		c, err := goobs.New(cfg.Address,
 			goobs.WithPassword(cfg.Password),
 			goobs.WithDialer(dialer),
@@ -123,22 +130,38 @@ func dialGoobs(cfg connectConfig, responseTimeout time.Duration, logger *slog.Lo
 		s.client = r.client
 	case <-timer.C:
 		s.closeConn()
-		go func() {
+		goRecovered(logger, "closing a connection that came up late", func() {
 			if r := <-done; r.client != nil {
 				r.client.Disconnect()
 			}
-		}()
+		})
 		return nil, fmt.Errorf("connect to OBS: %w", errTimeout)
 	}
 
 	go func() {
+		// A panic in the library's own event loop leaves nothing reading this session's events, so it's
+		// dropped and the next connect starts over with a session that has.
+		defer func() {
+			if failure := recover(); failure != nil {
+				logger.Error("obs: the event loop panicked, dropping the connection", "panic", failure, "stack", string(debug.Stack()))
+				s.markLost()
+				s.closeConn()
+			}
+		}()
 		s.client.Listen(func(event any) {
 			if changed, ok := event.(*events.RecordStateChanged); ok && cfg.OnRecordState != nil {
-				cfg.OnRecordState(changed.OutputState, changed.OutputPath)
+				s.deliverRecordState(cfg.OnRecordState, changed.OutputState, changed.OutputPath)
 			}
 		})
 	}()
 	return s, nil
+}
+
+// deliverRecordState hands one event on. One that panics is skipped, so the events after it still
+// arrive: losing one costs at most a bounded wait, while losing the loop loses every later start.
+func (s *session) deliverRecordState(handle func(outputState, outputPath string), outputState, outputPath string) {
+	defer logPanic(s.log, "handling a record state event")
+	handle(outputState, outputPath)
 }
 
 // libraryLogger keeps goobs's chatter at debug.
@@ -152,7 +175,7 @@ func (s *session) markLost() {
 	s.lostOnce.Do(func() {
 		close(s.lost)
 		if s.onLost != nil {
-			go s.onLost()
+			goRecovered(s.log, "reporting a lost connection", s.onLost)
 		}
 	})
 }
@@ -171,7 +194,7 @@ func (s *session) Close() {
 	s.markLost()
 	s.closeConn()
 	if s.client != nil {
-		go s.client.Disconnect()
+		goRecovered(s.log, "disconnecting", func() { s.client.Disconnect() })
 	}
 }
 
@@ -228,6 +251,17 @@ func call[T any](s *session, timeout time.Duration, request func() (T, error)) (
 	done := make(chan outcome, 1)
 	go func() {
 		defer func() { <-s.gate }()
+		// A request that panicked may have left the library mid-request, so the session is dropped as
+		// for one that outlived the library's timeout, and the caller gets an error rather than the app
+		// ending. The gate is released either way.
+		defer func() {
+			if failure := recover(); failure != nil {
+				s.log.Error("obs: a request panicked, dropping the connection", "panic", failure, "stack", string(debug.Stack()))
+				s.markLost()
+				s.closeConn()
+				done <- outcome{zero, fmt.Errorf("OBS request panicked: %v", failure)}
+			}
+		}()
 		value, err := request()
 		if poisoned(err) {
 			s.log.Warn("obs: a request outlived the library's timeout, dropping the connection", "err", err)
