@@ -12,6 +12,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -93,9 +94,15 @@ type Result struct {
 	KeptStars int
 	// Release says what the import did with 0.1.x's record of its one-time release, ReleaseMarkerName.
 	Release ReleaseImport
-	// PreviousReleaseMarker is where this app's own record went, blank if it had none or it was the
-	// same as 0.1.x's.
+	// PreviousReleaseMarker is where this app's own record went, blank if it had none or it was left
+	// as it was.
 	PreviousReleaseMarker string
+	// DroppedRetry counts the rows a kept record of this app's listed to decide again. They were rows
+	// of the library the import replaced, so the kept record no longer lists them.
+	DroppedRetry int
+	// UnreadableOwnRelease is set when this app's record was kept but can't be read as one. It is left
+	// as it is, and still counts as there.
+	UnreadableOwnRelease bool
 }
 
 // ReleaseImport is what an import did with the record of the one-time release of the recordings
@@ -110,7 +117,8 @@ const (
 	// imported library.
 	ReleaseLeftToThisApp
 	// ReleaseOwnKept means only this app had a record, of a release it ran on the library it had
-	// before. It stays, so this app doesn't run the release on the imported library.
+	// before. It stays, so this app doesn't run the release on the imported library, but without the
+	// rows it listed to decide again (DroppedRetry).
 	ReleaseOwnKept
 )
 
@@ -208,6 +216,8 @@ func Import(ctx context.Context, opts Options) (Result, error) {
 	result.BackupPath = backup
 	result.Release = release.outcome()
 	result.PreviousReleaseMarker = previousMarker
+	result.DroppedRetry = release.droppedRetry
+	result.UnreadableOwnRelease = release.ownUnreadable
 	opts.Logger.Info("legacy: imported the 0.1.x library", "matches", result.Matches, "clips", result.Clips,
 		"read_only_folders", len(readOnly), "previous_database", backup)
 	return result, nil
@@ -334,10 +344,21 @@ func restoreSettings(config *settings.Store, before *settings.Settings) error {
 // list names 0.1.x's rows, which the copy keeps), so it also replaces one this app wrote for the
 // library the import sets aside, which is kept beside it. The floors are left alone: they are about
 // this app's folders, not the library.
+//
+// When only this app has one, it is kept, but any "retry" list in it named rows of the library the
+// import replaces. The imported library's rows reuse those ids, and this app's next start would
+// decide a listed one again and could release one of 0.1.x's recordings from the copy. So the list
+// is dropped and the record written again without it, the original kept beside it. A record that
+// can't be read is left as it is: it still counts as there, and nothing in it can be decided again.
 type releaseRecords struct {
 	path                  string // this app's
 	legacy, own           []byte
 	legacyThere, ownThere bool
+	// want is what this app's record should hold after the import, when wantThere.
+	want          []byte
+	wantThere     bool
+	droppedRetry  int
+	ownUnreadable bool
 }
 
 // readReleaseRecords reads both records before the import changes anything. 0.1.x's is opened for
@@ -350,6 +371,28 @@ func readReleaseRecords(legacyDir, dataDir string) (releaseRecords, error) {
 	}
 	if r.own, r.ownThere, err = readIfThere(r.path); err != nil {
 		return releaseRecords{}, fmt.Errorf("read this app's %s: %w", ReleaseMarkerName, err)
+	}
+	switch {
+	case r.legacyThere:
+		r.want, r.wantThere = r.legacy, true
+	case r.ownThere:
+		marker, err := parseReleaseMarker(r.own)
+		if err != nil {
+			r.ownUnreadable = true
+			break
+		}
+		if len(marker.Retry) == 0 {
+			break
+		}
+		content, err := json.MarshalIndent(struct {
+			Version      int   `json:"version"`
+			ReleasedAtMs int64 `json:"releasedAtMs"`
+			Rows         int64 `json:"rows"`
+		}{*marker.Version, *marker.ReleasedAtMs, *marker.Rows}, "", "  ")
+		if err != nil {
+			return releaseRecords{}, err
+		}
+		r.want, r.wantThere, r.droppedRetry = content, true, len(marker.Retry)
 	}
 	return r, nil
 }
@@ -364,11 +407,12 @@ func readIfThere(path string) ([]byte, bool, error) {
 
 // changes reports whether put writes anything.
 func (r releaseRecords) changes() bool {
-	return r.legacyThere && !(r.ownThere && bytes.Equal(r.own, r.legacy))
+	return r.wantThere && !(r.ownThere && bytes.Equal(r.own, r.want))
 }
 
-// put writes 0.1.x's record as this app's, keeping a different one this app had beside it under the
-// name the database backup gets, and returns where that went.
+// put writes 0.1.x's record as this app's, or this app's own without its "retry" list, keeping a
+// different one this app had beside it under the name the database backup gets, and returns where
+// that went.
 func (r releaseRecords) put(now time.Time) (string, error) {
 	if !r.changes() {
 		return "", nil
@@ -380,11 +424,11 @@ func (r releaseRecords) put(now time.Time) (string, error) {
 			return "", fmt.Errorf("keep a copy of this app's %s: %w", ReleaseMarkerName, err)
 		}
 	}
-	if err := writeAtomically(r.path, r.legacy); err != nil {
+	if err := writeAtomically(r.path, r.want); err != nil {
 		if previous != "" {
 			os.Remove(previous)
 		}
-		return "", fmt.Errorf("copy 0.1.x's %s: %w", ReleaseMarkerName, err)
+		return "", fmt.Errorf("write this app's %s: %w", ReleaseMarkerName, err)
 	}
 	return previous, nil
 }

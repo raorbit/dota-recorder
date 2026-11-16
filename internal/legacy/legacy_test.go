@@ -872,14 +872,25 @@ func TestImportCarriesThe01xRecordOfItsRelease(t *testing.T) {
 	const legacyRecord = `{"version":1,"releasedAtMs":1794866826428,"rows":2,"retry":[1]}`
 	const ownRecord = "{\n  \"version\": 1,\n  \"releasedAtMs\": 1794000000000,\n  \"rows\": 0\n}"
 	const floors = `{"version":1,"floors":{}}`
+	// This app's record of a release on the library the import replaces, with rows of that library
+	// to decide again, and as it is kept: the same, less the list.
+	const ownRetrying = `{"version":1,"releasedAtMs":1794000000000,"rows":4,"retry":[1,2]}`
+	const ownKept = "{\n  \"version\": 1,\n  \"releasedAtMs\": 1794000000000,\n  \"rows\": 4\n}"
+	const ownUnreadable = `{"version":1,"releasedAt`
 	cases := map[string]struct {
-		legacy, own string // "" for none
-		floors      bool
-		replace     bool
-		want        ReleaseImport
-		wantRecord  string // this app's record afterwards, "" for none
-		previous    bool
+		legacy, own  string // "" for none
+		floors       bool
+		replace      bool
+		want         ReleaseImport
+		wantRecord   string // this app's record afterwards, "" for none
+		previous     bool
+		droppedRetry int
+		unreadable   bool
 	}{
+		"when only this app has one, with rows to decide again": {own: ownRetrying, replace: true, want: ReleaseOwnKept,
+			wantRecord: ownKept, previous: true, droppedRetry: 2},
+		"when only this app has one it can't read": {own: ownUnreadable, replace: true, want: ReleaseOwnKept,
+			wantRecord: ownUnreadable, unreadable: true},
 		"into a data folder that never booted": {legacy: legacyRecord, want: ReleaseCopied, wantRecord: legacyRecord},
 		"beside floors this app saved":         {legacy: legacyRecord, floors: true, want: ReleaseCopied, wantRecord: legacyRecord},
 		"over this app's own record":           {legacy: legacyRecord, own: ownRecord, replace: true, want: ReleaseCopied, wantRecord: legacyRecord, previous: true},
@@ -918,8 +929,9 @@ func TestImportCarriesThe01xRecordOfItsRelease(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result.Release != c.want {
-				t.Errorf("release = %v, want %v", result.Release, c.want)
+			if result.Release != c.want || result.DroppedRetry != c.droppedRetry || result.UnreadableOwnRelease != c.unreadable {
+				t.Errorf("release = %v, dropped %d, unreadable %v; want %v, %d, %v", result.Release,
+					result.DroppedRetry, result.UnreadableOwnRelease, c.want, c.droppedRetry, c.unreadable)
 			}
 			content, err := os.ReadFile(record)
 			switch {
@@ -959,15 +971,24 @@ func TestAFailedImportPutsThisAppsRecordOfTheReleaseBack(t *testing.T) {
 		"the old database can't be set aside":    databaseName,
 		"the new database can't be put in place": ".importing",
 	}
+	records := []struct{ legacy, own string }{
+		{legacyRecord, ""},
+		{legacyRecord, ownRecord},
+		// Kept without its list, which a failed import must put back.
+		{"", `{"version":1,"releasedAtMs":1794000000000,"rows":3,"retry":[1]}`},
+	}
 	for name, failingSuffix := range failures {
-		for _, own := range []string{"", ownRecord} {
-			t.Run(fmt.Sprintf("%s, own record %v", name, own != ""), func(t *testing.T) {
+		for _, r := range records {
+			own := r.own
+			t.Run(fmt.Sprintf("%s, 0.1.x record %v, own record %q", name, r.legacy != "", own), func(t *testing.T) {
 				old := newOldInstall(t)
 				opts := old.options(t)
 				opts.Replace = true
 				ownLibrary(t, opts)
-				if err := os.WriteFile(filepath.Join(old.dataDir, ReleaseMarkerName), []byte(legacyRecord), 0o644); err != nil {
-					t.Fatal(err)
+				if r.legacy != "" {
+					if err := os.WriteFile(filepath.Join(old.dataDir, ReleaseMarkerName), []byte(r.legacy), 0o644); err != nil {
+						t.Fatal(err)
+					}
 				}
 				record := filepath.Join(opts.DataDir, ReleaseMarkerName)
 				if own != "" {

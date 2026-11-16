@@ -157,6 +157,16 @@ func run(args []string) error {
 			"floors (there is no %s in %s). This app has already run it, on the library it had before this "+
 			"import, and doesn't run it again, so once a 0.1.x built with raorbit/dota-recorder#111 has started and done it, this app "+
 			"may list recordings that 0.1.x no longer does.\n", legacy.ReleaseMarkerName, source)
+		if result.DroppedRetry > 0 {
+			fmt.Printf("Its record listed %s of the library this import replaced to decide again. The imported "+
+				"library reuses those ids, so the record no longer lists them; it was kept as it was at %s\n",
+				count(result.DroppedRetry, "row", "rows"), result.PreviousReleaseMarker)
+		}
+		if result.UnreadableOwnRelease {
+			fmt.Printf("This app's %s can't be read as a record of that release. It is left as it is: it still "+
+				"counts as there, so this app doesn't run the release, and nothing in it is decided again.\n",
+				legacy.ReleaseMarkerName)
+		}
 	}
 	fmt.Println("These folders are now read-only to this app (played from, never deleted, moved or budgeted):")
 	for _, dir := range result.ReadOnlyDirs {
