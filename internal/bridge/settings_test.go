@@ -71,8 +71,9 @@ func TestTheSettingsShowOnlyTheUserFacingFields(t *testing.T) {
 	}
 	slices.Sort(got)
 	want := []string{
-		"accountId", "audioSources", "autoClipOnRampage", "clipPaddingSeconds", "encoder", "format", "fps",
-		"quality", "recordDemoMatches", "resolution", "retentionCapGb", "storageLocations", "videoDir",
+		"accountId", "audioSources", "autoClipOnRampage", "autoEncoderFallbackFrom", "clipPaddingSeconds",
+		"encoder", "format", "fps", "quality", "recordDemoMatches", "resolution", "retentionCapGb",
+		"storageLocations", "videoDir",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fields = %v, want %v", got, want)
@@ -916,5 +917,83 @@ func TestTheOverlapRuleRunsAgainAgainstASaveThatLandedMeanwhile(t *testing.T) {
 	}
 	if got := f.config.Get().VideoDir; got != before {
 		t.Fatalf("video dir = %q, want the untouched %q", got, before)
+	}
+}
+
+func TestTheSettingsSayWhichEncoderAutoSwappedForX264(t *testing.T) {
+	f := newFixture(t)
+	if got := decode[settingsView](t, f.get("/settings")).AutoEncoderFallbackFrom; got != nil {
+		t.Fatalf("autoEncoderFallbackFrom = %q before any swap, want null", *got)
+	}
+
+	f.recorder.fellBackFrom("jim_nvenc")
+	got := decode[settingsView](t, f.get("/settings")).AutoEncoderFallbackFrom
+	if got == nil || *got != "jim_nvenc" {
+		t.Fatalf("autoEncoderFallbackFrom = %v, want jim_nvenc", got)
+	}
+
+	// Off Auto the swap doesn't apply, so there is nothing to say beside the encoder.
+	if err := f.config.Update(func(s *settings.Settings) { s.Encoder = "obs_x264" }); err != nil {
+		t.Fatal(err)
+	}
+	if got := decode[settingsView](t, f.get("/settings")).AutoEncoderFallbackFrom; got != nil {
+		t.Fatalf("autoEncoderFallbackFrom = %q with an encoder picked, want null", *got)
+	}
+}
+
+func TestASaveThatSendsTheFallbackBackStoresNothingOfIt(t *testing.T) {
+	// The window sends back what it read, and the swap is the core's to report, not a setting.
+	dir := t.TempDir()
+	f := newFixture(t, func(opts *Options) {
+		config, err := settings.Load(dir, t.TempDir(), quietLog())
+		if err != nil {
+			t.Fatal(err)
+		}
+		opts.Settings = config
+	})
+	f.recorder.fellBackFrom("jim_nvenc")
+	body := decode[settingsBody](t, f.get("/settings"))
+	if body["autoEncoderFallbackFrom"] != "jim_nvenc" {
+		t.Fatalf("GET autoEncoderFallbackFrom = %v", body["autoEncoderFallbackFrom"])
+	}
+
+	view := f.saveSettings(body)
+
+	if view.AutoEncoderFallbackFrom == nil || *view.AutoEncoderFallbackFrom != "jim_nvenc" {
+		t.Fatalf("response autoEncoderFallbackFrom = %v, want jim_nvenc still", view.AutoEncoderFallbackFrom)
+	}
+	if got := f.recorder.dropCount(); got != 0 {
+		t.Fatalf("the swap was dropped %d times by a save that left the encoder alone", got)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(saved), "autoEncoderFallbackFrom") || strings.Contains(string(saved), "jim_nvenc") {
+		t.Fatalf("settings.json holds the swap: %s", saved)
+	}
+}
+
+func TestChangingTheEncoderDropsAutosSwap(t *testing.T) {
+	f := newFixture(t)
+	f.recorder.fellBackFrom("jim_nvenc")
+
+	// A blank spelled another way is still Auto, so not a change.
+	f.saveSettings(settingsBody{"encoder": " "})
+	if got := f.recorder.dropCount(); got != 0 {
+		t.Fatalf("dropped %d times for Auto saved as Auto", got)
+	}
+
+	view := f.saveSettings(settingsBody{"encoder": "obs_x264"})
+	if got := f.recorder.dropCount(); got != 1 {
+		t.Fatalf("dropped %d times for a new encoder, want once", got)
+	}
+	if view.AutoEncoderFallbackFrom != nil {
+		t.Fatalf("response autoEncoderFallbackFrom = %q, want null", *view.AutoEncoderFallbackFrom)
+	}
+
+	f.saveSettings(settingsBody{"encoder": "obs_x264"})
+	if got := f.recorder.dropCount(); got != 1 {
+		t.Fatalf("dropped %d times, want once: the second save left the encoder alone", got)
 	}
 }

@@ -236,6 +236,9 @@ type fakeRecorder struct {
 	orphanRunning bool
 	finalizes     int
 	orphanStops   int
+	// fallbackFrom is the encoder Auto swapped for x264, and drops counts the swaps undone.
+	fallbackFrom string
+	drops        int
 }
 
 func (r *fakeRecorder) State() fsm.State {
@@ -258,6 +261,31 @@ func (r *fakeRecorder) ForceFinalize() {
 	if r.state == fsm.StateRecording {
 		r.state = fsm.StateIdle
 	}
+}
+
+func (r *fakeRecorder) AutoEncoderFallbackFrom() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fallbackFrom
+}
+
+func (r *fakeRecorder) DropAutoEncoderFallback() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.drops++
+	r.fallbackFrom = ""
+}
+
+func (r *fakeRecorder) fellBackFrom(encoder string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.fallbackFrom = encoder
+}
+
+func (r *fakeRecorder) dropCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.drops
 }
 
 func (r *fakeRecorder) StopOrphanedRecording() bool {
