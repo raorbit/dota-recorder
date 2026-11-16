@@ -938,6 +938,12 @@ type UndoResult struct {
 	// RecordedSince counts matches 0.1.x recorded after the merge. They are only in the merged
 	// database now, and their files stay where they are.
 	RecordedSince int
+	// SettingsOnly is set when the merge-back had stopped before it set 0.1.x's database aside, so
+	// the database was as it found it and only the settings had anything to put back.
+	SettingsOnly bool
+	// RemovedIncompleteCopy is set when the copy of 0.1.x's settings that merge-back kept had been
+	// cut short, and was removed: settings.json was then still the one it found.
+	RemovedIncompleteCopy bool
 }
 
 // UndoMergeBack puts 0.1.x's library back as the merge-back found it. Neither app may be running.
@@ -955,6 +961,9 @@ func UndoMergeBack(ctx context.Context, opts MergeOptions) (UndoResult, error) {
 	settingsAfter := settingsPath + undoneSuffix
 
 	if _, err := os.Stat(backup); err != nil {
+		if _, settingsErr := os.Stat(settingsBackup); settingsErr == nil {
+			return undoSettings(settingsPath, settingsBackup, settingsAfter)
+		}
 		return UndoResult{}, fmt.Errorf("%w: %s isn't there", ErrNothingToUndo, backup)
 	}
 	for _, path := range []string{after, after + "-wal", after + "-shm", settingsAfter} {
@@ -1008,6 +1017,43 @@ func UndoMergeBack(ctx context.Context, opts MergeOptions) (UndoResult, error) {
 			restoreFile(settingsAfter, settingsPath), redoSwap(target, backup, after, merged))
 	}
 	result.SettingsAfterPath = settingsAfter
+	return result, nil
+}
+
+// undoSettings undoes a merge-back that stopped after it kept its copy of 0.1.x's settings and
+// before it set 0.1.x's database aside: one that died in between, or that couldn't put the settings
+// back after a rename failed. The database is the one the merge found, and settings.json may be the
+// merged one. Left as it was, the copy made the merge refuse to run again, and with no database
+// backup the undo found nothing to do.
+func undoSettings(settingsPath, settingsBackup, settingsAfter string) (UndoResult, error) {
+	result := UndoResult{SettingsOnly: true}
+	content, err := os.ReadFile(settingsBackup)
+	if err != nil {
+		return UndoResult{}, fmt.Errorf("read the copy of 0.1.x's settings: %w", err)
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(content, &fields) != nil || fields == nil {
+		// Cut short by a crash or a power cut while it was written. The merge changes settings.json
+		// only once that copy is whole on the disk, so settings.json is still the one it found, and
+		// this broken copy of it is all there is to clear.
+		if err := os.Remove(settingsBackup); err != nil {
+			return UndoResult{}, fmt.Errorf("remove the incomplete copy of 0.1.x's settings: %w", err)
+		}
+		result.RemovedIncompleteCopy = true
+		return result, nil
+	}
+	if _, err := os.Stat(settingsAfter); err == nil {
+		return UndoResult{}, fmt.Errorf("%s is there from an earlier undo. Move it somewhere else first", settingsAfter)
+	}
+	if err := rename(settingsPath, settingsAfter); err == nil {
+		result.SettingsAfterPath = settingsAfter
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return UndoResult{}, fmt.Errorf("set the merged settings aside: %w", err)
+	}
+	if err := rename(settingsBackup, settingsPath); err != nil {
+		return UndoResult{}, errors.Join(fmt.Errorf("put 0.1.x's settings from before the merge back: %w", err),
+			restoreFile(settingsAfter, settingsPath))
+	}
 	return result, nil
 }
 

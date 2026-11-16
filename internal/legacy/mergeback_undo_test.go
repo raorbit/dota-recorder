@@ -155,6 +155,83 @@ func TestUndoFinishesAMergeThatStoppedBetweenItsRenames(t *testing.T) {
 	}
 }
 
+// A merge that died after it kept its copy of 0.1.x's settings and before it set the database aside,
+// or that couldn't put the settings back after a failed rename, leaves the copy and no database
+// backup. The merge refuses over the copy, so the undo has to clear it: it puts the settings back, or
+// removes a copy a crash cut short, and the merge can run again.
+func TestUndoClearsAMergeThatStoppedBeforeItSetTheDatabaseAside(t *testing.T) {
+	cases := map[string]struct {
+		settingsNow, copyKept func(original []byte) []byte
+		removed               bool
+	}{
+		"after it saved the merged settings": {
+			settingsNow: func(original []byte) []byte {
+				return bytes.Replace(original, []byte(`"previousArchiveDirs": []`), []byte(`"previousArchiveDirs": ["X:\\GoArchive"]`), 1)
+			},
+			copyKept: func(original []byte) []byte { return original },
+		},
+		"before it changed the settings": {
+			settingsNow: func(original []byte) []byte { return original },
+			copyKept:    func(original []byte) []byte { return original },
+		},
+		"while it copied them": {
+			settingsNow: func(original []byte) []byte { return original },
+			copyKept:    func(original []byte) []byte { return original[:len(original)/2] },
+			removed:     true,
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			s := newSoaked(t)
+			heroesBefore := heroes(s.legacyMatches(t))
+			original := s.legacySettings(t)
+			settingsPath := filepath.Join(s.old.dataDir, settingsFileName)
+			settingsNow := c.settingsNow(original)
+			if name == "after it saved the merged settings" && bytes.Equal(settingsNow, original) {
+				t.Fatal("the fixture's merged settings are the original ones")
+			}
+			if err := os.WriteFile(settingsPath+mergeBackupSuffix, c.copyKept(original), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(settingsPath, settingsNow, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := MergeBack(ctx, s.mergeOptions()); !errors.Is(err, ErrAlreadyMerged) {
+				t.Fatalf("merge err = %v, want ErrAlreadyMerged over the copy", err)
+			}
+
+			result, err := UndoMergeBack(ctx, s.mergeOptions())
+
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.SettingsOnly || result.RemovedIncompleteCopy != c.removed || result.AfterPath != "" {
+				t.Errorf("result = %+v", result)
+			}
+			if got := s.legacySettings(t); !bytes.Equal(got, original) {
+				t.Errorf("0.1.x's settings are not the ones from before the merge:\n%s", got)
+			}
+			if c.removed {
+				if result.SettingsAfterPath != "" {
+					t.Errorf("kept %s, though the merge had written no settings", result.SettingsAfterPath)
+				}
+			} else if !bytes.Equal(must[[]byte](t)(os.ReadFile(result.SettingsAfterPath)), settingsNow) {
+				t.Error("the settings the merge had written were not kept")
+			}
+			if got := heroes(s.legacyMatches(t)); !reflect.DeepEqual(got, heroesBefore) {
+				t.Errorf("0.1.x's matches = %v, want %v", got, heroesBefore)
+			}
+			if _, err := os.Stat(settingsPath + mergeBackupSuffix); err == nil {
+				t.Error("the copy of the settings is still there")
+			}
+			os.Remove(settingsPath + undoneSuffix)
+			if merged, err := MergeBack(ctx, s.mergeOptions()); err != nil || merged.Matches != 3 {
+				t.Fatalf("the merge run again: result %+v, err %v", merged, err)
+			}
+		})
+	}
+}
+
 func TestUndoRefusesWhenThereIsNothingToUndoOrAnEarlierUndoIsInTheWay(t *testing.T) {
 	t.Run("no merge", func(t *testing.T) {
 		s := newSoaked(t)
