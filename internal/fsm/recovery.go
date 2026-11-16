@@ -320,7 +320,8 @@ func (r *Recovery) reconcileOrphanVods(ctx context.Context) {
 	// Active drive: an unreferenced recording is a crash that lost its journaled path. Its OBS name
 	// carries no match id, so it's adopted as a standalone row.
 	videoFloor := floors.of(config.VideoDir)
-	r.scanOrphans(config.VideoDir, referenced, func(path string) { r.importOrphanVod(ctx, path, videoFloor) })
+	// First, though, it may be a source the archiver failed to delete (settleOrImport).
+	r.scanOrphans(config.VideoDir, referenced, r.settleOrImport(ctx, config.VideoDir, videoFloor))
 	// Archive drives: an unreferenced recording is the residue of an interrupted move, and its
 	// "<matchId>-" name recovers the original row rather than splitting off a duplicate.
 	for _, location := range config.StorageLocations {
