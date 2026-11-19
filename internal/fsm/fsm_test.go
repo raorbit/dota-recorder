@@ -360,6 +360,40 @@ func TestNextMatchLoadingWhileRecordingASeasonalDemoEndsTheDemoWithoutThatMatchs
 	}
 }
 
+// A local lobby: not a demo map, match id 0 throughout. It is left without a POST_GAME, then a real
+// match loads. Nothing but the id tells the two apart before HERO_SELECTION.
+func TestMatchIDAppearingAfterAnIDlessGameWasInProgressRollsInsteadOfBeingAdopted(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(frame().state(inProgress).activity("playing").hero("npc_dota_hero_lina").kills(7).build())
+	f.wantState(StateRecording)
+
+	f.machine.OnFrame(frame().matchID(222).state(loadingState).noHero().activity("").build())
+
+	f.wantStops(1)
+	f.wantState(StateIdle)
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].DotaMatchID != nil || *rows[0].Kills != 7 {
+		t.Fatalf("rows = %+v", rows)
+	}
+}
+
+// The first frames of a draft may not carry the id yet. Until the game is in progress a late id is
+// this match's own and must not split it.
+func TestMatchIDArrivingBeforeGameInProgressIsAdoptedByTheSameRecording(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(frame().state(heroSelection).noHero().activity("").build())
+	f.wantState(StateRecording)
+
+	f.machine.OnFrame(frame().matchID(111).state(strategyState).noHero().activity("").build())
+	f.machine.OnFrame(frame().matchID(111).state(inProgress).activity("playing").build())
+
+	f.wantStops(0)
+	f.wantStarts(1)
+	if f.machine.session.matchID != 111 {
+		t.Fatalf("match id = %d", f.machine.session.matchID)
+	}
+}
+
 // A heartbeat frame has no map block, which carries no identity, so it can't flip the demo guard.
 func TestMapNamelessHeartbeatWhileRecordingADemoDoesNotRoll(t *testing.T) {
 	f := newFixture(t)

@@ -584,6 +584,13 @@ func (m *Machine) shouldRollToNewRecording(frame *gsi.Frame) bool {
 	if s.matchID != 0 && frame.MatchID != 0 && frame.MatchID != s.matchID {
 		return true
 	}
+	// A game that reached GAME_IN_PROGRESS without a match id (a Hero Demo, a local lobby) never
+	// gains one, so an id appearing now is the next match's. Its loading frames carry the id before
+	// its HERO_SELECTION does. Without this roll, observe stamps that id and that match's 0/0/0 onto
+	// this recording, and enrichment files it under the wrong match.
+	if s.matchID == 0 && frame.MatchID != 0 && s.reachedGameInProgress {
+		return true
+	}
 	// A demo flip is a session change the other guards can miss: a demo that follows a real match
 	// brings no new id, and a session entered at GAME_IN_PROGRESS skips the arm states. It keys on the
 	// demo flag rather than any map-name change, because rolling on a name churning between phases
