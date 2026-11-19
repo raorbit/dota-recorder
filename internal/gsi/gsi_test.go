@@ -345,6 +345,20 @@ func TestMapsARealFrameFieldForField(t *testing.T) {
 	}
 }
 
+// These are the maps the demo addon ships (dota_addons/hero_demo/maps); Dota picks among them.
+func TestEveryHeroDemoMapReadsAsHeroDemo(t *testing.T) {
+	for _, name := range []string{"hero_demo_main", "hero_demo_frostivus", "hero_demo_winter", "hero_demo_spring", "hero_demo_desert"} {
+		if !(Frame{MapName: name}).IsHeroDemo() {
+			t.Errorf("%s must read as Hero Demo", name)
+		}
+	}
+	for _, name := range []string{"start", "dota", ""} {
+		if (Frame{MapName: name}).IsHeroDemo() {
+			t.Errorf("%q must not read as Hero Demo", name)
+		}
+	}
+}
+
 func TestAbsentHeroAndPlayerBlocksYieldSafeDefaults(t *testing.T) {
 	frame := parseFrame(t, `{
 		"provider": {"name": "Dota 2", "appid": 570},

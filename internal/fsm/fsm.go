@@ -584,10 +584,10 @@ func (m *Machine) shouldRollToNewRecording(frame *gsi.Frame) bool {
 	if s.matchID != 0 && frame.MatchID != 0 && frame.MatchID != s.matchID {
 		return true
 	}
-	// A demo flip is a session change the other two guards can miss: a demo's match id is 0, and a
-	// session entered at GAME_IN_PROGRESS skips the arm states. It keys on the demo flag rather than
-	// any map-name change, because rolling on a name churning between phases would shred a real
-	// match. A frame with no map block carries no identity.
+	// A demo flip is a session change the other guards can miss: a demo that follows a real match
+	// brings no new id, and a session entered at GAME_IN_PROGRESS skips the arm states. It keys on the
+	// demo flag rather than any map-name change, because rolling on a name churning between phases
+	// would shred a real match. A frame with no map block carries no identity.
 	if frame.MapName != "" && s.mapIdentitySeen && frame.IsHeroDemo() != s.heroDemo {
 		return true
 	}

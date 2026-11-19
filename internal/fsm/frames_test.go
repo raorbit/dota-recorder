@@ -8,6 +8,7 @@ import (
 )
 
 const (
+	loadingState  = "DOTA_GAMERULES_STATE_WAIT_FOR_PLAYERS_TO_LOAD"
 	heroSelection = "DOTA_GAMERULES_STATE_HERO_SELECTION"
 	preGameState  = "DOTA_GAMERULES_STATE_PRE_GAME"
 	inProgress    = "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"
@@ -51,8 +52,11 @@ func (b *frameBuilder) kills(v int) *frameBuilder        { b.f.Kills = v; return
 func (b *frameBuilder) deaths(v int) *frameBuilder       { b.f.Deaths = v; return b }
 func (b *frameBuilder) assists(v int) *frameBuilder      { b.f.Assists = v; return b }
 
-func (b *frameBuilder) heroDemo() *frameBuilder {
-	b.f.MapName = gsi.HeroDemoMap
+func (b *frameBuilder) heroDemo() *frameBuilder { return b.heroDemoOn(gsi.HeroDemoMap) }
+
+// heroDemoOn is a Hero Demo frame on one of the demo's seasonal maps, such as hero_demo_frostivus.
+func (b *frameBuilder) heroDemoOn(demoMap string) *frameBuilder {
+	b.f.MapName = demoMap
 	b.f.MatchID = 0
 	return b
 }
