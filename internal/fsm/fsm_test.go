@@ -313,6 +313,53 @@ func TestRealMatchFrameWhileRecordingADemoRollsAndRecordsTheMatch(t *testing.T) 
 	}
 }
 
+// The demo addon ships a map per season. A gate that knew hero_demo_main alone recorded a demo on
+// hero_demo_frostivus with the setting off.
+func TestHeroDemoOnASeasonalMapWithDemoRecordingOffNeverStarts(t *testing.T) {
+	f := newFixture(t)
+
+	f.machine.OnFrame(frame().heroDemoOn("hero_demo_frostivus").state(heroSelection).noHero().activity("").build())
+	for range 5 {
+		f.machine.OnFrame(frame().heroDemoOn("hero_demo_frostivus").state(inProgress).activity("playing").build())
+	}
+
+	f.wantState(StateIdle)
+	f.wantStarts(0)
+	if rows := f.matches(); len(rows) != 0 {
+		t.Fatalf("rows = %d", len(rows))
+	}
+}
+
+// A match is found while the demo runs. Its loading frames come before its HERO_SELECTION, carry its
+// id already and a player block back at 0/0/0.
+func TestNextMatchLoadingWhileRecordingASeasonalDemoEndsTheDemoWithoutThatMatchsID(t *testing.T) {
+	f := newFixture(t)
+	f.enableDemoRecording()
+	f.machine.OnFrame(frame().heroDemoOn("hero_demo_frostivus").state(inProgress).activity("playing").
+		hero("npc_dota_hero_abaddon").kills(53).deaths(1).build())
+	f.wantState(StateRecording)
+
+	f.machine.OnFrame(frame().matchID(222).state(loadingState).noHero().activity("").build())
+
+	f.wantStops(1)
+	f.wantState(StateIdle) // a loading frame arms nothing
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].DotaMatchID != nil {
+		t.Fatalf("rows = %+v, want the demo finalized with no match id", rows)
+	}
+	if rows[0].Hero != "npc_dota_hero_abaddon" || *rows[0].Kills != 53 || *rows[0].Deaths != 1 {
+		t.Fatalf("row = %+v, want the demo's own score, not the next match's zeros", rows[0])
+	}
+
+	f.machine.OnFrame(frame().matchID(222).state(heroSelection).noHero().activity("").build())
+
+	f.wantState(StateRecording)
+	f.wantStarts(2)
+	if f.machine.session.matchID != 222 {
+		t.Fatalf("match id = %d", f.machine.session.matchID)
+	}
+}
+
 // A heartbeat frame has no map block, which carries no identity, so it can't flip the demo guard.
 func TestMapNamelessHeartbeatWhileRecordingADemoDoesNotRoll(t *testing.T) {
 	f := newFixture(t)

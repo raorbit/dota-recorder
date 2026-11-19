@@ -8,8 +8,13 @@ import (
 )
 
 const (
-	// HeroDemoMap is the map.name Dota reports for Hero Demo mode.
+	// HeroDemoMap is the map.name of the default Hero Demo map.
 	HeroDemoMap = "hero_demo_main"
+
+	// heroDemoMapPrefix is what every Hero Demo map name starts with. The demo addon ships a map per
+	// season (hero_demo_main, hero_demo_frostivus, hero_demo_winter, hero_demo_spring,
+	// hero_demo_desert), so one exact name misses the others.
+	heroDemoMapPrefix = "hero_demo"
 
 	// UnknownState stands in for an absent map.game_state, so the state machine holds still rather
 	// than failing on a frame it doesn't understand.
@@ -49,7 +54,7 @@ type Frame struct {
 
 // IsHeroDemo keys off the map name rather than a zero match id, which a private lobby reports too.
 func (f Frame) IsHeroDemo() bool {
-	return f.MapName == HeroDemoMap
+	return strings.HasPrefix(f.MapName, heroDemoMapPrefix)
 }
 
 // Payload is the raw GSI body. The JSON is large and changes between Dota client versions, so only
