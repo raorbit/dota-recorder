@@ -3,8 +3,8 @@
 ; else the default one beside it), and writes that into result.txt beside itself. It installs nothing
 ; and quits in .onInit, before any window exists.
 ;
-; The test names the uninstall key on the makensis command line: a key of its own under HKCU, never
-; this app's real one, which the test writes before each run and deletes after.
+; The test names the uninstall key and 0.1.x's install key on the makensis command line: keys of its
+; own under HKCU, never the real ones, which the test writes before each run and deletes after.
 
 Unicode true
 
@@ -12,6 +12,9 @@ Unicode true
 
 !ifndef UNINSTALL_KEY
   !error "pass -DUNINSTALL_KEY=<a test key under HKCU>"
+!endif
+!ifndef LEGACY_INSTALL_KEY
+  !error "pass -DLEGACY_INSTALL_KEY=<a test key under HKCU>"
 !endif
 !define PRODUCT_EXE "dotarec.exe"
 !define DEFAULT_INSTALL_DIR "$EXEDIR\Dota 2 Recorder"

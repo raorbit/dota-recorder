@@ -109,11 +109,11 @@ func TestTheInstallerReadsItsArgumentsThroughTheProbedMacro(t *testing.T) {
 
 // An install clears the obs folder in the folder it installs into, and an uninstall removes the obs
 // and ffmpeg folders there, so the installer goes only into a folder that is empty or missing, an
-// earlier install of this app, the folder this app's uninstall key names, or the default folder. The
-// probe is built from the installer's macro and started the ways the installer is: with /D= naming a
-// folder (a script, or the directory page's folder), and with no /D= from the two updaters, which
-// leaves $INSTDIR at the folder already installed in (the one the uninstall key names, else the
-// default one).
+// earlier install of this app, the folder this app's uninstall key names, the folder 0.1.x's own key
+// names as the one 0.1.x is installed in, or the default folder. The probe is built from the
+// installer's macro and started the ways the installer is: with /D= naming a folder (a script, or the
+// directory page's folder), and with no /D= from the two updaters, which leaves $INSTDIR at the
+// folder already installed in (the one the uninstall key names, else the default one).
 func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
 	makensis := findMakensis(t)
 	dir := t.TempDir()
@@ -122,58 +122,79 @@ func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
 	// The probe's uninstall key is one of the test's own, never this app's real one, and one per
 	// process, so runs of this test at the same time don't see each other's.
 	key := fmt.Sprintf(`Software\dotarec-install-dir-probe-%d`, os.Getpid())
-	if out, err := exec.Command(makensis, "-V2", "-DOUT="+probe, "-DUNINSTALL_KEY="+key, script).CombinedOutput(); err != nil {
+	// The key 0.1.x's installer keeps its folder under is one of the test's own too.
+	legacyKey := key + "-legacy"
+	if out, err := exec.Command(makensis, "-V2", "-DOUT="+probe, "-DUNINSTALL_KEY="+key, "-DLEGACY_INSTALL_KEY="+legacyKey, script).CombinedOutput(); err != nil {
 		t.Fatalf("compile the probe: %v\n%s", err, out)
 	}
 	deleteKey := func(t *testing.T) {
 		t.Helper()
-		if err := registry.DeleteKey(registry.CURRENT_USER, key); err != nil && !errors.Is(err, registry.ErrNotExist) {
-			t.Errorf(`delete HKCU\%s: %v`, key, err)
+		for _, k := range []string{key, legacyKey} {
+			if err := registry.DeleteKey(registry.CURRENT_USER, k); err != nil && !errors.Is(err, registry.ErrNotExist) {
+				t.Errorf(`delete HKCU\%s: %v`, k, err)
+			}
 		}
 	}
 	t.Cleanup(func() { deleteKey(t) })
+	setInstallLocation := func(t *testing.T, k, location string) {
+		t.Helper()
+		opened, _, err := registry.CreateKey(registry.CURRENT_USER, k, registry.SET_VALUE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = opened.SetStringValue("InstallLocation", location)
+		opened.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	const defaultFolder = "Dota 2 Recorder"
 	// An install whose dotarec.exe has gone: antivirus took it, or an uninstall was killed after
 	// deleting it.
 	lostExe := []string{"uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}
+	// What 0.1.x's installer puts in its folder: the Electron exe, its uninstaller and the rest.
+	legacyInstall := []string{"Dota 2 Recorder.exe", "Uninstall Dota 2 Recorder.exe", `resources\app.asar`, `locales\en-US.pak`}
 	cases := []struct {
 		name       string
 		flags      string   // the command line before any /D=
 		folder     string   // $INSTDIR, in dir; /D= names it unless it is the default or the registered folder
 		registered string   // the InstallLocation the uninstall key holds, in dir; "" leaves the key out
+		legacy     string   // the InstallLocation 0.1.x's own key holds, in dir; "" leaves that key out
 		files      []string // what the folder holds; nil leaves it missing
 		want       string
 	}{
-		{"a first install into the default folder", "", defaultFolder, "", nil, "usable=1"},
-		{"this app's updater, with leftovers in the default folder", "/S /UPDATE", defaultFolder, "", []string{`obs\bin\64bit\obs64.exe`}, "usable=1"},
-		{"0.1.x's updater handing over into the default folder", "--updated /S --force-run", defaultFolder, "", []string{`obs\data\obs.ini`}, "usable=1"},
-		{"a folder that doesn't exist yet", "/S", "new folder", "", nil, "usable=1"},
-		{"an empty folder", "/S", "empty", "", []string{}, "usable=1"},
-		{"an earlier install somewhere else", "/S /UPDATE", `Apps\recorder`, "", []string{"dotarec.exe", "uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}, "usable=1"},
-		{"this app's updater, into the registered folder that lost its exe", "/S /UPDATE", `Apps\DotaRecGo`, `Apps\DotaRecGo`, lostExe, "usable=1"},
-		{"0.1.x's updater, into the registered folder that lost its exe", "--updated /S --force-run", `Apps\DotaRecGo`, `Apps\DotaRecGo`, lostExe, "usable=1"},
-		{"the registered folder named in another letter case", "/S", `Apps\DotaRecGo`, `APPS\dotarecgo`, lostExe, "usable=1"},
-		{"a folder like an install, with the uninstall key naming another", "/S", `Apps\Old`, `Apps\DotaRecGo`, lostExe, "usable=0"},
-		{"a folder holding the user's own OBS", "/S", "Tools", "", []string{`obs\bin\64bit\obs64.exe`}, "usable=0"},
-		{"a typed folder holding the user's own ffmpeg", "", "My Tools", "", []string{`ffmpeg\ffprobe.exe`}, "usable=0"},
-		{"a folder holding a file", "/S", "Documents", "", []string{"notes.txt"}, "usable=0"},
-		{"another program's install, uninstaller and all", "/S", "obs-studio", "", []string{"uninstall.exe", `bin\64bit\obs64.exe`}, "usable=0"},
+		{"a first install into the default folder", "", defaultFolder, "", "", nil, "usable=1"},
+		{"this app's updater, with leftovers in the default folder", "/S /UPDATE", defaultFolder, "", "", []string{`obs\bin\64bit\obs64.exe`}, "usable=1"},
+		{"0.1.x's updater handing over into the default folder", "--updated /S --force-run", defaultFolder, "", "", []string{`obs\data\obs.ini`}, "usable=1"},
+		{"0.1.x's updater, with 0.1.x in the default folder", "--updated /S --force-run", defaultFolder, "", defaultFolder, legacyInstall, "usable=1"},
+		{"a folder that doesn't exist yet", "/S", "new folder", "", "", nil, "usable=1"},
+		{"an empty folder", "/S", "empty", "", "", []string{}, "usable=1"},
+		{"an earlier install somewhere else", "/S /UPDATE", `Apps\recorder`, "", "", []string{"dotarec.exe", "uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}, "usable=1"},
+		{"this app's updater, into the registered folder that lost its exe", "/S /UPDATE", `Apps\DotaRecGo`, `Apps\DotaRecGo`, "", lostExe, "usable=1"},
+		{"0.1.x's updater, into the registered folder that lost its exe", "--updated /S --force-run", `Apps\DotaRecGo`, `Apps\DotaRecGo`, "", lostExe, "usable=1"},
+		{"the registered folder named in another letter case", "/S", `Apps\DotaRecGo`, `APPS\dotarecgo`, "", lostExe, "usable=1"},
+		{"a folder like an install, with the uninstall key naming another", "/S", `Apps\Old`, `Apps\DotaRecGo`, "", lostExe, "usable=0"},
+		{"the folder 0.1.x was put in, named by the directory page", "", `Games\Recorder 0.1`, "", `Games\Recorder 0.1`, legacyInstall, "usable=1"},
+		{"the folder 0.1.x was put in, named by a script", "/S", `Games\Recorder 0.1`, "", `Games\Recorder 0.1`, legacyInstall, "usable=1"},
+		{"0.1.x's folder, with its key written in another letter case and a trailing backslash", "/S", `Games\Recorder 0.1`, "", `GAMES\recorder 0.1` + `\`, legacyInstall, "usable=1"},
+		{"0.1.x's folder once its exe has gone", "/S", `Games\Recorder 0.1`, "", `Games\Recorder 0.1`, []string{`resources\app.asar`}, "usable=1"},
+		{"a folder holding a 0.1.x that no key names", "/S", `Games\Copied`, "", "", legacyInstall, "usable=0"},
+		{"a folder holding a 0.1.x, with 0.1.x's key naming another", "/S", `Games\Copied`, "", `Games\Recorder 0.1`, legacyInstall, "usable=0"},
+		{"a folder holding the user's own OBS", "/S", "Tools", "", "", []string{`obs\bin\64bit\obs64.exe`}, "usable=0"},
+		{"a typed folder holding the user's own ffmpeg", "", "My Tools", "", "", []string{`ffmpeg\ffprobe.exe`}, "usable=0"},
+		{"a folder holding a file", "/S", "Documents", "", "", []string{"notes.txt"}, "usable=0"},
+		{"another program's install, uninstaller and all", "/S", "obs-studio", "", "", []string{"uninstall.exe", `bin\64bit\obs64.exe`}, "usable=0"},
 	}
 	result := filepath.Join(dir, "result.txt")
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			deleteKey(t)
 			if c.registered != "" {
-				k, _, err := registry.CreateKey(registry.CURRENT_USER, key, registry.SET_VALUE)
-				if err != nil {
-					t.Fatal(err)
-				}
-				err = k.SetStringValue("InstallLocation", filepath.Join(dir, c.registered))
-				k.Close()
-				if err != nil {
-					t.Fatal(err)
-				}
+				setInstallLocation(t, key, filepath.Join(dir, c.registered))
+			}
+			if c.legacy != "" {
+				setInstallLocation(t, legacyKey, filepath.Join(dir, strings.TrimSuffix(c.legacy, `\`))+c.legacy[len(strings.TrimSuffix(c.legacy, `\`)):])
 			}
 			folder := filepath.Join(dir, c.folder)
 			if err := os.RemoveAll(folder); err != nil {
@@ -199,6 +220,8 @@ func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
 
 			// NSIS takes /D= only last and unquoted, even with spaces in it, which exec would quote,
 			// so the command line is written out whole.
+			// This probe leaves $INSTDIR where NSIS put it, so 0.1.x's folder is always named with /D=.
+			// The installer moves there by itself (InstallWhereLegacyIs, in legacy_windows_test.go).
 			line := `"` + probe + `" ` + c.flags
 			if c.folder != defaultFolder && c.folder != c.registered {
 				line += " /D=" + folder
@@ -259,7 +282,7 @@ func TestTheInstallerChecksTheFolderBeforeItClearsAnything(t *testing.T) {
 	if check < 0 {
 		t.Fatal(`Section "Install" doesn't check the folder`)
 	}
-	for _, later := range []string{"!insertmacro StopRunningApp", "SetOutPath", "RMDir"} {
+	for _, later := range []string{"!insertmacro StopRunningApp", "!insertmacro TakeOverLegacyInstall", "!insertmacro RemoveCoexistingCfg", "SetOutPath", "RMDir"} {
 		if i := strings.Index(install, later); i >= 0 && i < check {
 			t.Errorf(`Section "Install" runs %s before it checks the folder`, later)
 		}
@@ -295,8 +318,14 @@ const standInEnv = "DOTAREC_PROBE_STAND_IN"
 // and taskkill against a real process.
 func TestTheInstallerFindsAndEndsTheAppThisUserRuns(t *testing.T) {
 	makensis := findMakensis(t)
+	// 0.1.x's exe has spaces in its name, and the same macros find and end it.
+	for _, standInName := range []string{"dotarec-probe-stand-in.exe", "dotarec probe stand in.exe"} {
+		t.Run(standInName, func(t *testing.T) { findAndEndStandIn(t, makensis, standInName) })
+	}
+}
+
+func findAndEndStandIn(t *testing.T, makensis, standInName string) {
 	dir := t.TempDir()
-	const standInName = "dotarec-probe-stand-in.exe"
 	probe := filepath.Join(dir, "probe.exe")
 	script := filepath.Join("testdata", "running-app-probe.nsi")
 	if out, err := exec.Command(makensis, "-V2", "-DOUT="+probe, "-DPRODUCT_EXE="+standInName, script).CombinedOutput(); err != nil {

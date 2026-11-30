@@ -18,30 +18,57 @@
 ;     InstallDirRegKey's value alike), so the two compare as they are, ignoring letter case as
 ;     Windows does;
 ;   - the default folder, which is named after this app, so whatever is left in it (an uninstall that
-;     couldn't remove a locked file, say) is this app's own. 0.1.x's updater installs there when it
-;     hands a 0.1.x install over to this app, silently, with nobody to choose another folder.
-; An uninstall.exe doesn't count: other installers name theirs the same (OBS Studio's has one).
+;     couldn't remove a locked file, say) is this app's own. It is also 0.1.x's default folder, where
+;     most 0.1.x installs are when their updater hands them over to this app, silently, with nobody
+;     to choose another folder;
+;   - the folder an installed 0.1.x is in, wherever the user put it. It holds "Dota 2 Recorder.exe"
+;     and no ${PRODUCT_EXE}, and this app's uninstall key, which 0.1.x's installer wrote too, names no
+;     folder for it. 0.1.x's installer records the folder as InstallLocation under a key of its own,
+;     LEGACY_INSTALL_KEY, from a folder it made for the app, and its own uninstaller clears that
+;     folder whole on every update. The takeover (legacy-install.nsh) runs that uninstaller there
+;     before this app's files go in.
+; An uninstall.exe doesn't count: other installers name theirs the same (OBS Studio's has one). Nor
+; does a "Dota 2 Recorder.exe" in a folder no key names.
 ;
 ; This lives apart from installer.nsi so that installer_windows_test.go can compile it into a probe
 ; and run it against real folders. Include LogicLib.nsh first, and define PRODUCT_EXE,
-; DEFAULT_INSTALL_DIR and UNINSTALL_KEY (under HKCU) before inserting the macro.
+; DEFAULT_INSTALL_DIR, UNINSTALL_KEY and LEGACY_INSTALL_KEY (both under HKCU) before inserting the
+; macro.
 
 Var InstallDirUsable
 
 ; Sets $InstallDirUsable to 1 when the installer may install into $INSTDIR, and to 0 when it may not.
-; Uses $R7, $R8 and $R9.
+; Uses $R5 to $R9.
 !macro CheckInstallDir
-  ; Without it the check would read a key that isn't there and never accept the registered folder.
+  ; Without them the check would read a key that isn't there and never accept the registered folder.
   !ifndef UNINSTALL_KEY
     !error "define UNINSTALL_KEY, the HKCU key whose InstallLocation names the folder this app is installed in"
+  !endif
+  !ifndef LEGACY_INSTALL_KEY
+    !error "define LEGACY_INSTALL_KEY, the HKCU key whose InstallLocation names the folder 0.1.x is installed in"
   !endif
   StrCpy $InstallDirUsable 1
   ${If} $INSTDIR != "${DEFAULT_INSTALL_DIR}"
   ${AndIfNot} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
-    ; The same value installer.nsi's InstallDirRegKey reads. == ignores letter case.
+    ; $R5: 1 when a key names this folder. == ignores letter case.
+    StrCpy $R5 0
+    ; The same value installer.nsi's InstallDirRegKey reads.
     ReadRegStr $R7 HKCU "${UNINSTALL_KEY}" "InstallLocation"
-    ${If} $R7 == ""
-    ${OrIf} $INSTDIR != $R7
+    ${If} $R7 != ""
+    ${AndIf} $INSTDIR == $R7
+      StrCpy $R5 1
+    ${EndIf}
+    ; The value 0.1.x's installer wrote, without the trailing \ it could have and $INSTDIR never has.
+    ReadRegStr $R7 HKCU "${LEGACY_INSTALL_KEY}" "InstallLocation"
+    StrCpy $R6 $R7 1 -1
+    ${If} $R6 == "\"
+      StrCpy $R7 $R7 -1
+    ${EndIf}
+    ${If} $R7 != ""
+    ${AndIf} $INSTDIR == $R7
+      StrCpy $R5 1
+    ${EndIf}
+    ${If} $R5 != 1
       ; A folder that doesn't exist has no . and .., so FindFirst finds nothing in it at all.
       ClearErrors
       FindFirst $R8 $R9 "$INSTDIR\*"

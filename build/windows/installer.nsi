@@ -30,6 +30,26 @@ SetCompressor /SOLID lzma
 !define FIREWALL_RULE "${PRODUCT_NAME} OBS WebSocket"
 ; Where the app registers itself to start at sign-in (internal/shell/loginitem.go).
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+; Where Windows keeps Task Manager's on/off switch for each sign-in entry.
+!define RUN_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+
+; The installed 0.1.x this installer takes over (legacy-install.nsh says how, and where each of these
+; was read from). electron-builder keeps the install folder and the shortcuts' name under a key of
+; its own beside the uninstall key, names the exe after the product and the uninstaller after the exe.
+!define LEGACY_INSTALL_KEY "Software\${PRODUCT_GUID}"
+!define LEGACY_EXE "Dota 2 Recorder.exe"
+!define LEGACY_UNINSTALLER "Uninstall Dota 2 Recorder.exe"
+!define LEGACY_SHORTCUT "Dota 2 Recorder"
+!define LEGACY_DESKTOP_DIR "$DESKTOP"
+!define LEGACY_STARTMENU_DIR "$SMPROGRAMS"
+; The names 0.1.x's sign-in entry has had (app/electron/login-item.ts in the 0.1.x repository): its
+; appId since 0.1.20, and Electron's default before that.
+!define LEGACY_RUN_VALUE "dev.dotarec.recorder"
+!define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"
+; Where Steam records its folder: SteamPath for the user, and InstallPath for the machine (NSIS reads
+; the 32-bit view of HKLM, which is where Steam's installer writes it).
+!define STEAM_USER_KEY "Software\Valve\Steam"
+!define STEAM_MACHINE_KEY "SOFTWARE\Valve\Steam"
 ; The WebView2 runtime's entry in Edge Update's client list.
 !define WEBVIEW2_CLIENT "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 ; Where a first install goes, unless the user picks another folder. It is where 0.1.x's installer
@@ -49,6 +69,10 @@ SetCompressor /SOLID lzma
 !include "running-app.nsh"
 ; CheckInstallDir: whether the chosen folder is one the installer may clear folders in.
 !include "install-dir.nsh"
+; InstallWhereLegacyIs and TakeOverLegacyInstall: an installed 0.1.x becomes this app.
+!include "legacy-install.nsh"
+; RemoveCoexistingCfg: the cfg the build that ran beside 0.1.x left in Dota's folder.
+!include "coexisting-cfg.nsh"
 
 Name "${PRODUCT_NAME}"
 OutFile "..\..\bin\Dota-2-Recorder-Setup-${VERSION}.exe"
@@ -83,6 +107,13 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 !insertmacro MUI_LANGUAGE "English"
 
 !define INSTALL_DIR_TAKEN "$INSTDIR already holds other files.$\n$\nChoose an empty folder, or the one ${PRODUCT_NAME} is installed in. Installing replaces the obs folder in it, and uninstalling removes the obs and ffmpeg folders."
+!define LEGACY_STILL_INSTALLED "The installed ${PRODUCT_NAME} could not be removed, so nothing was changed. A file in $LegacyDir may be in use.$\n$\nClose anything that has that folder open and run this installer again."
+
+; Before any page: an update of an installed 0.1.x goes where 0.1.x is, and the directory page starts
+; from that folder.
+Function .onInit
+  !insertmacro InstallWhereLegacyIs
+FunctionEnd
 
 ; Keeps the user on the directory page until the folder is one install-dir.nsh allows.
 Function LeaveInstallDirPage
@@ -185,7 +216,25 @@ Section "Install"
     Abort "$INSTDIR already holds other files."
   ${EndIf}
 
+  !insertmacro ReadUpdateArgs
   !insertmacro StopRunningApp
+
+  ; An installed 0.1.x goes first: its own uninstaller clears its folder whole, and that is usually
+  ; the folder being installed into. If it can't be removed it is still installed and whole, so the
+  ; install stops here, with exit code 3 and nothing changed. A silent run is 0.1.x's updater, and
+  ; 0.1.x has quit for it. When that updater asked for the app to be started afterwards, the app there
+  ; is to start is 0.1.x, so nobody is left without a recorder; its updater offers this version again.
+  !insertmacro TakeOverLegacyInstall
+  ${If} $LegacyUninstallCode != 0
+    MessageBox MB_OK|MB_ICONSTOP "${LEGACY_STILL_INSTALLED}" /SD IDOK
+    ${If} $StartAppAfter == 1
+    ${AndIf} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
+      Exec '"$INSTDIR\${LEGACY_EXE}"'
+    ${EndIf}
+    SetErrorLevel 3
+    Abort "The installed ${PRODUCT_NAME} could not be removed (its uninstaller exited with $LegacyUninstallCode)."
+  ${EndIf}
+  !insertmacro RemoveCoexistingCfg
 
   SetOutPath "$INSTDIR"
   File "..\..\bin\${PRODUCT_EXE}"
@@ -206,6 +255,11 @@ Section "Install"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"
+  ; 0.1.x's installer put a shortcut on the Desktop, and its uninstaller has just removed it. Someone
+  ; who kept it gets it back, pointing at this app. A first install makes none.
+  ${If} $LegacyHadDesktopLink == 1
+    CreateShortcut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"
+  ${EndIf}
 
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT_NAME}"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
@@ -219,7 +273,6 @@ Section "Install"
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" $0
 
-  !insertmacro ReadUpdateArgs
   ${If} $StartedAsUpdate != 1
     !insertmacro AddFirewallRule
   ${EndIf}
@@ -234,6 +287,8 @@ Section "Uninstall"
   !insertmacro StopRunningApp
 
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
+  ; There only where the install took over a 0.1.x that had one.
+  Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   Delete "$INSTDIR\${PRODUCT_EXE}"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\obs"
