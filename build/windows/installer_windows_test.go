@@ -133,7 +133,7 @@ func TestTheInstallerInstallsOnlyIntoAFolderItMayClear(t *testing.T) {
 	}
 	t.Cleanup(func() { deleteKey(t) })
 
-	const defaultFolder = "dota-recorder-go"
+	const defaultFolder = "Dota 2 Recorder"
 	// An install whose dotarec.exe has gone: antivirus took it, or an uninstall was killed after
 	// deleting it.
 	lostExe := []string{"uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`}

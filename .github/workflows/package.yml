@@ -51,7 +51,7 @@ jobs:
         with:
           name: installer
           path: |
-            bin/Dota-2-Recorder-Go-Setup-*.exe
+            bin/Dota-2-Recorder-Setup-*.exe
             bin/checksums.txt
             bin/latest.yml
           if-no-files-found: error
@@ -63,4 +63,4 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "$GITHUB_REF_NAME" \
-            "bin/Dota-2-Recorder-Go-Setup-$version.exe" bin/checksums.txt bin/latest.yml
+            "bin/Dota-2-Recorder-Setup-$version.exe" bin/checksums.txt bin/latest.yml

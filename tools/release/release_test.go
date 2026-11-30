@@ -73,7 +73,7 @@ func TestAGoodReleasePassesAndPrintsThePublishCommand(t *testing.T) {
 	if len(problems) > 0 {
 		t.Fatalf("problems: %v", problems)
 	}
-	want := `gh release create v1.4.0 "bin/Dota-2-Recorder-Go-Setup-1.4.0.exe" "bin/checksums.txt" "bin/latest.yml" --verify-tag --title "v1.4.0" --generate-notes`
+	want := `gh release create v1.4.0 "bin/Dota-2-Recorder-Setup-1.4.0.exe" "bin/checksums.txt" "bin/latest.yml" --verify-tag --title "v1.4.0" --generate-notes`
 	if got := publishCommand(rel, "bin"); got != want {
 		t.Fatalf("command = %s\nwant      %s", got, want)
 	}
@@ -88,7 +88,7 @@ func TestTheChecksumsFileIsAcceptedByTheUpdatersParser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := hex.EncodeToString(sum[:]) + "  Dota-2-Recorder-Go-Setup-2.0.1.exe\n"; string(body) != want {
+	if want := hex.EncodeToString(sum[:]) + "  Dota-2-Recorder-Setup-2.0.1.exe\n"; string(body) != want {
 		t.Fatalf("checksums.txt = %q, want %q", body, want)
 	}
 	got, err := update.ChecksumFor(body, update.InstallerName("2.0.1"))
@@ -127,7 +127,7 @@ func TestAMissingInstallerIsReported(t *testing.T) {
 func TestAnInstallerUnderAnotherNameIsReported(t *testing.T) {
 	opts := newRepo(t, "1.0.0")
 	from := filepath.Join(opts.dir, update.InstallerName("1.0.0"))
-	if err := os.Rename(from, filepath.Join(opts.dir, "Dota 2 Recorder (Go) Setup 1.0.0.exe")); err != nil {
+	if err := os.Rename(from, filepath.Join(opts.dir, "Dota 2 Recorder Setup 1.0.0.exe")); err != nil {
 		t.Fatal(err)
 	}
 	wantProblems(t, opts, "installer the updater looks for is missing")
@@ -143,13 +143,13 @@ func TestAMissingChecksumsFileIsReported(t *testing.T) {
 
 func TestAChecksumsFileWithoutTheInstallersLineIsReported(t *testing.T) {
 	opts := newRepo(t, "1.0.0")
-	write(t, filepath.Join(opts.dir, update.ChecksumsAssetName), strings.Repeat("ab", 32)+"  Dota-2-Recorder-Go-Setup-0.9.0.exe\n")
+	write(t, filepath.Join(opts.dir, update.ChecksumsAssetName), strings.Repeat("ab", 32)+"  Dota-2-Recorder-Setup-0.9.0.exe\n")
 	wantProblems(t, opts, "no checksum entry")
 }
 
 func TestAMalformedChecksumIsReported(t *testing.T) {
 	opts := newRepo(t, "1.0.0")
-	write(t, filepath.Join(opts.dir, update.ChecksumsAssetName), "abc  Dota-2-Recorder-Go-Setup-1.0.0.exe\n")
+	write(t, filepath.Join(opts.dir, update.ChecksumsAssetName), "abc  Dota-2-Recorder-Setup-1.0.0.exe\n")
 	wantProblems(t, opts, "malformed SHA-256")
 }
 
@@ -174,10 +174,10 @@ func TestLatestYMLIsWhatElectronBuilderWrites(t *testing.T) {
 	// The layout of the latest.yml in 0.1.20's release, field for field.
 	want := "version: 2.0.1\n" +
 		"files:\n" +
-		"  - url: Dota-2-Recorder-Go-Setup-2.0.1.exe\n" +
+		"  - url: Dota-2-Recorder-Setup-2.0.1.exe\n" +
 		"    sha512: " + digest + "\n" +
 		"    size: 25\n" +
-		"path: Dota-2-Recorder-Go-Setup-2.0.1.exe\n" +
+		"path: Dota-2-Recorder-Setup-2.0.1.exe\n" +
 		"sha512: " + digest + "\n" +
 		"releaseDate: '2026-11-08T06:25:55.411Z'\n"
 	if string(body) != want {

@@ -1,8 +1,9 @@
-; NSIS installer for Dota 2 Recorder (Go). `task package` builds it with VERSION defined on the
-; makensis command line, after building ..\..\bin\dotarec.exe and fetching OBS and ffmpeg.
+; NSIS installer for Dota 2 Recorder. `task package` builds it with VERSION defined on the makensis
+; command line, after building ..\..\bin\dotarec.exe and fetching OBS and ffmpeg.
 ;
-; The identity here is deliberately separate from 0.1.x (its own display name, uninstall key and
-; install folder), so this installs beside an installed Dota 2 Recorder without touching it.
+; The identity here is 0.1.x's own since step 4 of the cut-over (docs/M5-soak-and-cutover.md): its
+; display name, its uninstall key, its install folder, its firewall rule. That is what lets the
+; updater inside a 0.1.x install run this installer as its next version.
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -13,23 +14,27 @@ SetCompressor /SOLID lzma
 ; $StartedAsUpdate and $StartAppAfter, from the command line.
 !include "update-args.nsh"
 
-!define PRODUCT_NAME "Dota 2 Recorder (Go)"
+!define PRODUCT_NAME "Dota 2 Recorder"
 !define PRODUCT_EXE "dotarec.exe"
 !define PUBLISHER "raorbit"
-; This product's key in Add/Remove Programs.
-!define PRODUCT_GUID "{7C1E2B54-6D0A-4F3B-9E21-3A8F5C7D4B10}"
+; This product's key in Add/Remove Programs. It is the one 0.1.x's installer wrote: electron-builder
+; derives it from the appId dev.dotarec.recorder (a version 5 UUID in its own namespace) and writes
+; it without braces.
+!define PRODUCT_GUID "b759289b-bdaf-56dc-b0f9-867b779d4d9d"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_GUID}"
 ; Where Wails' notifications service registers the app's toasts, keyed by the product name.
 !define TOAST_KEY "Software\Classes\AppUserModelId\${PRODUCT_NAME}"
-; obs-websocket's port for this build. 0.1.x uses 4466 and has its own rule.
-!define OBS_WS_PORT 4467
+; obs-websocket's port. 0.1.x used the same one, and its installer made a rule of the same name
+; for it, so an install that updates into this app keeps the rule it has.
+!define OBS_WS_PORT 4466
 !define FIREWALL_RULE "${PRODUCT_NAME} OBS WebSocket"
 ; Where the app registers itself to start at sign-in (internal/shell/loginitem.go).
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 ; The WebView2 runtime's entry in Edge Update's client list.
 !define WEBVIEW2_CLIENT "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
-; Where a first install goes, unless the user picks another folder.
-!define DEFAULT_INSTALL_DIR "$LOCALAPPDATA\Programs\dota-recorder-go"
+; Where a first install goes, unless the user picks another folder. It is where 0.1.x's installer
+; puts a per-user install by default.
+!define DEFAULT_INSTALL_DIR "$LOCALAPPDATA\Programs\Dota 2 Recorder"
 
 ; What `task fetch` downloads. They can be pointed elsewhere on the makensis command line; a build
 ; without them stops here rather than shipping an app that can't record or cut a clip.
@@ -46,7 +51,7 @@ SetCompressor /SOLID lzma
 !include "install-dir.nsh"
 
 Name "${PRODUCT_NAME}"
-OutFile "..\..\bin\Dota-2-Recorder-Go-Setup-${VERSION}.exe"
+OutFile "..\..\bin\Dota-2-Recorder-Setup-${VERSION}.exe"
 RequestExecutionLevel user
 InstallDir "${DEFAULT_INSTALL_DIR}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
@@ -252,10 +257,10 @@ Section "Uninstall"
   ; The WebView2 profile, the app's working copy of OBS and a downloaded update are regenerable.
   ; Everything else under the data dir stays, as it did in 0.1.x: an uninstall must never cost
   ; anyone their library.
-  RMDir /r "$APPDATA\dota-recorder-go\webview2"
-  RMDir /r "$APPDATA\dota-recorder-go\updates"
-  RMDir /r "$LOCALAPPDATA\dota-recorder-go\obs"
-  RMDir "$LOCALAPPDATA\dota-recorder-go"
+  RMDir /r "$APPDATA\dota-recorder\webview2"
+  RMDir /r "$APPDATA\dota-recorder\updates"
+  RMDir /r "$LOCALAPPDATA\dota-recorder\obs"
+  RMDir "$LOCALAPPDATA\dota-recorder"
 
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
 SectionEnd

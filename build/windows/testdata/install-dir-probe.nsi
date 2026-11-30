@@ -14,7 +14,7 @@ Unicode true
   !error "pass -DUNINSTALL_KEY=<a test key under HKCU>"
 !endif
 !define PRODUCT_EXE "dotarec.exe"
-!define DEFAULT_INSTALL_DIR "$EXEDIR\dota-recorder-go"
+!define DEFAULT_INSTALL_DIR "$EXEDIR\Dota 2 Recorder"
 !include "..\install-dir.nsh"
 
 Name "install-dir-probe"

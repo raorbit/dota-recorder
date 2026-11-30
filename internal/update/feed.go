@@ -23,11 +23,11 @@ const (
 
 	// installerPrefix and installerSuffix wrap the version in the installer's file name. They must
 	// match OutFile in build/windows/installer.nsi.
-	installerPrefix = "Dota-2-Recorder-Go-Setup-"
+	installerPrefix = "Dota-2-Recorder-Setup-"
 	installerSuffix = ".exe"
 
 	// userAgent is required by GitHub's API. It names the client, never the user.
-	userAgent = "dota-recorder-go-updater"
+	userAgent = "dota-recorder-updater"
 
 	maxReleaseJSON   = 4 << 20
 	maxChecksumsFile = 1 << 20

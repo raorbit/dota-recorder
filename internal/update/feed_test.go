@@ -100,8 +100,8 @@ func TestTheFeedOffersANewerReleaseWithItsChecksum(t *testing.T) {
 	sum := sha256.Sum256(installer)
 	want := release{
 		Version:       "1.3.0",
-		InstallerName: "Dota-2-Recorder-Go-Setup-1.3.0.exe",
-		InstallerURL:  g.srv.URL + "/download/Dota-2-Recorder-Go-Setup-1.3.0.exe",
+		InstallerName: "Dota-2-Recorder-Setup-1.3.0.exe",
+		InstallerURL:  g.srv.URL + "/download/Dota-2-Recorder-Setup-1.3.0.exe",
 		InstallerSize: int64(len(installer)),
 		SHA256:        hex.EncodeToString(sum[:]),
 	}
@@ -201,17 +201,17 @@ func TestAnUnreadableFeedIsAnError(t *testing.T) {
 func TestChecksumsMatchTheInstallerLine(t *testing.T) {
 	digest := strings.Repeat("ab", 32)
 	file := []byte("# sha256\r\n" +
-		strings.Repeat("cd", 32) + "  Dota-2-Recorder-Go-Setup-1.2.0.exe\r\n" +
+		strings.Repeat("cd", 32) + "  Dota-2-Recorder-Setup-1.2.0.exe\r\n" +
 		"\r\n" +
-		strings.ToUpper(digest) + " *Dota-2-Recorder-Go-Setup-1.3.0.exe\r\n")
-	got, err := ChecksumFor(file, "Dota-2-Recorder-Go-Setup-1.3.0.exe")
+		strings.ToUpper(digest) + " *Dota-2-Recorder-Setup-1.3.0.exe\r\n")
+	got, err := ChecksumFor(file, "Dota-2-Recorder-Setup-1.3.0.exe")
 	if err != nil || got != digest {
 		t.Fatalf("checksum = %q, err = %v; want %q", got, err, digest)
 	}
 }
 
 func TestAMissingChecksumEntryIsAnError(t *testing.T) {
-	_, err := ChecksumFor([]byte(strings.Repeat("ab", 32)+"  other.exe\n"), "Dota-2-Recorder-Go-Setup-1.3.0.exe")
+	_, err := ChecksumFor([]byte(strings.Repeat("ab", 32)+"  other.exe\n"), "Dota-2-Recorder-Setup-1.3.0.exe")
 	if !errors.Is(err, errNoChecksum) {
 		t.Fatalf("err = %v", err)
 	}
@@ -229,7 +229,7 @@ func TestAMalformedChecksumIsAnError(t *testing.T) {
 }
 
 func TestReleaseNotesPointAtThisReposReleasePages(t *testing.T) {
-	base := "https://github.com/raorbit/dota-recorder-go/releases"
+	base := "https://github.com/raorbit/dota-recorder/releases"
 	cases := map[string]string{
 		"":                 base,
 		"1.2.3":            base + "/tag/v1.2.3",

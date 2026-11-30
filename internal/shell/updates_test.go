@@ -96,7 +96,7 @@ func TestAnUnattendedInstallNeedsTheAppIdleInTheTrayWithOBSUnwanted(t *testing.T
 // and the update controls say why rather than claiming there is nothing new.
 func TestADryRunNeverUpdatesAndSaysSo(t *testing.T) {
 	dryRun := &Shell{dryRun: true}
-	installer := filepath.Join(t.TempDir(), "Dota-2-Recorder-Go-Setup-9.9.9.exe")
+	installer := filepath.Join(t.TempDir(), "Dota-2-Recorder-Setup-9.9.9.exe")
 	if err := os.WriteFile(installer, []byte("not run"), 0o644); err != nil {
 		t.Fatal(err)
 	}

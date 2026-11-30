@@ -20,7 +20,7 @@ const (
 	testGrace      = 1000 * time.Millisecond
 
 	testOwner = "raorbit"
-	testRepo  = "dota-recorder-go"
+	testRepo  = "dota-recorder"
 )
 
 // task is one armed timer. The harness fires it by hand, so nothing ever waits on real time.
