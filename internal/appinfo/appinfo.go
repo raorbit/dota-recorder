@@ -31,9 +31,6 @@ const (
 	// it, so bumping it re-copies OBS on the next launch.
 	OBSVersion = "32.1.2"
 
-	// LegacyExecutable is the installed 0.1.x app, which records Dota with its own Game Capture.
-	LegacyExecutable = "Dota 2 Recorder.exe"
-
 	// BundledOBSEnv overrides where the read-only copy of OBS is found.
 	BundledOBSEnv = "DOTAREC_OBS_SOURCE"
 

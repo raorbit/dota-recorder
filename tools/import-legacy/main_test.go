@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -56,6 +58,39 @@ func TestTheMergeBackSaysWhetherRaisingTheCapKeepsEveryRecording(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The merge-back and its undo rewrite 0.1.x's database, so they wait until 0.1.x is closed. The app no
+// longer names 0.1.x's executable anywhere, so the tool has to: electron-builder names the exe after
+// the product, "Dota 2 Recorder".
+func TestTheToolKnowsTheInstalledLegacyAppByItsExecutable(t *testing.T) {
+	if legacyExecutable != "Dota 2 Recorder.exe" {
+		t.Fatalf("legacyExecutable = %q, and 0.1.x installs as %q", legacyExecutable, "Dota 2 Recorder.exe")
+	}
+}
+
+// The refusal is by executable name, whatever its letter case, and names what to quit and why. This
+// test binary stands in for a running app.
+func TestTheToolRefusesWhileAnAppItNamesIsRunning(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	running := strings.ToUpper(filepath.Base(self))
+
+	err = refuseWhileRunning([]string{"dotarec-no-such-app.exe", running}, "Dota 2 Recorder", "the merge changes its library")
+	if err == nil {
+		t.Fatalf("no refusal while %s runs", running)
+	}
+	for _, want := range []string{running, "Quit Dota 2 Recorder from its tray icon", "the merge changes its library"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal doesn't say %q: %v", want, err)
+		}
+	}
+
+	if err := refuseWhileRunning([]string{"dotarec-no-such-app.exe"}, "Dota 2 Recorder", "the merge changes its library"); err != nil {
+		t.Fatalf("refused with none of the named apps running: %v", err)
 	}
 }
 

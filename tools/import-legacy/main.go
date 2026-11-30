@@ -42,6 +42,11 @@ import (
 // legacyDataDirName is 0.1.x's folder under %APPDATA%.
 const legacyDataDirName = "dota-recorder"
 
+// legacyExecutable is the installed 0.1.x app. The merge-back and its undo change 0.1.x's library, so
+// they refuse while it runs. The app itself no longer looks for it: the name lives here, with the one
+// tool that still has to tell the two apps apart.
+const legacyExecutable = "Dota 2 Recorder.exe"
+
 // appExecutables are the names this app runs under: installed, debug and dev builds.
 var appExecutables = []string{"dotarec.exe", "dotarec-debug.exe", "dotarec-dev.exe"}
 
@@ -215,7 +220,7 @@ func runMergeBack(source, dataDir, databaseName, videoDir string) error {
 	if err := refuseWhileRunning(appExecutables, appinfo.ProductName, "the merge reads its library"); err != nil {
 		return err
 	}
-	if err := refuseWhileRunning([]string{appinfo.LegacyExecutable}, "Dota 2 Recorder", "the merge changes its library"); err != nil {
+	if err := refuseWhileRunning([]string{legacyExecutable}, "Dota 2 Recorder", "the merge changes its library"); err != nil {
 		return err
 	}
 	if err := refuseWhileStartedAtSignIn(setup.WindowsRegistry{}); err != nil {
@@ -319,7 +324,7 @@ func runUndoMergeBack(source, dataDir, databaseName, videoDir string) error {
 	if err := refuseWhileRunning(appExecutables, appinfo.ProductName, "it must not record while the library moves"); err != nil {
 		return err
 	}
-	if err := refuseWhileRunning([]string{appinfo.LegacyExecutable}, "Dota 2 Recorder", "the undo changes its library"); err != nil {
+	if err := refuseWhileRunning([]string{legacyExecutable}, "Dota 2 Recorder", "the undo changes its library"); err != nil {
 		return err
 	}
 	result, err := legacy.UndoMergeBack(context.Background(), legacy.MergeOptions{
