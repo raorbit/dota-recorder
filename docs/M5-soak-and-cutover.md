@@ -48,13 +48,15 @@ and the import goes through without `-replace`.
    brings it back in the tray after signing out and in, and the uninstaller leaves the library and
    removes the rest. Run the installer once more while the app is in the tray: it should ask before
    closing it, and the app should be gone within a few seconds of OK, not after a 20-second force.
-4. **An update from a staged release.** Publish a real release, install it, then publish a newer
-   one. That reaches nobody else: the only copies of this app are the ones installed for these
-   checks, and 0.1.x reads the other repository's releases. It does need this repository public
-   first (see the decisions at the end). The updater asks GitHub without signing in, a private
-   repository answers 404, and the app takes that for "no release yet" and reports it is up to
-   date. Pass: the app finds it, downloads and verifies it, "Restart to update" installs it and the
-   app comes back; then again unattended, idle in the tray, and the app comes back in the tray.
+4. **An update from a published release.** This can no longer run before the hand-over. The updater
+   asks GitHub without signing in, a private repository answers 404, and the app takes that for
+   "no release yet" and reports it is up to date. And this repository goes public only at the
+   hand-over, under the name every 0.1.x install reads its updates from (section 4), so from then
+   on a published release reaches all of them. What stands in for it: the rehearsal in step 8 of
+   the cut-over, before any release, and the second release after the hand-over, which is the
+   first update from one Go build to the next. Pass, for that second release: the app finds it,
+   downloads and verifies it, "Restart to update" installs it and the app comes back; then again
+   unattended, idle in the tray, and the app comes back in the tray.
 5. **A week of real matches** (the soak, next section).
 
 ## 3. The soak
@@ -165,9 +167,26 @@ update that leaves the app not running.
 
 One deliberate step, after the soak. The Go app takes over the original identity, so existing
 installs become the Go app through the updater they already run and keep their library in place.
-Almost none of this is built yet, on purpose: it changes what the installed 0.1.x on real machines
-does. The exceptions are the merge-back in step 2, which runs only where someone runs it, and the
-two parts of step 7 that do nothing until a 0.1.x release points here.
+
+Three things were decided on 2026-11-30, and the steps below follow them:
+
+- **Every install is handed over**, through the updater, not only the machine that ran the soak.
+- **The original identity**, exactly as the "At cut-over" column of the table below has it.
+- **This repository takes the `dota-recorder` name.** As the very last step it is made public and
+  renamed to `raorbit/dota-recorder`, and the 0.1.x repository is renamed and archived to free
+  the name.
+
+The third decides how the hand-over reaches an install. 0.1.x finds its updates by repository
+name: the `resources\app-update.yml` of an installed 0.1.23 says `provider: github`,
+`owner: raorbit`, `repo: dota-recorder`, and every release since 0.1.10, the first with an
+updater, was built with the same `publish` block. So no last 0.1.x release has to point anything
+anywhere. Once this repository carries that name, the first release it publishes with a
+`latest.yml` is an update every such install finds and installs by itself. Step 7 is that moment,
+and it can't be taken back. An install older than 0.1.10 has no updater and stays as it is.
+
+Each of steps 3 to 6 says whether it is built. None of them changes anything on any machine until
+that release: they change what this repository builds, and nothing installs that build but the
+hand-over. The merge-back in step 2 runs only where someone runs it.
 
 ### Identity: every place it is written
 
@@ -221,15 +240,15 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    once step 2 has run, unless step 2 is undone first.
 2. **Bring the soak back into 0.1.x's library**, on every machine that ran the soak. The cut-over
    build opens 0.1.x's library in place, so without this the matches the Go app recorded drop out
-   of the app, and their files sit outside every folder it plays, deletes or budgets. Run it before
-   steps 3 and 4 land, or from a checkout of the last coexisting release: the tool finds the Go
-   app's folder through `internal/appinfo`, which step 4 changes, and checks that 0.1.x is closed
+   of the app, and their files sit outside every folder it plays, deletes or budgets. Run it from
+   a checkout of `fcaf846`, the last commit before steps 3 and 4: the tool finds the Go app's
+   folder through `internal/appinfo`, which step 4 changes, and checks that 0.1.x is closed
    through `LegacyExecutable`, which step 3 removes. In this order:
 
-   1. Update 0.1.x to the first release built with raorbit/dota-recorder#111 merged, the 2026-11
-      review fixes: the adoption floors, the one-time release of the recordings adopted before them
-      (c030050, with 21fbf53, ff372ef and b1d3e4b), and settings that keep unknown keys. That is an
-      ordinary 0.1.x release, not the final one of step 7, whose update feed points here.
+   1. Update 0.1.x to 0.1.21 or later. 0.1.21 is the first release built with
+      raorbit/dota-recorder#111 merged, the 2026-11 review fixes: the adoption floors, the
+      one-time release of the recordings adopted before them (c030050, with 21fbf53, ff372ef and
+      b1d3e4b), and settings that keep unknown keys.
    2. Start it once, wait until its window shows the library, and quit it from its tray icon. On
       that start it releases, once, the unstarred recordings earlier versions adopted from its
       folders before any adoption floor existed, which may be the user's own OBS files: their rows
@@ -337,11 +356,14 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    again, from `bin\` either, unless the merge is undone first: its retention would delete or move
    files that 0.1.x's library now points at, and a second merge-back is refused, so nothing it
    recorded would be carried.
-3. **Remove the coexistence guards.** `legacyIsCapturingDota` in `internal/core` (the Go app's OBS
-   refuses to start while 0.1.x and Dota run) and `LegacyExecutable` in `internal/appinfo`.
-   `tools/import-legacy` uses the second, and has done its job once step 2 has run.
-4. **Switch the identity** per the table.
-5. **Adopt the library in place.** With the data folder switched, the Go app opens the real
+3. **Remove the coexistence guards.** Not built yet. `legacyIsCapturingDota` in `internal/core`
+   (the Go app's OBS refuses to start while 0.1.x and Dota run) and `LegacyExecutable` in
+   `internal/appinfo`. `tools/import-legacy` uses the second, and has done its job once step 2 has
+   run.
+4. **Switch the identity** per the table. Not built yet. `appinfo.ReleaseRepo` switches with it,
+   to `dota-recorder`: after the hand-over this app reads its updates from the repository under
+   that name, the same one 0.1.x reads.
+5. **Adopt the library in place.** Not built yet. With the data folder switched, the Go app opens the real
    `%APPDATA%\dota-recorder` database and `settings.json` directly. That is what the schema and
    settings compatibility was kept for, and it needs no import: on a machine that ran the soak, step
    2 has already put the Go app's matches and clips in it. Things to handle on that first launch:
@@ -363,11 +385,12 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      refuses a settings file with a key it doesn't know and falls back to its defaults, a 50 GB cap
      among them;
    - `orphan-adoption-floors.json` sits in the data folder: keep it as it is, never clear it and
-     never fold it into `settings.json`. 0.1.x writes the same file once it has the adoption-floor
-     fix, so the final 0.1.x release in step 7 should carry that fix. Its boots then set the floors
-     before the hand-over, and the Go app can still adopt a leftover from a recording 0.1.x was
-     killed in. Without it the Go app's first launch sets every floor to now, and such a leftover
-     stays on disk, unlisted, while its recovered row has no video;
+     never fold it into `settings.json`. 0.1.x writes the same file from 0.1.21 on, the first
+     release with the adoption-floor fix. An install that has started on 0.1.21 or later has set
+     its floors before the hand-over, and the Go app can still adopt a leftover from a recording
+     0.1.x was killed in. An install handed over straight from an older version has no such file
+     (step 7): the Go app's first launch then sets every floor to now, and such a leftover stays
+     on disk, unlisted, while its recovered row has no video;
    - `orphan-adoption-release.json` may sit beside it: keep it too, and never clear it. A 0.1.x
      with the adoption floors writes it once it has released the unstarred recordings earlier
      versions adopted before any floor existed (rows only; the files stay where they are). The Go
@@ -379,8 +402,8 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      `"retry"` are decided again at each later start, by 0.1.x and, reading the same file, by the
      Go app, until none waits and the file is written again without the list. So it is a no-op
      wherever a 0.1.x with the fix has started
-     once: on every machine that ran the soak, since step 2 waits for that, and wherever the
-     release of step 7 started before the hand-over reached it. Where 0.1.x's release never ran,
+     once: on every machine that ran the soak, since step 2 waits for that, and wherever a 0.1.21
+     or later started before the hand-over reached it. Where 0.1.x's release never ran,
      or failed or found its floors unsaved, the Go app's first launch does it, before its sweeper
      or archiver can treat such a row, maybe the user's own OBS recording, as one of its own. The
      one exception: if that launch finds a recording that crashed with no file still in the
@@ -392,7 +415,7 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      the only whole original of an archived copy that is cut short or can't be read;
    - 0.1.x's journal may hold a recording that was live when it was last killed: crash recovery
      handles that already, and it is the same code path as any crash.
-6. **Take over the install.** The installer runs the 0.1.x uninstaller silently (its
+6. **Take over the install.** Not built yet. The installer runs the 0.1.x uninstaller silently (its
    `QuietUninstallString` from the registry), removes the extra `_go` GSI cfg from Dota's folder,
    removes 0.1.x's sign-in entry, and installs into the original location. Its folder check
    (`CheckInstallDir` in `build/windows/install-dir.nsh`, run before anything changes) must also
@@ -408,20 +431,46 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    prompt, and the rule it would have removed is the one this app wants, the same name and port
    once the identity is switched. Check what else it skips under `--updated`; as far as I know the
    shortcuts stay, and the installer has to remove those itself.
-7. **Point existing installs at the new releases.** Ship a final 0.1.x release whose update feed is
-   this repository: `publish.repo` in its `electron-builder.yml`, which becomes `app-update.yml` in
-   the install. From then on the electron-updater inside it reads this repository's latest release.
-   Build it from a 0.1.x tree that has raorbit/dota-recorder#111, the 2026-11 review fixes, so a
-   user who rolls back can read what this app wrote, and so it carries these two:
-   - **The adoption floors and the one-time release** (c030050, with its follow-ups 21fbf53,
-     ff372ef and b1d3e4b). Its first start on an install that never had them saves the floors and
-     releases the unstarred recordings earlier versions adopted before them, then writes
-     `orphan-adoption-release.json` (step 5). The Go app's first launch does the same release when
-     that file isn't there, so a final release without these, or one whose release failed, still
-     doesn't hand the Go app's sweeper rows that may be the user's own OBS files. But build it with
-     them: the floors it saves are what lets the Go app adopt what 0.1.x was killed in (step 5).
-   - **Settings that keep unknown keys** and drop a key that only differs from a declared one in
-     letter case (398b3e7), which the Go app reads the way 0.1.x does.
+7. **Hand over: publish the first release under the `dota-recorder` name.** No 0.1.x release is
+   part of this. Every 0.1.x install already asks `raorbit/dota-recorder` for its updates, and so
+   does this app once step 4 has set `appinfo.ReleaseRepo`. The hand-over is done to the two
+   repositories, in one sitting and in this order:
+
+   1. Check that this repository has no published release. It has none today. A draft doesn't
+      count: both updaters ignore drafts. Then push the version tag. The `package` workflow builds
+      the installer, `checksums.txt` and `latest.yml`, verifies them and attaches them to a draft
+      release. Leave the draft unpublished.
+   2. Rename the 0.1.x repository and archive it (step 9).
+   3. Make this repository public and rename it to `raorbit/dota-recorder`.
+   4. Publish the draft.
+
+   **Publishing is the point of no return.** From that moment every 0.1.x install that checks for
+   updates is offered the Go build, whoever it belongs to and whatever version it runs. Nobody is
+   asked and there is no staged rollout. A 0.1.20 or later with auto-update on, which is the
+   default, downloads it in the background and installs it by itself once the app has sat idle in
+   the tray. An older one, or one with auto-update off, shows "Restart to update": unattended
+   installs came with 0.1.20 (raorbit/dota-recorder#106). Deleting the release, or making it a
+   draft again, stops further installs and brings nobody back: a machine that has updated runs the
+   Go build, which looks to this repository for its next update too.
+
+   Until 4, nothing is offered to anyone, and 2 and 3 can be undone by renaming back. After 2,
+   GitHub sends requests for the old name on to the renamed repository, where the latest release
+   is the last 0.1.x, so every install is up to date. After 3 the name answers with this
+   repository, which has no published release: a 0.1.x update check then ends in an error ("No
+   published versions on GitHub", or it can't find the latest one) and changes nothing, and this
+   app takes the same answer for "no release yet". So keep the time between 3 and 4 short.
+
+   An install is offered the latest release whatever version it runs, so one still on a version
+   older than 0.1.21 goes straight to the Go build and never runs the fixes of
+   raorbit/dota-recorder#111. It has no `orphan-adoption-floors.json` and no
+   `orphan-adoption-release.json`, and step 5 says what the Go app's first launch does then. It
+   runs the one-time release itself, before its sweeper or archiver starts: the unstarred
+   recordings earlier versions adopted from the video folders leave the library, and their files
+   stay where they are. And it sets every adoption floor to now, so a leftover from a recording
+   that 0.1.x was killed in stays on disk, unlisted, while its recovered row has no video. That
+   install's 0.1.x also refuses a `settings.json` holding a key it doesn't know and falls back to
+   its defaults, a 50 GB cap among them. So a rollback, should one be needed, goes to 0.1.21 or
+   later, never to the version the install came from.
 
    What the hand-over takes, read from the source of electron-updater 6.8.9, the version 0.1.20's
    lockfile pins:
@@ -440,33 +489,54 @@ them is mechanical, and the tests name most of them, so a missed one fails.
      treats `--updated` as it treats `/UPDATE` (no firewall prompt) and starts the app for
      `--force-run` (`build/windows/update-args.nsh`).
 
-   The `latest.yml` and the installer's arguments are built, because they change nothing until a
-   0.1.x release points here. A `latest.yml` the tool wrote for the one installer built so far went
+   The `latest.yml` and the installer's arguments are built, because they change nothing until
+   this repository has the name 0.1.x reads. A `latest.yml` the tool wrote for the one installer built so far went
    through electron-updater's own parsing and file resolution and came out as the right download
    address with a matching hash and size, and the argument handling is tested by compiling it into
    a small NSIS program and running that with each command line. Neither has had the real thing: a
    0.1.x install updating itself from a published release. That is step 8.
-8. **Verify on a machine that has 0.1.20 installed with a real library**: it updates itself to the
-   Go build, the library is all there, the next match records, and the old install is gone. On a
-   machine that ran the soak, "all there" includes the soak: as many of the Go app's matches and
-   clips as step 2 counted, which play, seek to their markers and keep the stars set in the Go
-   window, besides 0.1.x's own. "Gone" includes the Go build of step 1: Installed apps and Startup
-   apps don't list "Dota 2 Recorder (Go)", and after signing out and back in, Task Manager shows one
-   `dotarec.exe` and, once Dota starts, one `obs64.exe`. And `%APPDATA%\dota-recorder` holds
-   `orphan-adoption-floors.json` and `orphan-adoption-release.json`, whichever app wrote them.
-9. **Retire.** Archive `dota-recorder` with a README pointer. Rename the repositories later if the
-   original name is wanted back; the updater's feed (`appinfo.ReleaseRepo`) follows the rename.
+8. **Rehearse, then verify.** Nothing before step 7 runs the real thing, a 0.1.x install updating
+   itself into the Go build, and step 7 can't be taken back. So rehearse it first, before any
+   release exists, on a second Windows user of a machine: its own `%APPDATA%`, registry and
+   install, away from anyone's library. Install the latest 0.1.x there, start it once, set it up
+   and record or import something, then quit it. Build this app's installer from the commit to be
+   released (`task fetch`, `task package`, `task release:checksums`), and serve `bin\` from a
+   local web server. Point that one install's updater at it: in its
+   `resources\app-update.yml`, replace the `provider`, `owner` and `repo` lines with
+   `provider: generic` and `url: http://127.0.0.1:<port>/`, which has electron-updater read
+   `latest.yml` and the installer from there instead of from GitHub. Start it and let it update,
+   once with "Restart to update" and once left idle in the tray. Nothing here has been tried: the
+   edit to `app-update.yml` is how electron-updater's generic provider is documented to work, not
+   something this project has done. The ports belong to the machine, not to the Windows user, so
+   no copy of either app may be running under the other user meanwhile. Everything below is the
+   pass mark for the rehearsal too.
+
+   Then, after step 7, **verify on a machine that has 0.1.x installed with a real library**: it
+   updates itself to the Go build, the library is all there, the next match records, and the old
+   install is gone. On a machine that ran the soak, "all there" includes the soak: as many of the
+   Go app's matches and clips as step 2 counted, which play, seek to their markers and keep the
+   stars set in the Go window, besides 0.1.x's own. "Gone" includes the Go build of step 1:
+   Installed apps and Startup apps don't list "Dota 2 Recorder (Go)", and after signing out and
+   back in, Task Manager shows one `dotarec.exe` and, once Dota starts, one `obs64.exe`. And
+   `%APPDATA%\dota-recorder` holds `orphan-adoption-floors.json` and
+   `orphan-adoption-release.json`, whichever app wrote them.
+9. **Retire the 0.1.x repository.** This is part 2 of step 7, not something for later: the name
+   has to be free before this repository can take it. Rename `raorbit/dota-recorder` (to
+   `dota-recorder-legacy`, say), add a README pointer to its new home, and archive it. Its
+   releases stay downloadable under the new name, which is where a rollback gets its installer
+   from. Nothing reads its release feed any more once this repository has the old name.
 
 ### Decisions still open
 
-- **Making the repository public.** It is private, and both updaters ask GitHub without signing
-  in. Check 4 can't pass until it is public, and step 7 would leave every 0.1.x install with an
-  update error. The 0.1.x repository this one was cloned from is already public, so what going
-  public adds is the Go code and these pull requests.
+- **Making the repository public.** Decided on 2026-11-30: at the hand-over, together with the
+  rename (step 7). Until then it stays private, and both updaters, which ask GitHub without
+  signing in, see nothing here. The 0.1.x repository this one was cloned from is already public,
+  so what going public adds is the Go code and these pull requests. Look through the history for
+  anything that shouldn't be public before that step, not after.
 - **Code signing.** The plan accepted the SmartScreen click-through for now and signing before a
   public launch. An unsigned Go exe is flagged more often than an unsigned Electron one, and the
-  hand-over in step 7 runs an unsigned installer through electron-updater. Worth deciding before
-  that step, not after.
+  hand-over in step 7 runs an unsigned installer through electron-updater, on every install and
+  not only this machine's. Worth deciding before that step, not after.
 - **Navigation lockdown.** 0.1.x denied popups and blocked the window from navigating away from
   its page. Wails v3.1.0 has no navigation veto. The page has a strict CSP and no external links,
   and Wails dispatches bound calls only from its own origin, but this has not been tested.
