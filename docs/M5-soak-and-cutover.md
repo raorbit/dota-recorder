@@ -84,7 +84,9 @@ is still empty. What it guarantees:
 - **The recordings stay 0.1.x's.** Their folders become read-only to the Go app: it plays them, and
   never deletes, moves or counts them against a budget. Deleting such a match or clip in the Go
   window is refused, and the window says why: the file and 0.1.x's entry would both outlive it, so
-  it would be back after cut-over. Delete it in 0.1.x, or in the Go app after cut-over.
+  it would be back after cut-over. Delete it in the Go app after cut-over, or in 0.1.x before: the
+  Go window then lists it without a playable video until cut-over, when 0.1.x's library is the one
+  the Go app opens.
 - **Each app keeps what is its own.** The OBS connection, the GSI token and every folder setting
   are not copied. The Go app keeps recording into `Videos\Dota2RecGo`.
 - **Settings keys and numbers are read as 0.1.x reads them.** A key counts only under its exact
