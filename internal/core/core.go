@@ -102,6 +102,7 @@ func Start(opts Options) (*Core, error) {
 		cancel()
 		return nil, fmt.Errorf("load the settings: %w", err)
 	}
+	adoptReadOnlyDirs(config, logger)
 	// OBS refuses a recording whose folder doesn't exist.
 	if err := os.MkdirAll(config.Get().VideoDir, 0o755); err != nil {
 		logger.Warn("core: could not create the video folder", "dir", config.Get().VideoDir, "err", err)
@@ -263,6 +264,23 @@ func Start(opts Options) (*Core, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// adoptReadOnlyDirs takes the read-only folders a soak import left in the settings back as the app's
+// own, before recovery, retention or the window read them (settings.AdoptReadOnlyDirs has the why).
+// A save that fails leaves them read-only for this run, which only keeps files from being deleted or
+// moved, and the next start tries again.
+func adoptReadOnlyDirs(config *settings.Store, logger *slog.Logger) {
+	if len(config.Get().ReadOnlyDirs) == 0 {
+		return
+	}
+	var adopted []string
+	err := config.Update(func(s *settings.Settings) { adopted = settings.AdoptReadOnlyDirs(s) })
+	if err != nil {
+		logger.Warn("core: could not take the read-only folders back as the app's own; they stay read-only for this run", "err", err)
+		return
+	}
+	logger.Info("core: the folders a soak import had made read-only are the app's own again", "folders", len(adopted))
 }
 
 // GSIHandler serves POST /gsi.
