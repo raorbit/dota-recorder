@@ -91,8 +91,10 @@ missing either shows every installed copy an update error, so `tools/release` ch
 anything is published.
 
 A release also carries a `latest.yml`. This app never reads it. It is what the electron-updater inside
-0.1.x reads, so that once a final 0.1.x release points its feed here, those installs update into this
-app ([docs/M5-soak-and-cutover.md](docs/M5-soak-and-cutover.md)). Until then nothing reads it.
+0.1.x reads. Every 0.1.x install looks for its updates in the repository named `raorbit/dota-recorder`,
+so once this repository has been given that name, the first release published here updates those
+installs into this app, by themselves, and that can't be taken back
+([docs/M5-soak-and-cutover.md](docs/M5-soak-and-cutover.md), step 7). Until then nothing reads it.
 
 1. Bump the version in `frontend/package.json`. The same version also sits in
    `frontend/package-lock.json` (twice) and `build/windows/info.json` (four times, the exe's file
