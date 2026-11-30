@@ -65,6 +65,10 @@ and the import goes through without `-replace`.
 The goal is a week of real matches on the Go app with 0.1.x still installed as the fallback, and
 the footprint table measured rather than estimated.
 
+Everything in this section, and in checks 1 and 2 above, is about the coexisting build: commit
+`fcaf846` or older, with a name, folders and ports of its own. A build from step 4 of the cut-over
+on has 0.1.x's identity and must not be run on a machine whose 0.1.x library matters (section 4).
+
 ### Bringing the library across
 
 ```
@@ -206,8 +210,12 @@ hand-over. The merge-back in step 2 runs only where someone runs it.
 | Installer name          | `Dota-2-Recorder-Go-Setup-X.Y.Z.exe`                             | any name: `latest.yml` carries it   | `installer.nsi`, `internal/update` (a test ties the two together)                                                  |
 | Window class            | `DotarecGoWindow`                                                | any                                 | `internal/shell`, `scripts/spike-gate.ps1`                                                                         |
 
-The ports, the data folder and the product name are constants read in a dozen places. Changing
-them is mechanical, and the tests name most of them, so a missed one fails.
+The ports, the data folder and the product name are constants read in a dozen places. Step 4 has
+changed them: the build carries the "At cut-over" column, and the "Now (coexisting)" column is what
+`fcaf846` and every build before it carries. `build/identity_test.go` spells out the cut-over
+values, derives the GUID from the appId the way electron-builder does, and holds every file in the
+"Where" column that can't import a constant to the constants, so one changed and another missed
+fails.
 
 ### Steps
 
@@ -242,11 +250,19 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 2. **Bring the soak back into 0.1.x's library**, on every machine that ran the soak. The cut-over
    build opens 0.1.x's library in place, so without this the matches the Go app recorded drop out
    of the app, and their files sit outside every folder it plays, deletes or budgets. Run it from
-   a checkout of `fcaf846`, the last commit before steps 3 and 4. The tool finds the Go app's
-   folder through `internal/appinfo`, which step 4 changes, so from step 4 on it can't do its
-   job from `main`. Step 3 alone leaves it working: the tool has to know 0.1.x's executable, to
-   refuse while it runs, and carries that name itself now that `internal/appinfo` doesn't. In
-   this order:
+   a checkout of `fcaf846`, the last commit before steps 3 and 4:
+
+   ```
+   git worktree add ..\dotarec-fcaf846 fcaf846
+   cd ..\dotarec-fcaf846
+   ```
+
+   The tool finds the Go app's folder through `internal/appinfo`, which since step 4 names 0.1.x's
+   own folder. Run from a later commit, every mode of the tool, the import, the merge-back and
+   its undo, stops before it reads or writes anything and prints these two lines. The same goes
+   for the Go app wherever this step says to start it from `bin\`: build it in that checkout
+   (`task fetch`, `task build`), because a `bin\dotarec.exe` built from a later commit opens
+   0.1.x's library, not the soak's. In this order:
 
    1. Update 0.1.x to 0.1.21 or later. 0.1.21 is the first release built with
       raorbit/dota-recorder#111 merged, the 2026-11 review fixes: the adoption floors, the
@@ -365,11 +381,24 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    in `internal/appinfo`, so nothing in the app looks for 0.1.x's process any more. A copy built
    from this step or later and started beside a running 0.1.x launches its OBS as soon as Dota is
    up, and its Game Capture hooks the same Dota as 0.1.x's, which can cost either recording its
-   picture. So beside 0.1.x, run such a build only with `--dry-run`. The coexisting copy to record
-   with until the hand-over is the one built from `fcaf846`.
-4. **Switch the identity** per the table. Not built yet. `appinfo.ReleaseRepo` switches with it,
-   to `dota-recorder`: after the hand-over this app reads its updates from the repository under
-   that name, the same one 0.1.x reads.
+   picture. The coexisting copy to record with until the hand-over is the one built from
+   `fcaf846`.
+4. **Switch the identity** per the table. Built. `appinfo.ReleaseRepo` switches with it, to
+   `dota-recorder`: after the hand-over this app reads its updates from the repository under that
+   name, the same one 0.1.x reads. Until the hand-over that name is still the 0.1.x repository,
+   whose releases are all older than this app, so an installed copy finds nothing newer there.
+
+   **From this step on, a build is the real app for whoever runs it.** Started from `bin\` or by
+   `task dev`, it opens `%APPDATA%\dota-recorder`: the signed-in user's 0.1.x library, settings
+   and recording folders, with its own retention, and its OBS copy is the folder 0.1.x's OBS runs
+   from. Nothing holds it back the way the separate identity did, and step 5, which makes that
+   first launch a proper adoption, is a separate change. So until the hand-over, run such a build
+   only as a Windows user with no 0.1.x library to lose, and never beside 0.1.x, dry run or not.
+   One thing does stop the worst case: the app now takes its two ports before it opens the
+   database, and a running 0.1.x holds both, so a launch beside it ends in a "port in use" dialog
+   with nothing read or written. With 0.1.x closed there is no such stop. The same goes for
+   `scripts/gsi-replay.mjs`, which posts to the port whichever app is listening on, and for an
+   installer built before step 6: it would install into 0.1.x's folder without removing 0.1.x.
 5. **Adopt the library in place.** Not built yet. With the data folder switched, the Go app opens the real
    `%APPDATA%\dota-recorder` database and `settings.json` directly. That is what the schema and
    settings compatibility was kept for, and it needs no import: on a machine that ran the soak, step

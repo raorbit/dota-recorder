@@ -6,9 +6,9 @@ checklist, and the original design document that explains each of them in depth 
 repo's history — `git show 8fab76a:ARCHITECTURE.md` (the last commit of the Java + Electron tree).
 
 ```
-                 Dota 2 ── GSI HTTP POST (token-authenticated) ──►  127.0.0.1:3323  /gsi
+                 Dota 2 ── GSI HTTP POST (token-authenticated) ──►  127.0.0.1:3223  /gsi
                                                                           │
-   React UI (WebView2) ── REST + WS, per-launch bearer token ──►  127.0.0.1:3324  bridge
+   React UI (WebView2) ── REST + WS, per-launch bearer token ──►  127.0.0.1:3224  bridge
         ▲ exists only while the window is open                            │
         │                                                                 ▼
         └───────────────────────── dotarec.exe ──────────────────────────────────────
@@ -16,7 +16,7 @@ repo's history — `git show 8fab76a:ARCHITECTURE.md` (the last commit of the Ja
                                       │ spawns + Job Object reaps        │ outbound
                                       ▼                                  ▼
                             obs64.exe (while Dota runs)          api.opendota.com (enrichment)
-                            ffmpeg.exe (clip bursts)             obs-websocket v5 on 127.0.0.1:4467
+                            ffmpeg.exe (clip bursts)             obs-websocket v5 on 127.0.0.1:4466
 ```
 
 ## One process instead of three runtimes
@@ -76,8 +76,8 @@ internal/core/      assembles the recorder and owns its lifetime
 internal/logging/   log/slog into one capped file
 internal/clock/     the monotonic and wall clocks, as a seam for tests
 internal/settings/  settings.json, same file and shape as 0.1.x
-internal/bridge/    REST + WS on 127.0.0.1:3324, token filter, origins, range streaming
-internal/gsi/       /gsi handler on 127.0.0.1:3323, token check, frame normalization
+internal/bridge/    REST + WS on 127.0.0.1:3224, token filter, origins, range streaming
+internal/gsi/       /gsi handler on 127.0.0.1:3223, token check, frame normalization
 internal/fsm/       match state machine, force-stop watchdog, journal, crash recovery
 internal/obs/       goobs wrapper, demand, healer, scene configurer, config writer, encoder probe
 internal/store/     SQLite open (writer + reader handles), migrations, repositories
@@ -106,7 +106,7 @@ no desktop dependency.
 | Window                 | Electron BrowserWindow                 | Wails v3 window over WebView2, created on demand, destroyed on close                                    |
 | Tray and toasts        | Electron Tray + Notification           | Wails v3 systray + notifications service                                                                |
 | Updater                | electron-updater                       | own: GitHub release JSON, SHA-256 from checksums.txt, silent NSIS install when idle                     |
-| Logging                | Logback + RotatingLog                  | `log/slog` + lumberjack, one capped file under `%APPDATA%\dota-recorder-go\log`                         |
+| Logging                | Logback + RotatingLog                  | `log/slog` + lumberjack, one capped file under `%APPDATA%\dota-recorder\log`                            |
 | Packaging              | electron-builder NSIS                  | `makensis` on `build/windows/installer.nsi`: OBS, ffmpeg, the firewall rule, a WebView2 bootstrapper    |
 
 ## The window's API
@@ -292,8 +292,9 @@ design defends; a hostile process running as the same user is explicitly out of 
 
 ## Coexistence with the installed 0.1.x
 
-Until cut-over the Go app has a separate identity so it can run beside an installed Dota 2
-Recorder without touching it:
+Up to commit `fcaf846` the Go app had a separate identity, the right-hand column, so it could
+run beside an installed Dota 2 Recorder without touching it. Step 4 of the cut-over gave it 0.1.x's
+own, the left-hand column, and since then the two can't run side by side:
 
 | Item            | 0.1.x                               | Go remake                              |
 | --------------- | ----------------------------------- | -------------------------------------- |
@@ -321,7 +322,8 @@ Two Game Capture hooks on one Dota conflict, so only one app may record a match.
 --dry-run` ingests GSI, runs the state machine and writes the journal without ever starting OBS, so
 it can watch matches 0.1.x is recording; each one ends as a row with no video. Up to `fcaf846` the
 app also held its OBS back, without the flag, while 0.1.x and Dota were both running. Step 3 of the
-cut-over removed that guard, so a later build run beside 0.1.x without the flag hooks the same Dota.
+cut-over removed that guard, and step 4 gave the app 0.1.x's ports and data folder, so a later build
+can't run beside 0.1.x at all, with the flag or without: it stops at start on a port 0.1.x holds.
 
 ## Parity checklist
 

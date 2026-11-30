@@ -31,7 +31,7 @@ starts at sign-in when asked, updates itself from GitHub releases, and ships in 
 carries OBS and ffmpeg. Every feature of 0.1.20 has a Go counterpart; what remains is M5, a week of
 real matches beside 0.1.x and the cut-over. None of M1 to M4 has recorded a real match yet, and the
 installer has not been run. `dotarec.exe --dry-run` watches matches without starting OBS, which is
-how the app runs beside an installed 0.1.x; a dry run never sweeps or archives.
+how a build up to `fcaf846` ran beside an installed 0.1.x; a dry run never sweeps or archives.
 
 ## Layout
 
@@ -40,8 +40,8 @@ cmd/dotarec/          main: wires core, tray and window (imports Wails)
 internal/shell/       tray, toasts, window lifecycle (imports Wails)
 internal/appinfo/     the app's identity: name, ports, data folders
 internal/logging/     log/slog into one capped file
-internal/bridge/      REST + WebSocket API on 127.0.0.1:3324, token filter, origin allow-list
-internal/gsi/         Game State Integration ingest on 127.0.0.1:3323
+internal/bridge/      REST + WebSocket API on 127.0.0.1:3224, token filter, origin allow-list
+internal/gsi/         Game State Integration ingest on 127.0.0.1:3223
 internal/fsm/         match state machine, force-stop watchdog, journal, crash recovery
 internal/obs/         goobs wrapper, demand, healer, scene configurer, config writer, encoder probe
 internal/store/       SQLite (writer + reader handles), migrations, repositories
@@ -86,7 +86,7 @@ worth doing after a Wails upgrade.
 ## Releasing
 
 The app updates itself from the latest published GitHub release, which must be tagged `vX.Y.Z` and
-carry `Dota-2-Recorder-Go-Setup-X.Y.Z.exe` and a `checksums.txt` holding its SHA-256. A release
+carry `Dota-2-Recorder-Setup-X.Y.Z.exe` and a `checksums.txt` holding its SHA-256. A release
 missing either shows every installed copy an update error, so `tools/release` checks them before
 anything is published.
 
@@ -109,12 +109,22 @@ Locally, `task fetch` then `task release` does the same build and checks, and pr
 create` command that publishes the result. `task release -- -latest X.Y.Z` also checks the version is
 newer than the latest published release.
 
-## Coexistence with the installed 0.1.x
+## Identity: this build is Dota 2 Recorder
 
-Until cut-over the Go app runs beside an installed Dota 2 Recorder without touching it: product
-name "Dota 2 Recorder (Go)", its own NSIS GUID and install dir, data in `%APPDATA%\dota-recorder-go`,
-its OBS copy in `%LOCALAPPDATA%\dota-recorder-go\obs`, GSI on port 3323, the UI bridge on 3324 and
-obs-websocket on 4467 (0.1.x uses 3223, 3224 and 4466). The two apps never open the same database.
+Since step 4 of the cut-over this build carries 0.1.x's own identity: product name "Dota 2
+Recorder", electron-builder's uninstall key and install folder, data in `%APPDATA%\dota-recorder`,
+its OBS copy in `%LOCALAPPDATA%\dota-recorder\obs`, GSI on port 3223, the UI bridge on 3224 and
+obs-websocket on 4466. An install of 0.1.x that updates into it keeps everything where it is.
+
+**So it can't run beside 0.1.x, and a copy started from `bin\` opens the real library** of whoever
+is signed in: their database, their settings, their recordings' folders. Until the hand-over, run
+a build from this commit or later only as a Windows user that has no 0.1.x library to lose. The
+app takes its two ports before it opens the database, so a launch while 0.1.x is running stops with
+a "port in use" dialog and changes nothing; with 0.1.x closed, nothing stops it.
+
+The build that could run beside 0.1.x, under a name, folders and ports of its own ("Dota 2
+Recorder (Go)", `%APPDATA%\dota-recorder-go`, 3323, 3324 and 4467), is commit `fcaf846`.
+[docs/M5-soak-and-cutover.md](docs/M5-soak-and-cutover.md) has the table of both identities.
 
 ## License
 
