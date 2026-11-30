@@ -464,22 +464,89 @@ fails.
      the only whole original of an archived copy that is cut short or can't be read;
    - 0.1.x's journal may hold a recording that was live when it was last killed: crash recovery
      handles that already, and it is the same code path as any crash.
-6. **Take over the install.** Not built yet. The installer runs the 0.1.x uninstaller silently (its
-   `QuietUninstallString` from the registry), removes the extra `_go` GSI cfg from Dota's folder,
-   removes 0.1.x's sign-in entry, and installs into the original location. Its folder check
-   (`CheckInstallDir` in `build/windows/install-dir.nsh`, run before anything changes) must also
-   accept 0.1.x's install folder, which the user may have chosen and which holds
-   `Dota 2 Recorder.exe`, not `dotarec.exe`: 0.1.x records it as `InstallLocation` under
-   `HKCU\Software\<its GUID>`, not in its uninstall key, where the check and `InstallDirRegKey`
-   look today. Electron's login item
-   and this app's `Run` value have different names; remove the old one. Two things about the
-   order. electron-updater starts the installer first and quits 0.1.x after, so wait for
-   `Dota 2 Recorder.exe` to go before running its uninstaller, the way `StopRunningApp` waits for
-   this app's exe. And pass that uninstaller `--updated` with `/S`: its firewall hook
-   (`build-resources/installer.nsh` in the 0.1.x repository) is skipped then, so there is no UAC
-   prompt, and the rule it would have removed is the one this app wants, the same name and port
-   once the identity is switched. Check what else it skips under `--updated`; as far as I know the
-   shortcuts stay, and the installer has to remove those itself.
+6. **Take over the install.** Built, and tested on installs the tests make up: the installer's
+   own macros are compiled into small NSIS programs and run against a folder, registry keys, a
+   Desktop, a Start menu and an uninstaller that are all the test's. The installer script itself
+   is compiled by a test and has never been run, and no real 0.1.x has been taken over. That is
+   step 8.
+
+   What the installer does with an installed 0.1.x, in order (`build/windows/legacy-install.nsh`
+   says where each fact was read):
+   - **It finds where 0.1.x is, before any page.** 0.1.x records its folder as `InstallLocation`
+     under `HKCU\Software\<its GUID>`, a key of its own; the uninstall key, which is the one this
+     installer writes too, holds no `InstallLocation` for it. An update passes no `/D=`, so
+     without this it would land in the default folder even where the user had put 0.1.x
+     somewhere else. `CheckInstallDir` (`build/windows/install-dir.nsh`) accepts the folder that
+     key names, though it holds `Dota 2 Recorder.exe` and no `dotarec.exe`, and still turns away
+     a folder holding a 0.1.x that no key names.
+   - **It waits for `Dota 2 Recorder.exe` to go.** electron-updater starts the installer first and
+     quits 0.1.x after, so a silent run gives it ten seconds to quit by itself. One that is still
+     there is asked to close, given fifteen more, and ended. With the pages showing, the user is
+     asked first.
+   - **It runs 0.1.x's uninstaller**, copied out of the folder first, as `/S /KEEP_APP_DATA
+     /currentuser --updated _?=<folder>`. That is what electron-builder's own installers pass the
+     old version's uninstaller on every update, less `--keep-shortcuts`. A file in use makes that
+     uninstaller put everything back and exit with 2, so it is tried five times, a second apart.
+   - **If 0.1.x can't be removed, nothing is changed.** The install stops with exit code 3. When
+     the updater asked for the app to be started afterwards (`--force-run`), it starts 0.1.x again,
+     so nobody is left without a recorder, and 0.1.x's updater offers this version again later.
+   - **It removes 0.1.x's sign-in entry**, which that uninstaller leaves: `dev.dotarec.recorder`,
+     and `electron.app.Dota 2 Recorder` from versions before 0.1.20, under `Run` and under
+     `Explorer\StartupApproved\Run`. This app's own entry has another name, and the app writes
+     it from the preference it took over (step 5).
+   - **It removes the coexisting build's cfg**, `gamestate_integration_dotarec_go.cfg`, from
+     Dota's folder: under Steam's folder, from the registry, and under every library Steam's
+     `libraryfolders.vdf` names. It doesn't read Dota's manifest for a folder name other than
+     `dota 2 beta`, and it reads the library list as ANSI, so on a path with letters outside the
+     system code page the file stays. That costs nothing but Dota posting to a port nothing
+     listens on.
+   - **It installs**, and puts a Desktop shortcut back if 0.1.x had one.
+
+   What reading 0.1.x's installer changed. Every 0.1.x release was built with electron-builder
+   26.15.3, and this is from its NSIS templates and from 0.1.x's own hook,
+   `build-resources/installer.nsh`:
+   - **`--updated` does not keep the shortcuts.** This runbook said "as far as I know the shortcuts
+     stay, and the installer has to remove those itself". They stay only with `--keep-shortcuts`, a
+     flag of its own. With `--updated` alone the uninstaller removes the Desktop and Start-menu
+     shortcuts. So there is nothing left to remove, and the problem is the other way round:
+     someone's Desktop shortcut would vanish in the hand-over. That is why the installer puts one
+     back. A taskbar pin someone made for 0.1.x is not put back, and what is left of it after the
+     hand-over has not been looked at.
+   - **`QuietUninstallString` is not the thing to run.** It is `"...\Uninstall Dota 2 Recorder.exe"
+     /currentuser /S`: no `--updated`, so it would run 0.1.x's firewall hook and raise a UAC
+     prompt in a silent update. And an NSIS uninstaller started in place copies itself to a
+     temporary folder and returns at once, so the installer would go on before anything was
+     removed. Hence the copy and `_?=`.
+   - **What `--updated` does skip** is 0.1.x's firewall hook, and only that: `customUnInstall` in
+     `build-resources/installer.nsh` is wrapped in `${ifNot} ${isUpdated}`. The rule stays, and it
+     is the rule this app wants, same name and same port. The data folders stay too, but not
+     because of `--updated`: 0.1.x never set electron-builder's `deleteAppDataOnUninstall`.
+   - **The uninstaller removes the whole install folder and both registry keys**, the uninstall
+     key and `HKCU\Software\<its GUID>`. So it has to run before any of this app's files go in,
+     and the folder has to be read from that key first.
+   - **The uninstaller ends 0.1.x itself**, a second after it starts, and not gently: under
+     `--updated` it runs PowerShell's `Stop-Process` on every process whose image is under the
+     install folder. Waiting for `Dota 2 Recorder.exe` first is what lets a 0.1.x that is quitting
+     finish. 0.1.x has stopped its core and its OBS before it starts the installer
+     (`installUpdateNow` in `app/electron/main.ts`), so what is left to quit is Electron.
+   - **Windows won't start a program named like an installer from a process that isn't elevated**,
+     unless the program carries a manifest saying it needs no elevation. The real uninstaller
+     carries one. The copy is still given a name with no "install" in it, because the stand-in
+     the tests run carries none, and that is how this was found.
+   - **0.1.x's installer offered "anyone who uses this computer" as well as "only for me".** With
+     `oneClick: false` and `perMachine: false`, electron-builder shows that choice. An install for
+     everyone has its files under `Program Files` and its keys under `HKLM`. This installer runs
+     without administrator rights, as 0.1.x's updater starts it, and does not see such an
+     install: it installs this app for the user beside it and removes the user's sign-in entry
+     for 0.1.x, and 0.1.x stays in Installed apps, with its Start-menu shortcut, until someone
+     removes it. Started from that shortcut while this app runs, it would fail on the ports;
+     started alone, it would run on the same library and offer the update again. Whether any such
+     install exists is not known. The one on this machine is per-user. Taking one over needs an
+     elevated step, which is not built.
+   - **electron-updater's download folder stays behind**: `%LOCALAPPDATA%\@dota-recorderapp-updater`
+     (`updaterCacheDirName` in `app-update.yml`), holding the installer it downloaded for the
+     hand-over, about 170 MB. Nothing removes it. The installer can't delete the file it is
+     running from, and this app doesn't know the folder.
 7. **Hand over: publish the first release under the `dota-recorder` name.** No 0.1.x release is
    part of this. Every 0.1.x install already asks `raorbit/dota-recorder` for its updates, and so
    does this app once step 4 has set `appinfo.ReleaseRepo`. The hand-over is done to the two
