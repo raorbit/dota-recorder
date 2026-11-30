@@ -18,8 +18,8 @@ import (
 // The messages follow "The recording was not deleted: " or "3 of 5 clips were not deleted: " in the
 // window's banner, so they read for one and for many.
 const (
-	importedMatchMessage = "recordings imported from another app's library are only played here, never changed. Delete them in that app."
-	importedClipMessage  = "clips imported from another app's library are only played here, never changed. Delete them in that app."
+	importedMatchMessage = "recordings imported from another app's library can't be deleted here until this app takes that library over. Until then, delete them in that app."
+	importedClipMessage  = "clips imported from another app's library can't be deleted here until this app takes that library over. Until then, delete them in that app."
 )
 
 // storedRow is what the rule needs of a recording or a clip.
