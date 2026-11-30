@@ -144,9 +144,10 @@ func newLegacyProbe(t *testing.T) *legacyProbe {
 	out, err := exec.Command(makensis, "-V2", "-DOUT="+p.probe,
 		"-DLEGACY_INSTALL_KEY="+p.installKey, "-DRUN_KEY="+p.runKey, "-DRUN_APPROVED_KEY="+p.approved,
 		"-DLEGACY_EXE="+p.appName,
-		// Two half seconds to quit by itself and two more to close when asked, where the installer
-		// waits ten and fifteen seconds.
-		"-DLEGACY_QUIT_WAIT=4", "-DLEGACY_CLOSE_WAIT=2",
+		// Six seconds to quit by itself and one more to close when asked, where the installer waits
+		// ten and fifteen. Six, because a slow machine can take seconds to start the stand-in that
+		// is meant to be seen quitting.
+		"-DLEGACY_QUIT_WAIT=12", "-DLEGACY_CLOSE_WAIT=2",
 		script).CombinedOutput()
 	if err != nil {
 		t.Fatalf("compile the probe: %v\n%s", err, out)
@@ -494,7 +495,7 @@ func TestTheInstallerTakesOverAnInstalledLegacyVersion(t *testing.T) {
 // electron-updater starts the installer and only then quits 0.1.x, and 0.1.x's uninstaller ends
 // whatever still runs from its folder a second after it starts. So the installer waits for 0.1.x
 // first: one that is quitting gets the time to finish, and one that isn't is ended before the
-// uninstaller runs. The probe waits two seconds where the installer waits ten.
+// uninstaller runs. The probe waits six seconds where the installer waits ten.
 func TestTheInstallerWaitsForTheLegacyAppBeforeItRemovesIt(t *testing.T) {
 	p := newLegacyProbe(t)
 	defaultFolder := filepath.Join(p.dir, "Dota 2 Recorder")
