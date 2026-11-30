@@ -35,10 +35,23 @@
 ; uninstaller carries one, the stand-in the tests run doesn't, and a name that works for both costs
 ; nothing.
 ;
-; Only a per-user install is taken over. 0.1.x's installer also offered "anyone who uses this
-; computer", which puts the files under Program Files and the keys under HKLM. This installer runs
-; without administrator rights and can't remove such an install: FindLegacyInstall doesn't see it,
-; and this app is installed for the user beside it.
+; An install for everyone. 0.1.x's installer also offered "anyone who uses this computer", which
+; puts the files under Program Files, the keys under HKLM (in the 64-bit view) and the shortcuts
+; where every account sees them. This installer runs without administrator rights, as 0.1.x's
+; updater starts it, and this app is always installed for one user. So such an install is removed
+; through one request for administrator rights, and this app then goes into the user's own folder:
+;   - the uninstaller is started where it is, with the "runas" verb, which shows the UAC prompt even
+;     in a silent run. 0.1.x's own updates of such an install asked the same way. It is not copied
+;     out first: the copy would sit in a folder the user can write to, and whatever was there when
+;     the prompt was answered would run with administrator rights. Started in place and without
+;     _?=, it copies itself out, runs the copy and returns at once, so the wait is for the key under
+;     HKLM to go, which is the last thing the uninstaller does;
+;   - only an install in the folder 0.1.x's installer chose for it, "Dota 2 Recorder" under Program
+;     Files, is removed this way. Only an administrator can have put the uninstaller there. One the
+;     user moved somewhere else is left installed, and this app is installed beside it;
+;   - a request that is turned down, or that nobody answers, leaves 0.1.x whole, like a file in use.
+; The other accounts on the computer lose the app with it. Their recordings, libraries and settings
+; are theirs and stay, and each can install this app for themselves.
 ;
 ; This lives apart from installer.nsi so that legacy_windows_test.go can compile it into a probe and
 ; run it against folders, registry keys and an uninstaller of the test's own. That is also why it
@@ -57,6 +70,13 @@
 ;   RUN_APPROVED_KEY      Task Manager's switch for each of them, in HKCU
 ;   LEGACY_RUN_VALUE      the name of 0.1.x's sign-in entry
 ;   LEGACY_RUN_VALUE_OLD  the name it had in older versions
+; and, for an install made for everyone:
+;   LEGACY_MACHINE_ROOT         the registry root its key is under: HKLM
+;   LEGACY_MACHINE_INSTALL_KEY  the key under it that holds InstallLocation
+;   LEGACY_MACHINE_DIR          the one folder such an install is removed from
+;   LEGACY_MACHINE_DESKTOP_DIR  where its Desktop shortcut is, read with every account's folders
+;                               in effect
+;   LEGACY_ELEVATE_VERB         the verb its uninstaller is started with: runas
 !macro RequireLegacyDefine NAME
   !ifndef ${NAME}
     !error "define ${NAME} before including legacy-install.nsh (installer.nsi has the real value; a probe passes one of the test's own)"
@@ -72,13 +92,24 @@
 !insertmacro RequireLegacyDefine RUN_APPROVED_KEY
 !insertmacro RequireLegacyDefine LEGACY_RUN_VALUE
 !insertmacro RequireLegacyDefine LEGACY_RUN_VALUE_OLD
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_ROOT
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_INSTALL_KEY
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_DIR
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_DESKTOP_DIR
+!insertmacro RequireLegacyDefine LEGACY_ELEVATE_VERB
 
 ; How long 0.1.x gets to quit by itself, and then to close when asked, in half seconds.
 !define /ifndef LEGACY_QUIT_WAIT 20
 !define /ifndef LEGACY_CLOSE_WAIT 30
+; How long the uninstaller of an install made for everyone gets, once started, in half seconds. It
+; moves a few hundred MB of files out of Program Files and checks for running processes first.
+!define /ifndef LEGACY_MACHINE_WAIT 240
 
 ; The folder 0.1.x is installed in for this user, or blank.
 Var LegacyDir
+; The folder a 0.1.x made for everyone is installed in, or blank: when there is none, and when it
+; is anywhere but LEGACY_MACHINE_DIR.
+Var LegacyMachineDir
 ; 1 when 0.1.x had a shortcut on the Desktop, which its uninstaller removes.
 Var LegacyHadDesktopLink
 ; 0 when 0.1.x is gone or was never there. Anything else: its uninstaller could not remove it, and
@@ -92,6 +123,23 @@ Var LegacyUninstallCode
   StrCpy $R6 $LegacyDir 1 -1
   ${If} $R6 == "\"
     StrCpy $LegacyDir $LegacyDir -1
+  ${EndIf}
+  ClearErrors
+!macroend
+
+; Sets $LegacyMachineDir. electron-builder writes its keys in the 64-bit view of the registry, and
+; this installer reads the 32-bit one everywhere else. Uses $R6.
+!macro FindLegacyMachineInstall
+  SetRegView 64
+  ReadRegStr $LegacyMachineDir ${LEGACY_MACHINE_ROOT} "${LEGACY_MACHINE_INSTALL_KEY}" "InstallLocation"
+  SetRegView 32
+  StrCpy $R6 $LegacyMachineDir 1 -1
+  ${If} $R6 == "\"
+    StrCpy $LegacyMachineDir $LegacyMachineDir -1
+  ${EndIf}
+  ; != ignores letter case.
+  ${If} $LegacyMachineDir != "${LEGACY_MACHINE_DIR}"
+    StrCpy $LegacyMachineDir ""
   ${EndIf}
   ClearErrors
 !macroend
@@ -199,6 +247,42 @@ Var LegacyUninstallCode
   ${EndIf}
 !macroend
 
+; Removes the 0.1.x made for everyone in $LegacyMachineDir, through one request for administrator
+; rights, and waits until it is gone. Sets $LegacyUninstallCode to -2 when its uninstaller could not
+; be started, which is also what a request that was turned down looks like, and to -3 when the
+; install is still there after LEGACY_MACHINE_WAIT. Leaves it as it was otherwise. Uses $R4 to $R6.
+!macro UninstallLegacyMachineApp
+  ${If} $LegacyMachineDir != ""
+    ; Its shortcuts are where every account sees them.
+    SetShellVarContext all
+    StrCpy $R5 "${LEGACY_MACHINE_DESKTOP_DIR}"
+    SetShellVarContext current
+    ${If} ${FileExists} "$R5\${LEGACY_SHORTCUT}.lnk"
+      StrCpy $LegacyHadDesktopLink 1
+    ${EndIf}
+    DetailPrint "Removing the ${LEGACY_SHORTCUT} installed for everyone (asks for administrator rights)..."
+    ClearErrors
+    ExecShellWait "${LEGACY_ELEVATE_VERB}" "${LEGACY_MACHINE_DIR}\${LEGACY_UNINSTALLER}" "/S /KEEP_APP_DATA /allusers --updated" SW_HIDE
+    ${If} ${Errors}
+      StrCpy $LegacyUninstallCode -2
+    ${Else}
+      StrCpy $R4 0
+      ${Do}
+        !insertmacro FindLegacyMachineInstall
+        ${If} $LegacyMachineDir == ""
+          ${ExitDo}
+        ${EndIf}
+        Sleep 500
+        IntOp $R4 $R4 + 1
+      ${LoopUntil} $R4 >= ${LEGACY_MACHINE_WAIT}
+      ${If} $LegacyMachineDir != ""
+        StrCpy $LegacyUninstallCode -3
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+  ${EndIf}
+!macroend
+
 ; Removes 0.1.x's sign-in entry, under both names it has had. 0.1.x's uninstaller leaves it, and it
 ; starts an exe that is gone. This app's own entry has another name (the product name) and is written
 ; by the app, from the preference it took over from 0.1.x.
@@ -215,10 +299,15 @@ Var LegacyUninstallCode
 ; sign-in entry included, so the caller stops without having changed anything.
 !macro TakeOverLegacyInstall
   !insertmacro FindLegacyInstall
+  !insertmacro FindLegacyMachineInstall
   ${If} $LegacyDir != ""
+  ${OrIf} $LegacyMachineDir != ""
     !insertmacro StopLegacyApp
   ${EndIf}
   !insertmacro UninstallLegacyApp
+  ${If} $LegacyUninstallCode == 0
+    !insertmacro UninstallLegacyMachineApp
+  ${EndIf}
   ${If} $LegacyUninstallCode == 0
     !insertmacro RemoveLegacySignIn
   ${EndIf}

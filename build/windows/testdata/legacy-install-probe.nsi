@@ -24,8 +24,21 @@ Unicode true
 !ifndef LEGACY_EXE
   !error "pass -DLEGACY_EXE=<the image name of the test's stand-in>"
 !endif
+!ifndef LEGACY_MACHINE_INSTALL_KEY
+  !error "pass -DLEGACY_MACHINE_INSTALL_KEY=<a test key under HKCU>"
+!endif
 !define DEFAULT_INSTALL_DIR "$EXEDIR\Dota 2 Recorder"
-!define LEGACY_UNINSTALLER "Uninstall Dota 2 Recorder.exe"
+; Not the real name, "Uninstall Dota 2 Recorder.exe". The stand-in is started where it is for an
+; install made for everyone, and Windows asks for administrator rights before it starts a program
+; with "install" in its name that carries no manifest, on the screen of whoever runs the tests.
+!define LEGACY_UNINSTALLER "Remove Dota 2 Recorder.exe"
+; An install made for everyone, as far as a test can have one: its key under HKCU, where a test can
+; write, its folder and the shared Desktop beside the probe, and its uninstaller started with "open",
+; so that nothing here ever asks for administrator rights.
+!define LEGACY_MACHINE_ROOT HKCU
+!define LEGACY_MACHINE_DIR "$EXEDIR\Program Files\Dota 2 Recorder"
+!define LEGACY_MACHINE_DESKTOP_DIR "$EXEDIR\public desktop"
+!define LEGACY_ELEVATE_VERB "open"
 !define LEGACY_SHORTCUT "Dota 2 Recorder"
 !define LEGACY_DESKTOP_DIR "$EXEDIR\desktop"
 !define LEGACY_STARTMENU_DIR "$EXEDIR\start menu"
@@ -43,7 +56,7 @@ Function .onInit
   !insertmacro InstallWhereLegacyIs
   !insertmacro TakeOverLegacyInstall
   FileOpen $9 "$EXEDIR\result.txt" w
-  FileWrite $9 "dir=$INSTDIR|legacy=$LegacyDir|code=$LegacyUninstallCode|desktop=$LegacyHadDesktopLink"
+  FileWrite $9 "dir=$INSTDIR|legacy=$LegacyDir|machine=$LegacyMachineDir|code=$LegacyUninstallCode|desktop=$LegacyHadDesktopLink"
   FileClose $9
   SetErrorLevel 0
   Quit

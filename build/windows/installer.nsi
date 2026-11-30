@@ -46,6 +46,15 @@ SetCompressor /SOLID lzma
 ; appId since 0.1.20, and Electron's default before that.
 !define LEGACY_RUN_VALUE "dev.dotarec.recorder"
 !define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"
+; A 0.1.x installed for everyone who uses the computer: its key is under HKLM, its files where
+; electron-builder puts such an install by default, and its Desktop shortcut on the Desktop every
+; account shares ($DESKTOP is read with those folders in effect). Its uninstaller needs administrator
+; rights, and "runas" is the verb that asks for them.
+!define LEGACY_MACHINE_ROOT HKLM
+!define LEGACY_MACHINE_INSTALL_KEY "Software\${PRODUCT_GUID}"
+!define LEGACY_MACHINE_DIR "$PROGRAMFILES64\Dota 2 Recorder"
+!define LEGACY_MACHINE_DESKTOP_DIR "$DESKTOP"
+!define LEGACY_ELEVATE_VERB "runas"
 ; Where Steam records its folder: SteamPath for the user, and InstallPath for the machine (NSIS reads
 ; the 32-bit view of HKLM, which is where Steam's installer writes it).
 !define STEAM_USER_KEY "Software\Valve\Steam"
@@ -107,7 +116,7 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 !insertmacro MUI_LANGUAGE "English"
 
 !define INSTALL_DIR_TAKEN "$INSTDIR already holds other files.$\n$\nChoose an empty folder, or the one ${PRODUCT_NAME} is installed in. Installing replaces the obs folder in it, and uninstalling removes the obs and ffmpeg folders."
-!define LEGACY_STILL_INSTALLED "The installed ${PRODUCT_NAME} could not be removed, so nothing was changed. A file in $LegacyDir may be in use.$\n$\nClose anything that has that folder open and run this installer again."
+!define LEGACY_STILL_INSTALLED "The installed ${PRODUCT_NAME} could not be removed, so the install has stopped. A file of it may be in use, or the request for administrator rights was turned down.$\n$\nClose anything that has its folder open and run this installer again."
 
 ; Before any page: an update of an installed 0.1.x goes where 0.1.x is, and the directory page starts
 ; from that folder.
@@ -224,12 +233,16 @@ Section "Install"
   ; install stops here, with exit code 3 and nothing changed. A silent run is 0.1.x's updater, and
   ; 0.1.x has quit for it. When that updater asked for the app to be started afterwards, the app there
   ; is to start is 0.1.x, so nobody is left without a recorder; its updater offers this version again.
+  ; One installed for everyone is started from its own folder, which is never the one installed into.
   !insertmacro TakeOverLegacyInstall
   ${If} $LegacyUninstallCode != 0
     MessageBox MB_OK|MB_ICONSTOP "${LEGACY_STILL_INSTALLED}" /SD IDOK
     ${If} $StartAppAfter == 1
-    ${AndIf} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
-      Exec '"$INSTDIR\${LEGACY_EXE}"'
+      ${If} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
+        Exec '"$INSTDIR\${LEGACY_EXE}"'
+      ${ElseIf} ${FileExists} "${LEGACY_MACHINE_DIR}\${LEGACY_EXE}"
+        Exec '"${LEGACY_MACHINE_DIR}\${LEGACY_EXE}"'
+      ${EndIf}
     ${EndIf}
     SetErrorLevel 3
     Abort "The installed ${PRODUCT_NAME} could not be removed (its uninstaller exited with $LegacyUninstallCode)."

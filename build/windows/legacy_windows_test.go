@@ -39,6 +39,10 @@ const (
 	legacyUninstallerKeyEnv = "DOTAREC_LEGACY_UNINSTALLER_KEY"
 	// legacyUninstallerLinksEnv lists the shortcuts a successful run deletes, with ; between them.
 	legacyUninstallerLinksEnv = "DOTAREC_LEGACY_UNINSTALLER_LINKS"
+	// legacyUninstallerMachineKeyEnv and legacyUninstallerMachineLinksEnv are the same two for a run
+	// with /allusers, the uninstaller of an install made for everyone.
+	legacyUninstallerMachineKeyEnv   = "DOTAREC_LEGACY_UNINSTALLER_MACHINE_KEY"
+	legacyUninstallerMachineLinksEnv = "DOTAREC_LEGACY_UNINSTALLER_MACHINE_LINKS"
 	// legacyAppExitsAfterEnv makes the stand-in for the 0.1.x app quit by itself after that long.
 	legacyAppExitsAfterEnv = "DOTAREC_LEGACY_APP_EXITS_AFTER"
 )
@@ -56,6 +60,9 @@ func TestMain(m *testing.M) {
 // standInForTheLegacyUninstaller does what electron-builder's uninstaller does with `--updated /S
 // _?=<folder>`, as far as the installer can tell: it removes the folder, its shortcuts and its key
 // and exits with 0, or leaves everything and exits with 2 when a file is in use.
+//
+// Started without _?=, it does what every NSIS uninstaller does: it copies itself out of its folder,
+// starts the copy with _?= naming that folder, and returns at once, long before the copy is done.
 func standInForTheLegacyUninstaller(log string) int {
 	line := windows.UTF16PtrToString(windows.GetCommandLine())
 	// Past the quoted path of this exe.
@@ -72,24 +79,57 @@ func standInForTheLegacyUninstaller(log string) int {
 	if strings.Count(string(previous), "\n") < fails {
 		return 2
 	}
+	root := os.Getenv(legacyUninstallerRootEnv)
 	_, folder, found := strings.Cut(line, "_?=")
-	if !found || folder == "" {
+	if !found {
+		self, err := os.Executable()
+		if err != nil || root == "" {
+			return 94
+		}
+		body, err := os.ReadFile(self)
+		if err != nil {
+			return 95
+		}
+		// NSIS names its copy Un_A.exe, in a folder of its own under the temp folder.
+		copied := filepath.Join(root, "nsu.tmp", "Un_A.exe")
+		if err := os.MkdirAll(filepath.Dir(copied), 0o755); err != nil {
+			return 96
+		}
+		if err := os.WriteFile(copied, body, 0o755); err != nil {
+			return 96
+		}
+		cmd := exec.Command(copied)
+		cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: `"` + copied + `" ` + line + " _?=" + filepath.Dir(self)}
+		if err := cmd.Start(); err != nil {
+			return 97
+		}
+		return 0
+	}
+	if folder == "" {
 		return 91
 	}
 	// Only ever a folder of the test's own, whatever the command line says.
-	root := os.Getenv(legacyUninstallerRootEnv)
 	if root == "" || !strings.HasPrefix(strings.ToLower(filepath.Clean(folder)), strings.ToLower(filepath.Clean(root))+`\`) {
 		return 93
+	}
+	// The real one takes a moment over a few hundred MB, and the installer has to wait for it.
+	if strings.Contains(line, "/allusers") {
+		time.Sleep(700 * time.Millisecond)
 	}
 	if err := os.RemoveAll(folder); err != nil {
 		return 92
 	}
-	for _, link := range strings.Split(os.Getenv(legacyUninstallerLinksEnv), ";") {
+	keyEnv, linksEnv := legacyUninstallerKeyEnv, legacyUninstallerLinksEnv
+	if strings.Contains(line, "/allusers") {
+		keyEnv, linksEnv = legacyUninstallerMachineKeyEnv, legacyUninstallerMachineLinksEnv
+	}
+	for _, link := range strings.Split(os.Getenv(linksEnv), ";") {
 		if link != "" {
 			_ = os.Remove(link)
 		}
 	}
-	if key := os.Getenv(legacyUninstallerKeyEnv); strings.HasPrefix(key, probeKeyRoot) {
+	// The key goes last, as in the real one: the installer takes that for "done".
+	if key := os.Getenv(keyEnv); strings.HasPrefix(key, probeKeyRoot) {
 		_ = registry.DeleteKey(registry.CURRENT_USER, key)
 	}
 	return 0
@@ -114,6 +154,7 @@ type legacyProbe struct {
 	dir        string // holds the probe, its result, the default install folder, the Desktop and the Start menu
 	probe      string
 	installKey string
+	machineKey string // stands in for the key under HKLM of an install made for everyone
 	runKey     string
 	approved   string
 	appName    string // the image name the probe takes for 0.1.x's
@@ -130,12 +171,13 @@ func newLegacyProbe(t *testing.T) *legacyProbe {
 		dir:        dir,
 		probe:      filepath.Join(dir, "probe.exe"),
 		installKey: root + `\install`,
+		machineKey: root + `\machine`,
 		runKey:     root + `\run`,
 		approved:   root + `\approved`,
 		appName:    "dotarec legacy stand in.exe",
 		log:        filepath.Join(dir, "uninstaller.log"),
 	}
-	for _, key := range []string{p.installKey, p.runKey, p.approved} {
+	for _, key := range []string{p.installKey, p.machineKey, p.runKey, p.approved} {
 		if !strings.HasPrefix(key, probeKeyRoot) {
 			t.Fatalf("%s is not one of the test's own keys", key)
 		}
@@ -144,6 +186,9 @@ func newLegacyProbe(t *testing.T) *legacyProbe {
 	out, err := exec.Command(makensis, "-V2", "-DOUT="+p.probe,
 		"-DLEGACY_INSTALL_KEY="+p.installKey, "-DRUN_KEY="+p.runKey, "-DRUN_APPROVED_KEY="+p.approved,
 		"-DLEGACY_EXE="+p.appName,
+		// Five seconds for the uninstaller of an install made for everyone, where the installer
+		// waits two minutes.
+		"-DLEGACY_MACHINE_INSTALL_KEY="+p.machineKey, "-DLEGACY_MACHINE_WAIT=10",
 		// Six seconds to quit by itself and one more to close when asked, where the installer waits
 		// ten and fifteen. Six, because a slow machine can take seconds to start the stand-in that
 		// is meant to be seen quitting.
@@ -157,7 +202,7 @@ func newLegacyProbe(t *testing.T) *legacyProbe {
 }
 
 func (p *legacyProbe) deleteKeys() {
-	for _, key := range []string{p.installKey, p.runKey, p.approved, strings.TrimSuffix(p.installKey, `\install`)} {
+	for _, key := range []string{p.installKey, p.machineKey, p.runKey, p.approved, strings.TrimSuffix(p.installKey, `\install`)} {
 		if err := registry.DeleteKey(registry.CURRENT_USER, key); err != nil && !errors.Is(err, registry.ErrNotExist) {
 			p.t.Errorf(`delete HKCU\%s: %v`, key, err)
 		}
@@ -229,29 +274,54 @@ func (p *legacyProbe) reset() {
 	}
 }
 
+// probeUninstaller is the file name the probe takes for 0.1.x's uninstaller. The real one has
+// "install" in it, and Windows would ask for administrator rights before starting the stand-in.
+const probeUninstaller = "Remove Dota 2 Recorder.exe"
+
+// files puts what 0.1.x's installer puts in a folder there, with the stand-in as its uninstaller
+// unless the install has lost it.
+func (p *legacyProbe) files(path string, withUninstaller bool) {
+	p.t.Helper()
+	// Its exe has the name the probe was told to take for 0.1.x's.
+	p.write(filepath.Join(path, p.appName))
+	p.write(filepath.Join(path, "resources", "app.asar"))
+	p.write(filepath.Join(path, "locales", "en-US.pak"))
+	if !withUninstaller {
+		return
+	}
+	self, err := os.Executable()
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	body, err := os.ReadFile(self)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, probeUninstaller), body, 0o755); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// installForEveryone puts a 0.1.x in folder (under dir) the way its installer leaves one made for
+// every account: the files, the key that stands in for the one under HKLM, and a shortcut on the
+// Desktop every account shares.
+func (p *legacyProbe) installForEveryone(folder string, withUninstaller bool) string {
+	p.t.Helper()
+	path := filepath.Join(p.dir, folder)
+	p.files(path, withUninstaller)
+	p.setValue(p.machineKey, "InstallLocation", path)
+	p.setValue(p.machineKey, "ShortcutName", "Dota 2 Recorder")
+	p.write(filepath.Join(p.dir, "public desktop", "Dota 2 Recorder.lnk"))
+	return path
+}
+
 // install puts a 0.1.x in folder (under dir) the way its installer leaves one: the files, the key
 // naming the folder, and the two shortcuts. location is what the key says, so a test can write it in
 // another letter case. withUninstaller false is an install that has lost its uninstaller.
 func (p *legacyProbe) install(folder, location string, withUninstaller, desktopLink bool) string {
 	p.t.Helper()
 	path := filepath.Join(p.dir, folder)
-	// Its exe has the name the probe was told to take for 0.1.x's.
-	p.write(filepath.Join(path, p.appName))
-	p.write(filepath.Join(path, "resources", "app.asar"))
-	p.write(filepath.Join(path, "locales", "en-US.pak"))
-	if withUninstaller {
-		self, err := os.Executable()
-		if err != nil {
-			p.t.Fatal(err)
-		}
-		body, err := os.ReadFile(self)
-		if err != nil {
-			p.t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(path, "Uninstall Dota 2 Recorder.exe"), body, 0o755); err != nil {
-			p.t.Fatal(err)
-		}
-	}
+	p.files(path, withUninstaller)
 	p.setValue(p.installKey, "InstallLocation", location)
 	p.setValue(p.installKey, "KeepShortcuts", "true")
 	p.setValue(p.installKey, "ShortcutName", "Dota 2 Recorder")
@@ -282,6 +352,8 @@ func (p *legacyProbe) run(commandLine string, failures int) map[string]string {
 		legacyUninstallerFailsEnv+"="+strconv.Itoa(failures),
 		legacyUninstallerKeyEnv+"="+p.installKey,
 		legacyUninstallerLinksEnv+"="+filepath.Join(p.dir, "desktop", "Dota 2 Recorder.lnk")+";"+filepath.Join(p.dir, "start menu", "Dota 2 Recorder.lnk"),
+		legacyUninstallerMachineKeyEnv+"="+p.machineKey,
+		legacyUninstallerMachineLinksEnv+"="+filepath.Join(p.dir, "public desktop", "Dota 2 Recorder.lnk"),
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		p.t.Fatalf("run the probe with %s: %v\n%s", commandLine, err, out)
@@ -446,7 +518,7 @@ func TestTheInstallerTakesOverAnInstalledLegacyVersion(t *testing.T) {
 		if runs := p.uninstallerRuns(); len(runs) != 5 {
 			t.Errorf("the uninstaller ran %d times, want 5 and no more: %q", len(runs), runs)
 		}
-		for _, file := range []string{p.appName, "Uninstall Dota 2 Recorder.exe", `resources\app.asar`} {
+		for _, file := range []string{p.appName, probeUninstaller, `resources\app.asar`} {
 			if !exists(filepath.Join(folder, file)) {
 				t.Errorf("%s is gone from an install that could not be removed", file)
 			}
@@ -488,6 +560,122 @@ func TestTheInstallerTakesOverAnInstalledLegacyVersion(t *testing.T) {
 		}
 		if got := p.valueNames(p.runKey); !slices.Equal(got, signInEntriesKept) {
 			t.Errorf("sign-in entries = %q, want %q", got, signInEntriesKept)
+		}
+	})
+}
+
+// 0.1.x's installer also offered an install for everyone who uses the computer: files under Program
+// Files, keys under HKLM. This installer has no administrator rights, so it starts that install's
+// uninstaller where it is with one request for them, and waits for it. The probe has the same macros
+// with a key under HKCU for HKLM, a folder beside it for Program Files, and "open" for "runas", so
+// nothing here asks for anything. What it can't show is the request itself.
+func TestTheInstallerTakesOverALegacyVersionInstalledForEveryone(t *testing.T) {
+	p := newLegacyProbe(t)
+	defaultFolder := filepath.Join(p.dir, "Dota 2 Recorder")
+	const programFiles = `Program Files\Dota 2 Recorder`
+
+	t.Run("in the folder 0.1.x's installer chose, started by its updater", func(t *testing.T) {
+		p.reset()
+		folder := p.installForEveryone(programFiles, true)
+
+		decided := p.run("--updated /S --force-run", 0)
+
+		// This app is always installed for the one user, so it goes to the user's own folder.
+		if decided["dir"] != defaultFolder || decided["code"] != "0" || decided["desktop"] != "1" {
+			t.Errorf("decided %v, want the install in %s, 0.1.x removed and its Desktop shortcut noted", decided, defaultFolder)
+		}
+		// Started in place with no _?=, so it copied itself out and the copy did the work.
+		want := []string{"/S /KEEP_APP_DATA /allusers --updated", "/S /KEEP_APP_DATA /allusers --updated _?=" + folder}
+		if runs := p.uninstallerRuns(); !slices.Equal(runs, want) {
+			t.Errorf("the uninstaller ran as %q, want %q", runs, want)
+		}
+		if exists(folder) {
+			t.Error("the install for everyone is still there: the installer went on before its uninstaller was done")
+		}
+		if got := p.valueNames(p.machineKey); got != nil {
+			t.Errorf("its key is still there: %q", got)
+		}
+		if exists(filepath.Join(p.dir, "public desktop", "Dota 2 Recorder.lnk")) {
+			t.Error("its shortcut is still on the shared Desktop")
+		}
+		if got := p.valueNames(p.runKey); !slices.Equal(got, signInEntriesKept) {
+			t.Errorf("sign-in entries = %q, want %q", got, signInEntriesKept)
+		}
+	})
+
+	t.Run("one for the user and one for everyone", func(t *testing.T) {
+		p.reset()
+		own := p.install("Dota 2 Recorder", defaultFolder, true, false)
+		shared := p.installForEveryone(programFiles, true)
+
+		decided := p.run("--updated /S --force-run", 0)
+
+		if decided["dir"] != own || decided["code"] != "0" {
+			t.Errorf("decided %v, want the install in %s and both removed", decided, own)
+		}
+		if exists(own) || exists(shared) {
+			t.Errorf("still there: the user's own %v, the one for everyone %v", exists(own), exists(shared))
+		}
+		if runs := p.uninstallerRuns(); len(runs) != 3 || !strings.Contains(runs[0], "/currentuser") || !strings.Contains(runs[1], "/allusers") {
+			t.Errorf("the uninstallers ran as %q, want the user's own first, then the one for everyone and its copy", runs)
+		}
+	})
+
+	// Only an administrator can have put a program under Program Files. Anywhere else, what would
+	// run with administrator rights could be something a user-level process left there.
+	t.Run("in a folder someone chose is left installed", func(t *testing.T) {
+		p.reset()
+		folder := p.installForEveryone(`Shared Apps\Dota 2 Recorder`, true)
+
+		decided := p.run("--updated /S --force-run", 0)
+
+		if decided["dir"] != defaultFolder || decided["machine"] != "" || decided["code"] != "0" {
+			t.Errorf("decided %v, want to go on into %s without touching the other install", decided, defaultFolder)
+		}
+		if runs := p.uninstallerRuns(); runs != nil {
+			t.Errorf("an uninstaller was started from a folder that isn't Program Files: %q", runs)
+		}
+		if !exists(filepath.Join(folder, p.appName)) || p.valueNames(p.machineKey) == nil {
+			t.Error("the install in the chosen folder was changed")
+		}
+	})
+
+	// A request that is turned down looks the same to the installer: the uninstaller never started.
+	t.Run("an uninstaller that can't be started stops the install", func(t *testing.T) {
+		p.reset()
+		folder := p.installForEveryone(programFiles, false)
+
+		decided := p.run("--updated /S --force-run", 0)
+
+		if decided["code"] != "-2" {
+			t.Errorf("decided %v, want code -2", decided)
+		}
+		if !exists(filepath.Join(folder, p.appName)) || p.valueNames(p.machineKey) == nil {
+			t.Error("an install that could not be removed was changed")
+		}
+		if got := p.valueNames(p.runKey); !slices.Equal(got, signInEntriesUntouched) {
+			t.Errorf("sign-in entries = %q, want them untouched: %q", got, signInEntriesUntouched)
+		}
+	})
+
+	t.Run("an uninstaller that removes nothing stops the install once the wait is over", func(t *testing.T) {
+		p.reset()
+		folder := p.installForEveryone(programFiles, true)
+
+		started := time.Now()
+		decided := p.run("--updated /S --force-run", 99)
+
+		if decided["code"] != "-3" {
+			t.Errorf("decided %v, want code -3", decided)
+		}
+		if waited := time.Since(started); waited < 4*time.Second {
+			t.Errorf("gave up after %v, before the five seconds the probe allows", waited)
+		}
+		if !exists(filepath.Join(folder, p.appName)) || p.valueNames(p.machineKey) == nil {
+			t.Error("an install that could not be removed was changed")
+		}
+		if got := p.valueNames(p.runKey); !slices.Equal(got, signInEntriesUntouched) {
+			t.Errorf("sign-in entries = %q, want them untouched: %q", got, signInEntriesUntouched)
 		}
 	})
 }
@@ -590,6 +778,13 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 		`!define LEGACY_STARTMENU_DIR "$SMPROGRAMS"`,
 		`!define LEGACY_RUN_VALUE "dev.dotarec.recorder"`,
 		`!define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"`,
+		// An install made for everyone: electron-builder's key under HKLM, its default folder, and
+		// the verb that asks for administrator rights.
+		`!define LEGACY_MACHINE_ROOT HKLM`,
+		`!define LEGACY_MACHINE_INSTALL_KEY "Software\${PRODUCT_GUID}"`,
+		`!define LEGACY_MACHINE_DIR "$PROGRAMFILES64\Dota 2 Recorder"`,
+		`!define LEGACY_MACHINE_DESKTOP_DIR "$DESKTOP"`,
+		`!define LEGACY_ELEVATE_VERB "runas"`,
 		`!define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"`,
 		`!define RUN_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"`,
 		`!define STEAM_USER_KEY "Software\Valve\Steam"`,
@@ -602,7 +797,7 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 		}
 	}
 	// The waits the probe shortens are the installer's own unless it says otherwise.
-	for _, own := range []string{"LEGACY_QUIT_WAIT", "LEGACY_CLOSE_WAIT"} {
+	for _, own := range []string{"LEGACY_QUIT_WAIT", "LEGACY_CLOSE_WAIT", "LEGACY_MACHINE_WAIT"} {
 		if strings.Contains(script, own) {
 			t.Errorf("installer.nsi sets %s, which the probe's timings no longer stand for", own)
 		}
@@ -621,6 +816,7 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 		"!insertmacro TakeOverLegacyInstall",
 		"${If} $LegacyUninstallCode != 0",
 		`Exec '"$INSTDIR\${LEGACY_EXE}"'`,
+		`Exec '"${LEGACY_MACHINE_DIR}\${LEGACY_EXE}"'`,
 		"SetErrorLevel 3",
 		"Abort ",
 		"!insertmacro RemoveCoexistingCfg",

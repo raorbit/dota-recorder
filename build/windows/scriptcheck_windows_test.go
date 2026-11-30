@@ -121,10 +121,16 @@ func TestTheInstallerCheckReadsScriptsTheWayNSISAndCmdDo(t *testing.T) {
 		}
 	}
 
-	// A bare name has to stay bare.
-	for _, bare := range []string{"cmd", "cmd.exe", `.\cmd.exe`, `$EXEDIR\cmd.exe`, `$CmdPath`} {
+	// A bare name has to stay bare, and so does a program in a folder the user can write to: the
+	// 32-bit Program Files is not where 0.1.x installed, and a register can hold anything.
+	for _, bare := range []string{"cmd", "cmd.exe", `.\cmd.exe`, `$EXEDIR\cmd.exe`, `$CmdPath`, `$PROGRAMFILES\App\x.exe`, `$LOCALAPPDATA\Programs\App\x.exe`, `$R0\x.exe`, `$PROGRAMFILES64`} {
 		if hasFullPath(bare) {
 			t.Errorf("%q passed as a full path", bare)
+		}
+	}
+	for _, full := range []string{`$SYSDIR\cmd.exe`, `$PLUGINSDIR\x.exe`, `$PROGRAMFILES64\App\x.exe`, `$programfiles64\App\x.exe`} {
+		if !hasFullPath(full) {
+			t.Errorf("%q did not pass as a full path", full)
 		}
 	}
 
@@ -271,9 +277,12 @@ func TestTheInstallerCheckReadsScriptsTheWayNSISAndCmdDo(t *testing.T) {
 	}
 }
 
-// programRoots are the folders a program may be named from: the system's, and the ones the installer
-// fills itself. $EXEDIR, the folder the installer was started from, is the one to keep away from.
-var programRoots = []string{`$SYSDIR\`, `$WINDIR\`, `$INSTDIR\`, `$PLUGINSDIR\`}
+// programRoots are the folders a program may be named from: the system's, the ones the installer
+// fills itself, and Program Files, which only an administrator can write to. $EXEDIR, the folder the
+// installer was started from, is the one to keep away from. Program Files is there for one program,
+// the uninstaller of a 0.1.x that was installed for everyone, which is started with administrator
+// rights (legacy-install.nsh): it has to come from where a user-level process can't have put it.
+var programRoots = []string{`$SYSDIR\`, `$WINDIR\`, `$INSTDIR\`, `$PLUGINSDIR\`, `$PROGRAMFILES64\`}
 
 func hasFullPath(program string) bool {
 	for _, root := range programRoots {
