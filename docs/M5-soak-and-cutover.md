@@ -467,8 +467,9 @@ fails.
 6. **Take over the install.** Built, and tested on installs the tests make up: the installer's
    own macros are compiled into small NSIS programs and run against a folder, registry keys, a
    Desktop, a Start menu and an uninstaller that are all the test's. The installer script itself
-   is compiled by a test and has never been run, and no real 0.1.x has been taken over. That is
-   step 8.
+   is compiled by a test and has never been run, and no real 0.1.x has been taken over. The
+   request for administrator rights has never been shown at all: the tests start that
+   uninstaller without it. That is all step 8.
 
    What the installer does with an installed 0.1.x, in order (`build/windows/legacy-install.nsh`
    says where each fact was read):
@@ -487,9 +488,18 @@ fails.
      /currentuser --updated _?=<folder>`. That is what electron-builder's own installers pass the
      old version's uninstaller on every update, less `--keep-shortcuts`. A file in use makes that
      uninstaller put everything back and exit with 2, so it is tried five times, a second apart.
-   - **If 0.1.x can't be removed, nothing is changed.** The install stops with exit code 3. When
-     the updater asked for the app to be started afterwards (`--force-run`), it starts 0.1.x again,
-     so nobody is left without a recorder, and 0.1.x's updater offers this version again later.
+   - **It removes a 0.1.x that was installed for everyone**, which sits under `Program Files`
+     with its keys under `HKLM`, where this installer has no rights. It starts that install's
+     uninstaller where it is, as `/S /KEEP_APP_DATA /allusers --updated`, through one request for
+     administrator rights, and waits up to two minutes for the key under `HKLM` to go, which is
+     the last thing that uninstaller does. This app then goes into the user's own folder. Only an
+     install in `Program Files\Dota 2 Recorder`, where 0.1.x's installer put one by default, is
+     removed this way.
+   - **If 0.1.x can't be removed, nothing is changed.** The install stops with exit code 3. That
+     covers a file in use, a request for administrator rights that was turned down or left
+     unanswered, and an uninstaller that never finished. When the updater asked for the app to be
+     started afterwards (`--force-run`), it starts 0.1.x again, so nobody is left without a
+     recorder, and 0.1.x's updater offers this version again later.
    - **It removes 0.1.x's sign-in entry**, which that uninstaller leaves: `dev.dotarec.recorder`,
      and `electron.app.Dota 2 Recorder` from versions before 0.1.20, under `Run` and under
      `Explorer\StartupApproved\Run`. This app's own entry has another name, and the app writes
@@ -535,14 +545,25 @@ fails.
      the tests run carries none, and that is how this was found.
    - **0.1.x's installer offered "anyone who uses this computer" as well as "only for me".** With
      `oneClick: false` and `perMachine: false`, electron-builder shows that choice. An install for
-     everyone has its files under `Program Files` and its keys under `HKLM`. This installer runs
-     without administrator rights, as 0.1.x's updater starts it, and does not see such an
-     install: it installs this app for the user beside it and removes the user's sign-in entry
-     for 0.1.x, and 0.1.x stays in Installed apps, with its Start-menu shortcut, until someone
-     removes it. Started from that shortcut while this app runs, it would fail on the ports;
-     started alone, it would run on the same library and offer the update again. Whether any such
-     install exists is not known. The one on this machine is per-user. Taking one over needs an
-     elevated step, which is not built.
+     everyone has its files under `Program Files`, its keys under `HKLM` and its shortcuts where
+     every account sees them, and this runbook had assumed `HKCU` throughout. Whether any such
+     install exists is not known; the one on this machine is per-user. The installer handles it as
+     the list above says, and the rest of this is what that costs:
+     - one UAC prompt in the middle of an update, silent or not. 0.1.x's own installers asked the
+       same way when they updated such an install. Nobody at the screen means no answer, Windows
+       takes that for no, and the hand-over is put off: 0.1.x is started again and offers the
+       update again later;
+     - the app becomes a per-user install, for the account that ran the update. The other accounts
+       on the computer lose their Start-menu entry. Their own libraries, recordings and settings
+       stay where they are, and each can install the app for themselves. Their sign-in entries
+       for 0.1.x stay behind, pointing at an exe that is gone;
+     - an install for everyone that was put somewhere other than `Program Files\Dota 2 Recorder`
+       is not removed: the installer won't start, with administrator rights, a program from a
+       folder that anything the user runs could have written to. This app is then installed for
+       the user beside it, the user's sign-in entry for 0.1.x is removed, and 0.1.x stays in
+       Installed apps, with its Start-menu shortcut, until someone removes it. Started from that
+       shortcut while this app runs, it would fail on the ports; started alone, it would run on
+       the same library and offer the update again.
    - **electron-updater's download folder stays behind**: `%LOCALAPPDATA%\@dota-recorderapp-updater`
      (`updaterCacheDirName` in `app-update.yml`), holding the installer it downloaded for the
      hand-over, about 170 MB. Nothing removes it. The installer can't delete the file it is
