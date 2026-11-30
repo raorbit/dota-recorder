@@ -116,7 +116,9 @@ func standInForTheLegacyUninstaller(log string) int {
 	if strings.Contains(line, "/allusers") {
 		time.Sleep(700 * time.Millisecond)
 	}
-	if err := os.RemoveAll(folder); err != nil {
+	// The copy of one that was started in place has to wait for that one to be gone, as NSIS's
+	// copy does: its exe is in the folder and can't be deleted while it runs.
+	if err := removeAllOnceFree(folder); err != nil {
 		return 92
 	}
 	keyEnv, linksEnv := legacyUninstallerKeyEnv, legacyUninstallerLinksEnv
@@ -133,6 +135,21 @@ func standInForTheLegacyUninstaller(log string) int {
 		_ = registry.DeleteKey(registry.CURRENT_USER, key)
 	}
 	return 0
+}
+
+// removeAllOnceFree is os.RemoveAll for a folder holding the exe of a stand-in that is on its way
+// out. Windows won't delete an exe until its process is gone, and a test binary built with the race
+// detector takes a second over exiting, so a stand-in that has done its work is still there for
+// that long. Gives up after five seconds.
+func removeAllOnceFree(path string) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := os.RemoveAll(path)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // TestLegacyAppStandIn is the stand-in for a running 0.1.x, when standInEnv is set: it quits by
@@ -261,7 +278,8 @@ func (p *legacyProbe) reset() {
 	}
 	for _, entry := range entries {
 		if entry.Name() != filepath.Base(p.probe) {
-			if err := os.RemoveAll(filepath.Join(p.dir, entry.Name())); err != nil {
+			// The copy the last case's uninstaller made of itself may still be exiting.
+			if err := removeAllOnceFree(filepath.Join(p.dir, entry.Name())); err != nil {
 				p.t.Fatal(err)
 			}
 		}
