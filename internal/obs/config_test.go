@@ -107,7 +107,7 @@ func TestGeneratesAndPersistsCredentialsIdempotently(t *testing.T) {
 }
 
 func TestTheManagedPortIsNotTheOneZeroXUses(t *testing.T) {
-	if settings.ManagedOBSPort != 4467 {
+	if settings.ManagedOBSPort != 4466 {
 		t.Fatalf("port = %d: 4466 belongs to the installed 0.1.x", settings.ManagedOBSPort)
 	}
 }
@@ -122,7 +122,7 @@ func TestWritesTheWebsocketModuleConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg["server_enabled"] != true || cfg["auth_required"] != true ||
-		cfg["server_port"] != float64(4467) || cfg["server_password"] != f.settings.Get().OBSPassword {
+		cfg["server_port"] != float64(4466) || cfg["server_password"] != f.settings.Get().OBSPassword {
 		t.Fatalf("config = %v", cfg)
 	}
 }

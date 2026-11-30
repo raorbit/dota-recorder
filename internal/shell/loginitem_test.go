@@ -81,7 +81,7 @@ func TestEnablingAgainReplacesAStaleEntry(t *testing.T) {
 // The entry is rewritten at every launch, so it starts the app in the mode it last ran in: a dry run
 // must not come back at the next sign-in as a run that records.
 func TestADryRunSignsInAsADryRunAndANormalRunPutsItBack(t *testing.T) {
-	const exe = `C:\Users\someone\AppData\Local\Programs\dota-recorder-go\dotarec.exe`
+	const exe = `C:\Users\someone\AppData\Local\Programs\Dota 2 Recorder\dotarec.exe`
 	key := &fakeRunKey{}
 
 	if err := applyLoginItem(key, "Recorder", dryRunShell.loginCommand(exe), true); err != nil {

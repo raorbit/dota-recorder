@@ -13,9 +13,9 @@ import (
 )
 
 const (
-	// CfgFileName is this app's cfg. 0.1.x writes gamestate_integration_dotarec.cfg beside it, and
-	// both stay so Dota feeds both apps until cut-over.
-	CfgFileName = "gamestate_integration_dotarec_go.cfg"
+	// CfgFileName is the app's cfg, under the name 0.1.x gave it: an install that updates into this
+	// app already has the file in Dota's folder, and installing it again rewrites that one.
+	CfgFileName = "gamestate_integration_dotarec.cfg"
 
 	// cfgSubdir is where Dota loads gamestate_integration cfgs from, under its install folder.
 	cfgSubdir = `game\dota\cfg\gamestate_integration`
@@ -127,12 +127,12 @@ func generateToken() string {
 }
 
 // renderCfg is the one template behind both the automatic and the manual install, so the two can't
-// drift. Its block is named for this app rather than sharing 0.1.x's name, so nothing about the two
-// cfgs sitting side by side depends on how Dota treats a repeated name. The cfg is Valve KeyValues: a 10 Hz throttle for sub-second liveness and marker offsets, the
-// blocks the GSI receiver reads, and the token it checks so a spoofed local post can't drive a
-// recording.
+// drift. It is byte for byte what 0.1.x wrote for the same token, block name included, so the cfg an
+// updated install already has needs no rewrite. The cfg is Valve KeyValues: a 10 Hz throttle for
+// sub-second liveness and marker offsets, the blocks the GSI receiver reads, and the token it checks
+// so a spoofed local post can't drive a recording.
 func (i *Installer) renderCfg(token string) string {
-	return "\"dota-recorder-go\"\n" +
+	return "\"dota-recorder\"\n" +
 		"{\n" +
 		"    \"uri\"           \"" + i.ListenerURI() + "\"\n" +
 		"    \"timeout\"       \"5.0\"\n" +

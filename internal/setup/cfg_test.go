@@ -1,11 +1,14 @@
 package setup
 
 import (
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/raorbit/dota-recorder-go/internal/settings"
 )
 
 // installerWithDota is an installer whose registry points at a fake Steam holding Dota.
@@ -23,12 +26,12 @@ func TestTheCfgIsWrittenIntoTheDiscoveredDotaFolder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := filepath.Join(dota, "game", "dota", "cfg", "gamestate_integration", "gamestate_integration_dotarec_go.cfg")
+	cfg := filepath.Join(dota, "game", "dota", "cfg", "gamestate_integration", "gamestate_integration_dotarec.cfg")
 	if !result.Installed || *result.DotaDir != dota || *result.CfgPath != cfg {
 		t.Fatalf("result = %+v, want %q and %q", result, dota, cfg)
 	}
 	body := readFile(t, cfg)
-	if !strings.Contains(body, `"uri"           "http://127.0.0.1:3323/gsi"`) {
+	if !strings.Contains(body, `"uri"           "http://127.0.0.1:3223/gsi"`) {
 		t.Fatalf("cfg does not point at the GSI port:\n%s", body)
 	}
 	token := installer.settings.Get().GSIAuthToken
@@ -113,7 +116,7 @@ func TestManualInstructionsMatchTheInstalledCfgByteForByte(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if manual.CfgFileName != "gamestate_integration_dotarec_go.cfg" {
+	if manual.CfgFileName != "gamestate_integration_dotarec.cfg" {
 		t.Fatalf("file name %q", manual.CfgFileName)
 	}
 	if manual.CfgBody != written {
@@ -141,28 +144,69 @@ func TestManualInstructionsWithoutDotaPersistTheTokenAndHaveNoTargetDir(t *testi
 	}
 }
 
-// Both apps feed from the same gamestate_integration folder until cut-over.
-func TestTheLegacyCfgIsLeftUntouched(t *testing.T) {
+// An install that updated into this app has 0.1.x's cfg in Dota's folder and 0.1.x's token in its
+// settings. Installing the cfg again has to leave Dota with that one file, with the same bytes: a
+// second cfg would have Dota post every frame twice, and a new token would turn away the frames of a
+// Dota still running on the old one. The body is what 0.1.x's GsiCfgInstaller.renderCfg writes.
+func TestInstallingOverTheCfgAnUpdatedInstallHasKeepsItsFileAndItsToken(t *testing.T) {
 	installer, dota := installerWithDota(t)
-	legacy := filepath.Join(dota, "game", "dota", "cfg", "gamestate_integration", "gamestate_integration_dotarec.cfg")
-	writeFile(t, legacy, "legacy cfg\n")
-
-	if _, err := installer.Install(); err != nil {
+	folder := filepath.Join(dota, "game", "dota", "cfg", "gamestate_integration")
+	legacy := filepath.Join(folder, "gamestate_integration_dotarec.cfg")
+	const body = "\"dota-recorder\"\n" +
+		"{\n" +
+		"    \"uri\"           \"http://127.0.0.1:3223/gsi\"\n" +
+		"    \"timeout\"       \"5.0\"\n" +
+		"    \"buffer\"        \"0.1\"\n" +
+		"    \"throttle\"      \"0.1\"\n" +
+		"    \"heartbeat\"     \"10.0\"\n" +
+		"    \"auth\"\n" +
+		"    {\n" +
+		"        \"token\"     \"token-from-0.1.x\"\n" +
+		"    }\n" +
+		"    \"data\"\n" +
+		"    {\n" +
+		"        \"provider\"  \"1\"\n" +
+		"        \"map\"       \"1\"\n" +
+		"        \"player\"    \"1\"\n" +
+		"        \"hero\"      \"1\"\n" +
+		"    }\n" +
+		"}\n"
+	writeFile(t, legacy, body)
+	if err := installer.settings.Update(func(s *settings.Settings) { s.GSIAuthToken = "token-from-0.1.x" }); err != nil {
 		t.Fatal(err)
+	}
+
+	result, err := installer.Install()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.Installed || result.CfgPath == nil || *result.CfgPath != legacy {
+		t.Fatalf("installed %+v, want the cfg at %s", result, legacy)
 	}
 	if _, err := installer.ManualInstructions(); err != nil {
 		t.Fatal(err)
 	}
-	if got := readFile(t, legacy); got != "legacy cfg\n" {
-		t.Fatalf("the 0.1.x cfg changed to %q", got)
+
+	if got := readFile(t, legacy); got != body {
+		t.Fatalf("the cfg an updated install had changed to:\n%s", got)
+	}
+	if got := installer.settings.Get().GSIAuthToken; got != "token-from-0.1.x" {
+		t.Fatalf("the token changed to %q", got)
+	}
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("Dota's cfg folder holds %d files, want the one cfg", len(entries))
 	}
 }
 
 func TestTheCfgKeepsTheTemplateAndTenHertzTimings(t *testing.T) {
 	installer := newInstaller(t, noSteam(), "")
-	want := "\"dota-recorder-go\"\n" +
+	want := "\"dota-recorder\"\n" +
 		"{\n" +
-		"    \"uri\"           \"http://127.0.0.1:3323/gsi\"\n" +
+		"    \"uri\"           \"http://127.0.0.1:3223/gsi\"\n" +
 		"    \"timeout\"       \"5.0\"\n" +
 		"    \"buffer\"        \"0.1\"\n" +
 		"    \"throttle\"      \"0.1\"\n" +
@@ -215,7 +259,7 @@ func TestAnExistingTokenIsKeptByTheFirstInstall(t *testing.T) {
 func TestTheListenerURIIsTheOneTheCfgCarries(t *testing.T) {
 	// The setup screen names this address; a user checking the cfg by hand must find the same one.
 	installer := newInstaller(t, noSteam(), "")
-	if got, want := installer.ListenerURI(), "http://127.0.0.1:3323/gsi"; got != want {
+	if got, want := installer.ListenerURI(), "http://127.0.0.1:3223/gsi"; got != want {
 		t.Fatalf("listener = %s, want %s", got, want)
 	}
 	if body := installer.renderCfg("abc"); !strings.Contains(body, `"uri"           "`+installer.ListenerURI()+`"`) {

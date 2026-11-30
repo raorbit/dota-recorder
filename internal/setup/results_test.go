@@ -48,7 +48,7 @@ func TestAnInstallThatFoundNoDotaHasNullPaths(t *testing.T) {
 
 func TestManualInstructionsCarryTheBodyAndFileName(t *testing.T) {
 	got := marshal(t, ManualInstructions{CfgFileName: CfgFileName, CfgBody: "\"dota-recorder\"\n{}\n"})
-	want := `{"cfgFileName":"gamestate_integration_dotarec_go.cfg","cfgBody":"\"dota-recorder\"\n{}\n","targetDir":null}`
+	want := `{"cfgFileName":"gamestate_integration_dotarec.cfg","cfgBody":"\"dota-recorder\"\n{}\n","targetDir":null}`
 	if got != want {
 		t.Fatalf("got %s, want %s", got, want)
 	}

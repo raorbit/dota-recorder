@@ -40,7 +40,7 @@ func TestInstallingGSIWritesTheCfgIntoDotaAndSaysWhere(t *testing.T) {
 		t.Fatal(err)
 	}
 	token := f.config.Get().GSIAuthToken
-	if token == "" || !strings.Contains(string(body), token) || !strings.Contains(string(body), "http://127.0.0.1:3323/gsi") {
+	if token == "" || !strings.Contains(string(body), token) || !strings.Contains(string(body), "http://127.0.0.1:3223/gsi") {
 		t.Fatalf("cfg = %s, want this app's port and the saved token %q", body, token)
 	}
 }
@@ -96,11 +96,11 @@ func TestTheSetupPageLearnsTheListenerTheCfgPointsAt(t *testing.T) {
 	rec := f.get("/setup/gsi")
 
 	wantStatus(t, rec, http.StatusOK)
-	if body := strings.TrimSpace(rec.Body.String()); body != `{"listenerUri":"http://127.0.0.1:3323/gsi"}` {
+	if body := strings.TrimSpace(rec.Body.String()); body != `{"listenerUri":"http://127.0.0.1:3223/gsi"}` {
 		t.Fatalf("body = %s", body)
 	}
 	manual := decode[setup.ManualInstructions](t, f.do(http.MethodPost, "/setup/gsi/install-manual", nil))
-	if !strings.Contains(manual.CfgBody, `"http://127.0.0.1:3323/gsi"`) {
+	if !strings.Contains(manual.CfgBody, `"http://127.0.0.1:3223/gsi"`) {
 		t.Fatalf("the cfg points elsewhere:\n%s", manual.CfgBody)
 	}
 }

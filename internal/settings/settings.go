@@ -23,8 +23,9 @@ import (
 
 const (
 	// ManagedOBSPort is the obs-websocket port of the app's own OBS. It's private so it never clashes
-	// with a user's own OBS or with 0.1.x, which uses 4466.
-	ManagedOBSPort = 4467
+	// with a user's own OBS. It is the port 0.1.x gave its OBS, so the settings and the firewall rule
+	// of an install that updates into this app already name it.
+	ManagedOBSPort = 4466
 
 	// BuiltinMicrophoneID and BuiltinDesktopID are the reserved ids of the two mixer rows that always
 	// exist. A row shows up in the UI whether or not it's capturing, so nothing is ever captured

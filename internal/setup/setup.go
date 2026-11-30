@@ -3,8 +3,8 @@
 // the auth token the receiver checks. When Dota can't be found it hands back what the user needs to
 // place the cfg by hand.
 //
-// The cfg has its own name, so this app and an installed 0.1.x each keep their cfg in the same
-// gamestate_integration folder and Dota feeds both. The 0.1.x file is never read, rewritten or removed.
+// The cfg has the name and the content 0.1.x gave it, so an install that updated into this app
+// already has the right file in Dota's folder, and installing it again rewrites that same file.
 package setup
 
 import (

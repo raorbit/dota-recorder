@@ -26,8 +26,8 @@ type gsiInfo struct {
 }
 
 // describeGSI names the address Dota has to post to. The page reads it here rather than keeping its
-// own copy of the port, which had already drifted once (it still named 0.1.x's 3223), and the port
-// changes again at cut-over. It is read-only: unlike the manual instructions it mints no token.
+// own copy of the port, which had drifted once and then changed at cut-over, when this app took
+// 0.1.x's. It is read-only: unlike the manual instructions it mints no token.
 func (s *Server) describeGSI(w http.ResponseWriter, _ *http.Request) error {
 	return writeJSON(w, http.StatusOK, gsiInfo{ListenerURI: s.setup.ListenerURI()})
 }

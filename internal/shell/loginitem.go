@@ -21,7 +21,7 @@ type runKey interface {
 // loginCommand is what Windows runs at sign-in. The flag starts the app in the tray, so signing in
 // doesn't put a window on the screen. A dry run signs in as a dry run: the entry is rewritten at every
 // launch, so it always starts the app the way it last ran, and a dry run must not come back after a
-// restart as a run that records beside 0.1.x.
+// restart as a run that records.
 func (s *Shell) loginCommand(exe string) string {
 	command := `"` + exe + `" ` + HiddenFlag
 	if s.dryRun {

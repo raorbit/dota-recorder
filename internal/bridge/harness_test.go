@@ -95,7 +95,7 @@ func newFixture(t *testing.T, customize ...func(*Options)) *fixture {
 		Clips:       clips,
 		Enricher:    enricher,
 		// No registry: a test must never read the real one, or find the real Steam.
-		Setup: setup.New(setup.Options{Settings: config, GSIPort: 3323, ProgramFilesX86: f.programFiles, Logger: quietLog()}),
+		Setup: setup.New(setup.Options{Settings: config, GSIPort: 3223, ProgramFilesX86: f.programFiles, Logger: quietLog()}),
 		OBS:   f.obs,
 	}
 	for _, change := range customize {

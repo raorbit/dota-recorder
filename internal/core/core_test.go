@@ -64,7 +64,7 @@ func startDryRunAgainst(t *testing.T, dir, openDotaURL string) *Core {
 		DefaultVideoDir: filepath.Join(dir, "video"),
 		DryRun:          true,
 		OpenDotaURL:     openDotaURL,
-		GSIPort:         3323,
+		GSIPort:         3223,
 		BridgeToken:     testBridgeToken,
 		Version:         "1.2.3",
 		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
@@ -505,7 +505,7 @@ func TestTheManualGSICfgCarriesTheTokenTheReceiverChecks(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &manual); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(manual.CfgBody, "http://127.0.0.1:3323/gsi") || manual.TargetDir != nil {
+	if !strings.Contains(manual.CfgBody, "http://127.0.0.1:3223/gsi") || manual.TargetDir != nil {
 		t.Fatalf("cfg = %s, target = %v", manual.CfgBody, manual.TargetDir)
 	}
 

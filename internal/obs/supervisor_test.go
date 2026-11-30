@@ -157,7 +157,7 @@ func newSupervisorFixture(t *testing.T) *supervisorFixture {
 	f.connected.Store(true)
 	f.opts = SupervisorOptions{
 		Layout:     layout,
-		Port:       4467,
+		Port:       4466,
 		Password:   "pw",
 		Collection: "c",
 		Profile:    "p",
@@ -341,7 +341,7 @@ func TestSpawnsOBSWithTheExactPortableArgsAndWorkingDirectory(t *testing.T) {
 	want := []string{
 		"--portable", "--multi", "--minimize-to-tray", "--disable-updater", "--disable-missing-files-check",
 		"--collection", "c", "--profile", "p", "--scene", "s",
-		"--websocket_port", "4467", "--websocket_password", "pw", "--websocket_ipv4_only",
+		"--websocket_port", "4466", "--websocket_password", "pw", "--websocket_ipv4_only",
 	}
 	if !slices.Equal(f.spawner.args[0], want) {
 		t.Fatalf("args = %v", f.spawner.args[0])
@@ -868,7 +868,7 @@ func newManagerFixture(t *testing.T) *managerFixture {
 	f.manager = NewManager(ManagerOptions{
 		Layout:   layout,
 		Password: func() string { return "secret" },
-		Port:     func() int { return 4467 },
+		Port:     func() int { return 4466 },
 		Job:      &fakeJob{},
 		Demand:   demand,
 		Health:   f.health,
@@ -894,7 +894,7 @@ func TestTheManagerLaunchesOBSWithItsCredentialsOnceDotaIsUp(t *testing.T) {
 	f.spawner.mu.Lock()
 	args := f.spawner.args[0]
 	f.spawner.mu.Unlock()
-	if !slices.Contains(args, "secret") || !slices.Contains(args, "4467") || !slices.Contains(args, CollectionName) || !slices.Contains(args, SceneName) {
+	if !slices.Contains(args, "secret") || !slices.Contains(args, "4466") || !slices.Contains(args, CollectionName) || !slices.Contains(args, SceneName) {
 		t.Fatalf("args = %v", args)
 	}
 	waitFor(t, "the launch to finish", func() bool { return !f.manager.relauncher.IsLaunching() })

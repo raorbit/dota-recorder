@@ -26,12 +26,13 @@ import (
 // HiddenFlag starts the app in the tray with no window. The launch-at-login entry passes it.
 const HiddenFlag = "--hidden"
 
-// DryRunFlag ingests GSI and journals matches without ever starting OBS, so the app can watch matches
-// that the installed 0.1.x is recording.
+// DryRunFlag ingests GSI and journals matches without ever starting OBS. It was how the app watched
+// matches an installed 0.1.x was recording, while the two had folders and ports of their own. Under
+// the identity they now share it can't run beside 0.1.x, dry run or not.
 const DryRunFlag = "--dry-run"
 
 // windowClass names the app's Win32 windows. scripts/spike-gate.ps1 finds the tray by it.
-const windowClass = "DotarecGoWindow"
+const windowClass = "DotarecWindow"
 
 const (
 	// memoryReleaseDelay gives WebView2's teardown time to finish before memory is handed back.

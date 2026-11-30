@@ -13,7 +13,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 )
 
-const testPort = 3323
+const testPort = 3223
 
 func quietLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))

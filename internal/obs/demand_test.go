@@ -160,7 +160,7 @@ func (b *lockedBuffer) warningsContaining(text string) int {
 	return n
 }
 
-const testOBSExe = `C:\Users\me\AppData\Local\dota-recorder-go\obs\bin\64bit\obs64.exe`
+const testOBSExe = `C:\Users\me\AppData\Local\dota-recorder\obs\bin\64bit\obs64.exe`
 
 type healerFixture struct {
 	healer  *Healer

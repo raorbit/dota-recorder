@@ -1,6 +1,8 @@
 // Package appinfo is the app's identity: its name, the ports it claims and where it keeps its
-// files. Until cut-over these all differ from 0.1.x, so the two apps can run side by side without
-// touching each other's data, ports or install.
+// files. Since step 4 of the cut-over these are 0.1.x's own, so an install that updates into this app
+// keeps its library, its settings and its Dota cfg where they are. It also means this app and 0.1.x
+// can no longer run side by side: they would open one database and want the same ports. The identity
+// the two could share a machine under ended with commit fcaf846 (docs/M5-soak-and-cutover.md).
 package appinfo
 
 import (
@@ -15,17 +17,18 @@ import (
 const (
 	// ProductName is the name Windows shows for the app: the tray tooltip, the window title, the
 	// toast sender and the Add/Remove Programs entry.
-	ProductName = "Dota 2 Recorder (Go)"
+	ProductName = "Dota 2 Recorder"
 
-	// UniqueID keys the single-instance lock.
-	UniqueID = "dev.dotarec.recorder.go"
+	// UniqueID keys the single-instance lock. It is 0.1.x's appId.
+	UniqueID = "dev.dotarec.recorder"
 
-	// GSIPort is where Dota posts game state. 0.1.x uses 3223.
-	GSIPort = 3323
+	// GSIPort is where Dota posts game state. It is 0.1.x's port, the one the cfg that 0.1.x left
+	// in Dota's folder names.
+	GSIPort = 3223
 
-	// BridgePort serves the REST and WebSocket API to the window. 0.1.x uses 3224, and
-	// frontend/src/api/client.ts plus the CSP in frontend/index.html name this port too.
-	BridgePort = 3324
+	// BridgePort serves the REST and WebSocket API to the window. It is 0.1.x's port, and
+	// frontend/src/api/client.ts, wails-bridge.ts and the CSP in frontend/index.html name it too.
+	BridgePort = 3224
 
 	// OBSVersion is the bundled OBS. tools/fetch-obs downloads this one, and the first-run copy stamps
 	// it, so bumping it re-copies OBS on the next launch.
@@ -37,16 +40,19 @@ const (
 	// FFmpegEnv overrides which ffmpeg cuts clips. 0.1.x read the same variable.
 	FFmpegEnv = "DOTAREC_FFMPEG_PATH"
 
-	// ReleaseOwner and ReleaseRepo name the GitHub repository the app updates itself from.
+	// ReleaseOwner and ReleaseRepo name the GitHub repository the app updates itself from. It is the
+	// name 0.1.x's updater reads too, and this repository takes it only at the hand-over (step 7 of
+	// the cut-over). Until then that name is the 0.1.x repository, whose releases are all older than
+	// this app, so an installed copy finds nothing newer there and reports that it is up to date.
 	ReleaseOwner = "raorbit"
-	ReleaseRepo  = "dota-recorder-go"
+	ReleaseRepo  = "dota-recorder"
 
 	// uninstallerName is the file build/windows/installer.nsi writes beside the exe.
 	uninstallerName = "uninstall.exe"
 
-	dataDirName     = "dota-recorder-go"
+	dataDirName     = "dota-recorder"
 	databaseName    = "dota-recorder.sqlite"
-	videoFolderName = "Dota2RecGo"
+	videoFolderName = "Dota2Rec"
 )
 
 // Version is stamped at link time (see the Taskfile). A plain go build reports "dev".
@@ -77,7 +83,7 @@ func isInstalledVersion(version string) bool {
 	return version != "dev" && !strings.HasSuffix(version, "-dev") && !strings.HasSuffix(version, "-debug")
 }
 
-// DataDir returns %APPDATA%\dota-recorder-go.
+// DataDir returns %APPDATA%\dota-recorder, the folder 0.1.x keeps its library in.
 func DataDir() (string, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
@@ -101,14 +107,14 @@ func WebviewDataDir() (string, error) {
 	return underDataDir("webview2")
 }
 
-// DatabasePath returns the SQLite database file. Same file name as 0.1.x, so the one-time import at
-// cut-over is a copy, but never the same folder.
+// DatabasePath returns the SQLite database file. It is 0.1.x's own, the same file in the same folder,
+// so an install that updates into this app opens its library in place.
 func DatabasePath() (string, error) {
 	return underDataDir(databaseName)
 }
 
-// OBSDir returns the writable portable OBS, %LOCALAPPDATA%\dota-recorder-go\obs. It's large and can be
-// regenerated, so it doesn't belong in the roaming profile.
+// OBSDir returns the writable portable OBS, %LOCALAPPDATA%\dota-recorder\obs, which is also where
+// 0.1.x kept its copy. It's large and can be regenerated, so it doesn't belong in the roaming profile.
 func OBSDir() (string, error) {
 	base, err := os.UserCacheDir()
 	if err != nil {
@@ -117,9 +123,10 @@ func OBSDir() (string, error) {
 	return filepath.Join(base, dataDirName, "obs"), nil
 }
 
-// DefaultVideoDir returns where recordings go until the user picks somewhere else. It isn't 0.1.x's
-// Dota2Rec folder, because the orphan scan adopts any recording it finds in its own folders and would
-// claim 0.1.x's. The known-folder lookup follows a Videos folder the user has moved to another drive.
+// DefaultVideoDir returns where recordings go until the user picks somewhere else: Dota2Rec under
+// Videos, as in 0.1.x. The known-folder lookup follows a Videos folder the user has moved to another
+// drive, where 0.1.x always used the one under the user's profile. That only decides anything for a
+// settings.json that names no video folder, and 0.1.x writes its folder there on its first run.
 func DefaultVideoDir() (string, error) {
 	videos, err := windows.KnownFolderPath(windows.FOLDERID_Videos, 0)
 	if err == nil {
