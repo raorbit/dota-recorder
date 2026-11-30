@@ -106,9 +106,11 @@ func TestGeneratesAndPersistsCredentialsIdempotently(t *testing.T) {
 	}
 }
 
-func TestTheManagedPortIsNotTheOneZeroXUses(t *testing.T) {
+// Until the cut-over this was 4467, away from 0.1.x. An install that updates into this app has 4466
+// in its settings and in its firewall rule, so the managed port has to be that one.
+func TestTheManagedPortIsTheOneAnUpdatedInstallAlreadyUses(t *testing.T) {
 	if settings.ManagedOBSPort != 4466 {
-		t.Fatalf("port = %d: 4466 belongs to the installed 0.1.x", settings.ManagedOBSPort)
+		t.Fatalf("port = %d: an install that came from 0.1.x has 4466 in its settings and its firewall rule", settings.ManagedOBSPort)
 	}
 }
 
