@@ -127,7 +127,11 @@ func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 	})
 	// After an unattended update the new version comes back the way the old one was: in the tray.
 	// Read only now, so a second launch that exits inside shell.New can't use the marker up.
-	if update.ConsumeRelaunchHiddenMarker(options.DataDir, time.Now()) {
+	legacyUserData, err := appinfo.LegacyUserDataDir()
+	if err != nil {
+		logger.Warn("dotarec: 0.1.x's own folder can't be found, so nothing is taken over from it", "err", err)
+	}
+	if adoptLegacyShellState(logger, options.DataDir, legacyUserData, time.Now()) {
 		app.StartHidden()
 	}
 
@@ -158,6 +162,36 @@ func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 	servers.serve("gsi", gsiListener, recorder.GSIHandler())
 	startUpdater(updates, logger, app, prefs, options.DataDir, status)
 	return app.Run()
+}
+
+// adoptLegacyShellState takes over what 0.1.x's Electron shell kept in a folder of its own,
+// legacyDir, and this app keeps in dataDir, and reports whether this launch should stay in the tray.
+// It matters once, on the first launch after an install has updated into this app:
+//
+//   - app-prefs.json (launch at sign-in, auto-update) is copied across when this app has none. The
+//     shell reads it when it starts, so this has to run before then.
+//   - A fresh relaunch-hidden marker means the update was installed unattended, by either app, and the
+//     window stays closed. 0.1.x wrote its marker in its own folder, this app's updater writes it in
+//     dataDir. Both are read and removed, so one left behind can't hide a later launch.
+//
+// Nothing else in legacyDir is read, and nothing but the marker is removed from it. A blank legacyDir
+// skips it.
+func adoptLegacyShellState(logger *slog.Logger, dataDir, legacyDir string, now time.Time) (startHidden bool) {
+	startHidden = update.ConsumeRelaunchHiddenMarker(dataDir, now)
+	if legacyDir == "" {
+		return startHidden
+	}
+	switch copied, err := update.AdoptLegacyPrefs(dataDir, legacyDir); {
+	case err != nil:
+		logger.Warn("dotarec: could not take over 0.1.x's preferences; launch at sign-in and auto-update start from their defaults", "err", err)
+	case copied:
+		logger.Info("dotarec: took over 0.1.x's launch-at-sign-in and auto-update preferences", "from", legacyDir)
+	}
+	if update.ConsumeRelaunchHiddenMarker(legacyDir, now) {
+		logger.Info("dotarec: 0.1.x installed this version unattended, staying in the tray")
+		startHidden = true
+	}
+	return startHidden
 }
 
 // statusReading picks out what the shell reads of the recorder: the background toasts and the gates

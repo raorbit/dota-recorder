@@ -3,6 +3,8 @@ package update
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -79,6 +81,63 @@ func (p *Prefs) SetBool(key string, value, def bool) bool {
 	all[key] = encoded
 	_ = p.write(all)
 	return boolOr(p.read()[key], def)
+}
+
+// maxLegacyPrefs is far more than a preferences file holds. Anything larger isn't one.
+const maxLegacyPrefs = 1 << 20
+
+// AdoptLegacyPrefs copies 0.1.x's app-prefs.json from legacyDir into dir when dir has none, and
+// reports whether it did. 0.1.x kept the file in Electron's own folder rather than beside
+// settings.json, where this app looks, under the same name and with the same two keys. Without the
+// copy, an install that updates into this app loses launch at sign-in without being told: the
+// installer removes 0.1.x's sign-in entry, this app's default is off, and no match is recorded after
+// the next restart until someone notices. Auto-update turned off would come back on the same way.
+//
+// It never replaces a file dir already has, so it happens once: from then on the preferences are this
+// app's own, and what 0.1.x's folder holds no longer matters. A legacy file that isn't there is not
+// an error. One that isn't a JSON object is left where it is: 0.1.x read such a file as its
+// defaults, and so does Prefs with no file at all.
+func AdoptLegacyPrefs(dir, legacyDir string) (bool, error) {
+	target := filepath.Join(dir, PrefsFileName)
+	if _, err := os.Lstat(target); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("look for %s: %w", target, err)
+	}
+	source := filepath.Join(legacyDir, PrefsFileName)
+	info, err := os.Stat(source)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look for %s: %w", source, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxLegacyPrefs {
+		return false, nil
+	}
+	content, err := os.ReadFile(source)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", source, err)
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(content, &keys) != nil || keys == nil {
+		return false, nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false, fmt.Errorf("create %s: %w", dir, err)
+	}
+	// Through a temporary file, as Prefs writes: a crash mid-copy must not leave half a file that
+	// then counts as this app's own and is never copied again.
+	tmp := target + ".tmp"
+	if err := os.WriteFile(tmp, content, 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("copy %s: %w", source, err)
+	}
+	if err := os.Rename(tmp, target); err != nil {
+		_ = os.Remove(tmp)
+		return false, fmt.Errorf("copy %s: %w", source, err)
+	}
+	return true, nil
 }
 
 func boolOr(raw json.RawMessage, def bool) bool {

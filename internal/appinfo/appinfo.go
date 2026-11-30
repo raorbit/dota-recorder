@@ -92,6 +92,19 @@ func DataDir() (string, error) {
 	return filepath.Join(base, dataDirName), nil
 }
 
+// LegacyUserDataDir returns %APPDATA%\@dota-recorder\app, the folder Electron gave 0.1.x for its own
+// state, named after its package, @dota-recorder/app. 0.1.x's core kept the library in DataDir, but
+// its Electron shell kept two files there that this app keeps in DataDir: app-prefs.json and the
+// relaunch-hidden marker. The first launch after an install has updated into this app reads both
+// from here (cmd/dotarec), and nothing else in it is touched.
+func LegacyUserDataDir() (string, error) {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("locate the user config dir: %w", err)
+	}
+	return filepath.Join(base, "@dota-recorder", "app"), nil
+}
+
 // LogDir returns the directory holding the app's log file.
 func LogDir() (string, error) {
 	return underDataDir("log")
