@@ -198,6 +198,10 @@ func (s *Server) patchMatch(w http.ResponseWriter, r *http.Request) error {
 // through the DeleteQueue: answered with what it did when it ran within half a minute, else 202
 // {"outcome":"queued"} and done once the lock frees. Wherever it ran, the match.deleted frame
 // afterwards ({id, outcome}) tells every open view, as deleteClip's does.
+//
+// A recording that came with an imported library is refused with a 409 and nothing changes (see
+// refuseImportedMatch). It is refused here, before the queue, so that a selection of them is answered
+// at once and the window can say how many were left; the delete under the lock asks again.
 func (s *Server) deleteMatch(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
@@ -205,6 +209,9 @@ func (s *Server) deleteMatch(w http.ResponseWriter, r *http.Request) error {
 	}
 	probe, err := s.findMatch(r.Context(), id)
 	if err != nil {
+		return err
+	}
+	if err := s.refuseImportedMatch(r.Context(), probe); err != nil {
 		return err
 	}
 
@@ -240,6 +247,9 @@ func (s *Server) deleteMatchUnderLock(ctx context.Context, id, createdAt int64) 
 	if match.CreatedAt != createdAt {
 		return "deleted", nil
 	}
+	if err := s.refuseImportedMatch(ctx, match); err != nil {
+		return "", err
+	}
 	s.deleteFileQuietly(match.VideoPath, "match")
 	s.deleteFileQuietly(match.ThumbPath, "match")
 	// Every other delete of a row holds the lock too, so the id still names this recording below.
@@ -274,8 +284,9 @@ func (s *Server) deleteFileQuietly(path, owner string) {
 		return
 	}
 	if current.IsReadOnly(path) {
-		// The row goes from this library and the file stays where another app keeps it.
-		s.log.Info("bridge: leaving a file in a read-only folder", "file", path, "owner", owner)
+		// The delete of a row with such a file is refused before it gets here. This is the last
+		// guard, for a folder made read-only between that check and this line.
+		s.log.Warn("bridge: not deleting a file in a read-only folder", "file", path, "owner", owner)
 		return
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {

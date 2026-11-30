@@ -165,7 +165,7 @@ func (s *Server) patchClip(w http.ResponseWriter, r *http.Request) error {
 // the archiver moves clips like any other file. Like deleteMatch it goes through the DeleteQueue, so
 // it answers 204 once done, or 202 {"outcome":"queued"} while it waits for the lock. The frame
 // afterwards tells every open view, since a delete can start in the player's strip or the Clips bucket
-// and neither polls.
+// and neither polls. A clip that came with an imported library is refused as such a recording is.
 func (s *Server) deleteClip(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
@@ -173,6 +173,9 @@ func (s *Server) deleteClip(w http.ResponseWriter, r *http.Request) error {
 	}
 	probe, err := s.findClip(r.Context(), id)
 	if err != nil {
+		return err
+	}
+	if err := s.refuseImportedClip(r.Context(), probe); err != nil {
 		return err
 	}
 
@@ -211,6 +214,9 @@ func (s *Server) deleteClipUnderLock(ctx context.Context, id, createdAt, parentM
 	}
 	if clip.CreatedAt != createdAt || clip.ParentMatchID != parentMatchID {
 		return nil
+	}
+	if err := s.refuseImportedClip(ctx, clip); err != nil {
+		return err
 	}
 	s.deleteFileQuietly(clip.VideoPath, "clip")
 	s.deleteFileQuietly(clip.ThumbPath, "clip")

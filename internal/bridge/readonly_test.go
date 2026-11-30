@@ -2,8 +2,10 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,9 +39,19 @@ func TestARecordingInAReadOnlyFolderPlays(t *testing.T) {
 	}
 }
 
-// The library was imported from another app that still owns the files. Deleting here takes the row
-// out of this library and leaves the recording where it is.
-func TestDeletingAMatchInAReadOnlyFolderDropsTheRowAndKeepsTheFiles(t *testing.T) {
+// wantRefusedAsImported checks a delete was answered 409 with the message for an imported row.
+func wantRefusedAsImported(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	wantStatus(t, rec, http.StatusConflict)
+	if message := failureMessage(t, rec); !strings.Contains(message, "imported from another app's library") {
+		t.Fatalf("message = %q", message)
+	}
+}
+
+// The library was imported from another app that still owns the files. A delete here could only take
+// the row out of this library: the recording would stay on disk and in the other app's library, and
+// the window would show it as deleted. So it is refused and nothing changes.
+func TestDeletingAnImportedMatchIsRefusedAndChangesNothing(t *testing.T) {
 	f := newFixture(t)
 	library := readOnlyLibrary(t, f)
 	video := writeFile(t, filepath.Join(library, "imported.mp4"), testBytes(3))
@@ -48,31 +60,151 @@ func TestDeletingAMatchInAReadOnlyFolderDropsTheRowAndKeepsTheFiles(t *testing.T
 
 	rec := f.do(http.MethodDelete, fmt.Sprintf("/matches/%d", id), nil)
 
-	wantStatus(t, rec, http.StatusOK)
-	if _, err := f.db.FindMatch(context.Background(), id); err == nil {
-		t.Fatal("the row is still there")
+	wantRefusedAsImported(t, rec)
+	got, err := f.db.FindMatch(context.Background(), id)
+	if err != nil {
+		t.Fatalf("the row went: %v", err)
+	}
+	if got.VideoPath != video || got.ThumbPath != thumb {
+		t.Fatalf("the row lost its files: video %q, thumbnail %q", got.VideoPath, got.ThumbPath)
 	}
 	if !fileExists(video) || !fileExists(thumb) {
 		t.Fatal("a file in the read-only folder was deleted")
 	}
 }
 
-func TestDeletingAClipInAReadOnlyFolderDropsTheRowAndKeepsTheFiles(t *testing.T) {
+// With a clip cut from it the row would stay and only lose its video. That is as wrong: the file
+// would still be there.
+func TestDeletingAnImportedMatchWithAClipIsRefusedToo(t *testing.T) {
+	f := newFixture(t)
+	library := readOnlyLibrary(t, f)
+	video := writeFile(t, filepath.Join(library, "imported.mp4"), testBytes(3))
+	id := f.insertMatch(store.NewMatch{VideoPath: video})
+	f.insertClip(store.NewClip{ParentMatchID: id, EndOffsetS: 5, VideoPath: f.storedFile("clips/cut-here.mp4", 3)})
+
+	rec := f.do(http.MethodDelete, fmt.Sprintf("/matches/%d", id), nil)
+
+	wantRefusedAsImported(t, rec)
+	got, err := f.db.FindMatch(context.Background(), id)
+	if err != nil {
+		t.Fatalf("the row went: %v", err)
+	}
+	if got.VideoPath != video {
+		t.Fatalf("the row's video is %q, want it kept", got.VideoPath)
+	}
+}
+
+// A row the import brought without a recording has no file to tell it by. It sits below a row that
+// has one, which no row made here can.
+func TestDeletingAnImportedMatchWithNoRecordingIsRefused(t *testing.T) {
+	f := newFixture(t)
+	library := readOnlyLibrary(t, f)
+	bare := f.insertMatch(store.NewMatch{})
+	f.insertMatch(store.NewMatch{VideoPath: writeFile(t, filepath.Join(library, "later.mp4"), testBytes(3))})
+
+	rec := f.do(http.MethodDelete, fmt.Sprintf("/matches/%d", bare), nil)
+
+	wantRefusedAsImported(t, rec)
+	if matchIsGone(t, f, bare) {
+		t.Fatal("the row went")
+	}
+}
+
+func TestARecordingMadeHereStillDeletesBesideAnImportedLibrary(t *testing.T) {
+	f := newFixture(t)
+	library := readOnlyLibrary(t, f)
+	imported := writeFile(t, filepath.Join(library, "imported.mp4"), testBytes(3))
+	f.insertMatch(store.NewMatch{VideoPath: imported})
+	video := f.storedFile("own.mp4", 3)
+	own := f.insertMatch(store.NewMatch{VideoPath: video})
+	// One of this app's that left no file, a failed recording say. It came after the import.
+	bare := f.insertMatch(store.NewMatch{})
+
+	for name, id := range map[string]int64{"with its file": own, "without a file": bare} {
+		if got := deleteMatchRoute(t, f, id); got != "deleted" {
+			t.Errorf("%s: outcome = %q, want deleted", name, got)
+		}
+		if !matchIsGone(t, f, id) {
+			t.Errorf("%s: the row is still there", name)
+		}
+	}
+	if fileExists(video) {
+		t.Error("this app's recording is still on disk")
+	}
+	if !fileExists(imported) {
+		t.Error("the imported recording was deleted")
+	}
+}
+
+func TestDeletingAnImportedClipIsRefusedAndChangesNothing(t *testing.T) {
 	f := newFixture(t)
 	library := readOnlyLibrary(t, f)
 	video := writeFile(t, filepath.Join(library, "clip.mp4"), testBytes(3))
 	thumb := writeFile(t, filepath.Join(library, "clip.jpg"), testBytes(1))
 	parent := f.insertMatch(store.NewMatch{})
+	// One the import brought without a file: a cut that failed in the other app.
+	bare := f.insertClip(store.NewClip{ParentMatchID: parent, EndOffsetS: 5, Status: "failed"})
 	id := f.insertClip(store.NewClip{ParentMatchID: parent, EndOffsetS: 5, VideoPath: video, ThumbPath: thumb})
 
-	rec := f.do(http.MethodDelete, fmt.Sprintf("/clips/%d", id), nil)
+	for name, clip := range map[string]int64{"with its file": id, "without a file": bare} {
+		rec := f.do(http.MethodDelete, fmt.Sprintf("/clips/%d", clip), nil)
 
-	wantStatus(t, rec, http.StatusNoContent)
-	if _, err := f.db.FindClip(context.Background(), id); err == nil {
-		t.Fatal("the row is still there")
+		wantRefusedAsImported(t, rec)
+		if _, err := f.db.FindClip(context.Background(), clip); err != nil {
+			t.Errorf("%s: the row went: %v", name, err)
+		}
 	}
 	if !fileExists(video) || !fileExists(thumb) {
 		t.Fatal("a file in the read-only folder was deleted")
+	}
+}
+
+func TestAClipCutHereFromAnImportedMatchStillDeletes(t *testing.T) {
+	f := newFixture(t)
+	library := readOnlyLibrary(t, f)
+	parent := f.insertMatch(store.NewMatch{VideoPath: writeFile(t, filepath.Join(library, "imported.mp4"), testBytes(3))})
+	f.insertClip(store.NewClip{ParentMatchID: parent, EndOffsetS: 5, VideoPath: writeFile(t, filepath.Join(library, "clip.mp4"), testBytes(3))})
+	video := f.storedFile("clips/cut-here.mp4", 3)
+	own := f.insertClip(store.NewClip{ParentMatchID: parent, EndOffsetS: 5, VideoPath: video})
+	// A cut made here that failed and left no file.
+	bare := f.insertClip(store.NewClip{ParentMatchID: parent, EndOffsetS: 5, Status: "failed"})
+
+	for name, clip := range map[string]int64{"with its file": own, "without a file": bare} {
+		rec := f.do(http.MethodDelete, fmt.Sprintf("/clips/%d", clip), nil)
+
+		wantStatus(t, rec, http.StatusNoContent)
+		if _, err := f.db.FindClip(context.Background(), clip); err == nil {
+			t.Errorf("%s: the row is still there", name)
+		}
+	}
+	if fileExists(video) {
+		t.Error("the clip cut here is still on disk")
+	}
+}
+
+// The request is refused before it reaches the queue. The delete under the lock is the one that
+// acts, so it asks again.
+func TestTheDeleteUnderTheLockRefusesAnImportedRowToo(t *testing.T) {
+	f := newFixture(t)
+	library := readOnlyLibrary(t, f)
+	match := f.insertMatch(store.NewMatch{VideoPath: writeFile(t, filepath.Join(library, "imported.mp4"), testBytes(3)), CreatedAt: 7})
+	clip := f.insertClip(store.NewClip{ParentMatchID: match, EndOffsetS: 5, VideoPath: writeFile(t, filepath.Join(library, "clip.mp4"), testBytes(3)), CreatedAt: 8})
+	ctx := context.Background()
+
+	_, matchErr := f.server.deleteMatchUnderLock(ctx, match, 7)
+	clipErr := f.server.deleteClipUnderLock(ctx, clip, 8, match)
+
+	for name, err := range map[string]error{"the recording": matchErr, "the clip": clipErr} {
+		var refused *apiError
+		if !errors.As(err, &refused) || refused.status != http.StatusConflict {
+			t.Errorf("%s: err = %v, want a 409", name, err)
+		}
+	}
+	if _, err := f.db.FindMatch(ctx, match); err != nil {
+		t.Errorf("the recording's row went: %v", err)
+	}
+	if _, err := f.db.FindClip(ctx, clip); err != nil {
+		t.Errorf("the clip's row went: %v", err)
 	}
 }
 
