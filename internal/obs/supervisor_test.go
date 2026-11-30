@@ -629,7 +629,6 @@ func newOnDemandFixture() *onDemandFixture {
 		isRunning:   func() bool { return f.running },
 		isLaunching: func() bool { return f.launching },
 		canLaunch:   func() bool { return f.canLaunch },
-		isBlocked:   func() bool { return false },
 		launch: func() {
 			f.launches++
 			if !f.failSpawn {
@@ -845,40 +844,6 @@ func TestDropsATickThatOverlapsASlowOne(t *testing.T) {
 func TestHealSpacingOutlastsTheStableWindow(t *testing.T) {
 	if healerMinInterval < obsStable+30*time.Second {
 		t.Fatalf("a heal every %v lands inside the %v stability window and would read as a crash loop", healerMinInterval, obsStable)
-	}
-}
-
-func TestOBSStaysDownWhileAnotherRecorderIsCapturingDotaAndLaunchesOnceItsGone(t *testing.T) {
-	var logged int
-	blocked := true
-	var launches int
-	d := newDemandController(demandDeps{
-		readStatus:     func() demandReading { return demandReading{wanted: true} },
-		isRunning:      func() bool { return false },
-		isLaunching:    func() bool { return false },
-		canLaunch:      func() bool { return true },
-		isBlocked:      func() bool { return blocked },
-		launch:         func() { launches++ },
-		stop:           func() {},
-		resetBudget:    func() {},
-		isShuttingDown: func() bool { return false },
-		log:            func(string) { logged++ },
-		now:            func() time.Duration { return time.Second },
-	})
-
-	d.Tick()
-	d.Tick()
-	if launches != 0 {
-		t.Fatalf("launches = %d", launches)
-	}
-	if logged != 1 {
-		t.Fatalf("logged = %d, want the notice once", logged)
-	}
-
-	blocked = false
-	d.Tick()
-	if launches != 1 {
-		t.Fatalf("launches = %d", launches)
 	}
 }
 

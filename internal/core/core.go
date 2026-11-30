@@ -11,7 +11,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/raorbit/dota-recorder-go/internal/appinfo"
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
 	"github.com/raorbit/dota-recorder-go/internal/clip"
 	"github.com/raorbit/dota-recorder-go/internal/clock"
@@ -425,14 +424,13 @@ func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
 	l.demand = obs.NewDemand(heartbeat, l.health, machine, l.clock, l.log)
 	l.scheduler = obs.NewScheduler(l.controller, l.health, l.demand, l.hub, l.log)
 	options := obs.ManagerOptions{
-		Layout:        l.layout,
-		Password:      func() string { return l.config.Get().OBSPassword },
-		Port:          func() int { return l.config.Get().OBSPort },
-		Demand:        l.demand,
-		Health:        l.health,
-		Machine:       machine,
-		Log:           func(line string) { l.log.Info("obs-process: " + line) },
-		LaunchBlocked: legacyIsCapturingDota,
+		Layout:   l.layout,
+		Password: func() string { return l.config.Get().OBSPassword },
+		Port:     func() int { return l.config.Get().OBSPort },
+		Demand:   l.demand,
+		Health:   l.health,
+		Machine:  machine,
+		Log:      func(line string) { l.log.Info("obs-process: " + line) },
 		// A start waiting on an OBS that crashed hears of it at once, and doesn't heal the relaunch.
 		OnUnexpectedExit: l.controller.NoteOBSExited,
 	}
@@ -486,16 +484,4 @@ func (l *liveOBS) shutdown() {
 	// Before the socket closes, so the client sees OBS go away rather than the reverse.
 	l.manager.Shutdown()
 	l.controller.Close()
-}
-
-// legacyIsCapturingDota reports that the installed 0.1.x app and Dota are both running. 0.1.x's Game
-// Capture is then hooked into Dota, and a second one would conflict with it and could cost that
-// recording its picture. Remove at cut-over.
-func legacyIsCapturingDota() bool {
-	legacy, err := procs.IsExecutableRunning(appinfo.LegacyExecutable)
-	if err != nil || !legacy {
-		return false
-	}
-	game, err := procs.IsExecutableRunning(obs.GameExe)
-	return err == nil && game
 }

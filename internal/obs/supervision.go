@@ -182,7 +182,6 @@ type demandDeps struct {
 	isRunning      func() bool
 	isLaunching    func() bool
 	canLaunch      func() bool
-	isBlocked      func() bool
 	launch         func()
 	stop           func()
 	resetBudget    func()
@@ -198,7 +197,6 @@ type demandController struct {
 	lastLaunchAt *time.Duration
 	ticking      atomic.Bool
 	loggedGaveUp bool
-	loggedBlock  bool
 }
 
 func newDemandController(deps demandDeps) *demandController {
@@ -241,14 +239,6 @@ func (d *demandController) ensureRunning(now time.Duration) {
 	if d.deps.isRunning() || d.deps.isLaunching() {
 		return
 	}
-	if d.deps.isBlocked() {
-		if !d.loggedBlock {
-			d.loggedBlock = true
-			d.deps.log("OBS is needed but another recorder is capturing Dota, leaving it down")
-		}
-		return
-	}
-	d.loggedBlock = false
 	if !d.deps.canLaunch() {
 		if !d.loggedGaveUp {
 			d.loggedGaveUp = true
@@ -274,9 +264,6 @@ type ManagerOptions struct {
 	Health   *Health
 	Machine  fsmView
 	Log      func(string)
-	// LaunchBlocked reports that OBS mustn't launch right now, because two Game Captures on one Dota
-	// conflict. Optional.
-	LaunchBlocked func() bool
 	// OnUnexpectedExit runs when OBS exits without a stop request, before it's relaunched. Optional.
 	OnUnexpectedExit func()
 
@@ -304,9 +291,6 @@ func NewManager(opts ManagerOptions) *Manager {
 		start := time.Now()
 		opts.now = func() time.Duration { return time.Since(start) }
 	}
-	if opts.LaunchBlocked == nil {
-		opts.LaunchBlocked = func() bool { return false }
-	}
 	m := &Manager{opts: opts}
 	m.relauncher = newRelauncher(relaunchDeps{
 		start:          m.startSupervisor,
@@ -319,7 +303,6 @@ func NewManager(opts ManagerOptions) *Manager {
 		isRunning:      m.isRunning,
 		isLaunching:    m.relauncher.IsLaunching,
 		canLaunch:      func() bool { return !m.relauncher.HasGivenUp() },
-		isBlocked:      opts.LaunchBlocked,
 		launch:         func() { go m.relauncher.Launch() },
 		stop:           m.stopSupervisor,
 		resetBudget:    m.relauncher.ResetBudget,
