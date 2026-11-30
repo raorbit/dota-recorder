@@ -23,9 +23,9 @@ describe('createBridge', () => {
   it('points at the Go bridge and carries the token', () => {
     const bridge = createBridge('secret');
 
-    expect(bridge.bridgeBase).toBe('http://127.0.0.1:3324');
-    expect(bridge.healthUrl).toBe('http://127.0.0.1:3324/health');
-    expect(bridge.wsUrl).toBe('ws://127.0.0.1:3324/ws');
+    expect(bridge.bridgeBase).toBe('http://127.0.0.1:3224');
+    expect(bridge.healthUrl).toBe('http://127.0.0.1:3224/health');
+    expect(bridge.wsUrl).toBe('ws://127.0.0.1:3224/ws');
     expect(bridge.bridgeToken).toBe('secret');
   });
 

@@ -4,18 +4,20 @@
 //
 // The app must be running first:  task dev   (or  bin/dotarec.exe, with --dry-run to leave OBS out)
 //
-// It posts to THIS app's port, 3323. The installed 0.1.x listens on 3223, and a replayed match sent
-// there would start and stop a real recording in it, so never point this at 3223 by habit.
+// It posts to this app's port, 3223, which since the cut-over is the port an installed 0.1.x
+// listens on too. Whichever of the two is running takes the frames, and a replayed match starts and
+// stops a real recording in it, in the real library. Run it against a dry run, or on a Windows user
+// with nothing to lose.
 //
 // Usage:
 //   node scripts/gsi-replay.mjs                         # heartbeat scenario (default) — safe, no OBS needed
 //   node scripts/gsi-replay.mjs --scenario=match        # full match: arm → record → 2 kills + 1 death → finalize (needs OBS up)
 //   node scripts/gsi-replay.mjs --scenario=match --match-id=7891234567
-//   node scripts/gsi-replay.mjs --hz=10 --host=127.0.0.1 --port=3323
+//   node scripts/gsi-replay.mjs --hz=10 --host=127.0.0.1 --port=3223
 //   node scripts/gsi-replay.mjs --token=abc123          # send auth.token=abc123 (override)
 //   node scripts/gsi-replay.mjs --no-token              # force NO token even if settings.json has one
 //
-// Auth: by default the token is auto-read from %APPDATA%/dota-recorder-go/settings.json
+// Auth: by default the token is auto-read from %APPDATA%/dota-recorder/settings.json
 // (gsiAuthToken). A blank/absent token is fine — the core accepts unauthenticated frames
 // when no token is configured (migration safety). If you've run GSI setup, the configured
 // token is picked up automatically so frames aren't dropped.
@@ -41,7 +43,7 @@ const args = Object.fromEntries(
   }),
 );
 const HOST = args.host ?? '127.0.0.1';
-const PORT = Number(args.port ?? 3323);
+const PORT = Number(args.port ?? 3223);
 const HZ = Math.max(1, Number(args.hz ?? 10));
 const SCENARIO = String(args.scenario ?? 'heartbeat');
 const MATCH_ID = String(args['match-id'] ?? '0');
@@ -59,7 +61,7 @@ function resolveToken() {
   try {
     const appData =
       process.env.APPDATA || path.join(process.env.USERPROFILE || '.', 'AppData', 'Roaming');
-    const file = path.join(appData, 'dota-recorder-go', 'settings.json');
+    const file = path.join(appData, 'dota-recorder', 'settings.json');
     const json = JSON.parse(readFileSync(file, 'utf8'));
     if (json && typeof json.gsiAuthToken === 'string' && json.gsiAuthToken.trim()) {
       console.log('Using gsiAuthToken from settings.json');
@@ -167,7 +169,7 @@ async function heartbeat() {
   );
   // Non-arming state + activity 'menu' → never arms (isArmState=false, not GAME_IN_PROGRESS+playing).
   await repeat('idle', 15, { gameState: 'DOTA_GAMERULES_STATE_INIT', activity: 'menu' });
-  console.log('\nDone. Check: GET http://%s:%d/status → gsi.connected should be true', HOST, 3324);
+  console.log('\nDone. Check: GET http://%s:%d/status → gsi.connected should be true', HOST, 3224);
   console.log(
     '(give it a few seconds; the heartbeat goes stale after the configured GSI-silence grace).',
   );
@@ -204,7 +206,7 @@ async function match() {
     clock: 420,
   });
 
-  console.log('\nDone. Expect in the app log (%APPDATA%/dota-recorder-go/log):');
+  console.log('\nDone. Expect in the app log (%APPDATA%/dota-recorder/log):');
   console.log('  "fsm: recording started"  then  "fsm: recording finalized" with markers=3');
   console.log('The match appears in the library under Unsorted; open it and click a marker.');
 }

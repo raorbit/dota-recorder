@@ -84,9 +84,9 @@ public static class Win32 {
 }
 '@
 
-$windowClass = 'DotarecGoWindow'    # internal/shell's windowClass
-$productName = 'Dota 2 Recorder (Go)'
-$logPath = Join-Path $env:APPDATA 'dota-recorder-go\log\dotarec.log'
+$windowClass = 'DotarecWindow'    # internal/shell's windowClass
+$productName = 'Dota 2 Recorder'
+$logPath = Join-Path $env:APPDATA 'dota-recorder\log\dotarec.log'
 $WM_CLOSE = 0x0010
 $WM_COMMAND = 0x0111
 $WM_LBUTTONUP = 0x0202
@@ -278,7 +278,7 @@ if ($null -eq $quit) {
   Report 'tray menu: Quit' $false 'the app was still running 10 s later'
   Stop-App $app
 } else {
-  $ports = @(Get-NetTCPConnection -State Listen -LocalPort 3323, 3324 -ErrorAction SilentlyContinue).Count
+  $ports = @(Get-NetTCPConnection -State Listen -LocalPort 3223, 3224 -ErrorAction SilentlyContinue).Count
   Report 'tray menu: Quit' (($app.ExitCode -eq 0) -and ($ports -eq 0)) `
     ("exited in {0:N2} s with code {1}, {2} of the app's ports still listening" -f $quit, $app.ExitCode, $ports)
 }

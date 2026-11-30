@@ -18,19 +18,19 @@ afterEach(() => {
 
 describe('fetchGsiInfo', () => {
   it('returns the listener address the core reports', async () => {
-    answer({ listenerUri: 'http://127.0.0.1:3323/gsi' });
-    await expect(fetchGsiInfo()).resolves.toEqual({ listenerUri: 'http://127.0.0.1:3323/gsi' });
+    answer({ listenerUri: 'http://127.0.0.1:3223/gsi' });
+    await expect(fetchGsiInfo()).resolves.toEqual({ listenerUri: 'http://127.0.0.1:3223/gsi' });
   });
 
   it('asks the setup route for it', async () => {
-    answer({ listenerUri: 'http://127.0.0.1:3323/gsi' });
+    answer({ listenerUri: 'http://127.0.0.1:3223/gsi' });
     await fetchGsiInfo();
     const url = String(vi.mocked(fetch).mock.calls[0][0]);
     expect(url.endsWith('/setup/gsi')).toBe(true);
   });
 
   it('rejects a body without a usable address rather than showing a wrong one', async () => {
-    for (const body of [{}, { listenerUri: 3323 }, { listenerUri: '  ' }, null]) {
+    for (const body of [{}, { listenerUri: 3223 }, { listenerUri: '  ' }, null]) {
       answer(body);
       await expect(fetchGsiInfo()).rejects.toThrow('malformed /setup/gsi payload');
     }

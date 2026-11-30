@@ -148,7 +148,7 @@ describe('afterStripClipDelete', () => {
 describe('releaseVideo', () => {
   it('pauses a loaded element, drops its src and reloads it empty', () => {
     // Removing the attribute alone keeps the old resource playing; the load() is what lets it go.
-    const v = fakeVideo('http://127.0.0.1:3324/matches/1/video/stream?token=t');
+    const v = fakeVideo('http://127.0.0.1:3224/matches/1/video/stream?token=t');
     expect(releaseVideo(v)).toBe(true);
     expect(v.calls).toEqual(['pause', 'removeAttribute:src', 'load']);
   });

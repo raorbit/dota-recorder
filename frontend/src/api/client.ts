@@ -3,8 +3,8 @@
 //
 // Endpoints resolve from window.dotarec when present (the app's window), falling
 // back to the known loopback defaults (a plain browser).
-const DEFAULT_BRIDGE_BASE = 'http://127.0.0.1:3324';
-const DEFAULT_WS_URL = 'ws://127.0.0.1:3324/ws';
+const DEFAULT_BRIDGE_BASE = 'http://127.0.0.1:3224';
+const DEFAULT_WS_URL = 'ws://127.0.0.1:3224/ws';
 
 function bridgeBase(): string {
   return window.dotarec?.bridgeBase ?? DEFAULT_BRIDGE_BASE;
@@ -522,7 +522,7 @@ export interface GsiManualInstructions {
   readonly targetDir: string | null;
 }
 
-// GET /setup/gsi — the address the GSI cfg points Dota at (e.g. "http://127.0.0.1:3323/gsi"),
+// GET /setup/gsi — the address the GSI cfg points Dota at (e.g. "http://127.0.0.1:3223/gsi"),
 // exactly as the cfg carries it. Read-only: unlike the manual instructions it mints no token.
 export interface GsiInfo {
   readonly listenerUri: string;

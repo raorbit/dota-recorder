@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Prints the memory footprint of a running Dota 2 Recorder (Go), process by process.
+Prints the memory footprint of a running Dota 2 Recorder, process by process.
 
 .DESCRIPTION
 Walks the process tree under the app's main process -- dotarec.exe, the WebView2 processes it hosts

@@ -4,14 +4,14 @@ import { Events } from '@wailsio/runtime';
 import { Host } from '../../bindings/github.com/raorbit/dota-recorder-go/internal/shell';
 import type { DotaRecBridge, UpdateState } from './bridge-contract';
 
-const BRIDGE_BASE = 'http://127.0.0.1:3324';
+const BRIDGE_BASE = 'http://127.0.0.1:3224';
 const UPDATE_STATE_EVENT = 'updates:state';
 
 export function createBridge(bridgeToken: string): DotaRecBridge {
   return {
     bridgeBase: BRIDGE_BASE,
     healthUrl: `${BRIDGE_BASE}/health`,
-    wsUrl: 'ws://127.0.0.1:3324/ws',
+    wsUrl: 'ws://127.0.0.1:3224/ws',
     bridgeToken,
     selectFolder: () => Host.SelectFolder(),
     getLaunchAtLogin: () => Host.GetLaunchAtLogin(),
