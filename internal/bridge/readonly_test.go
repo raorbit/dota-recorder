@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
@@ -117,7 +119,9 @@ func TestARecordingMadeHereStillDeletesBesideAnImportedLibrary(t *testing.T) {
 	f.insertMatch(store.NewMatch{VideoPath: imported})
 	video := f.storedFile("own.mp4", 3)
 	own := f.insertMatch(store.NewMatch{VideoPath: video})
-	// One of this app's that left no file, a failed recording say. It came after the import.
+	// One of this app's that left no file, a failed recording say. It came after the import. A row
+	// the import brought without a file, above every imported row that has one, looks the same and
+	// is deleted the same: the one case the id can't tell.
 	bare := f.insertMatch(store.NewMatch{})
 
 	for name, id := range map[string]int64{"with its file": own, "without a file": bare} {
@@ -205,6 +209,95 @@ func TestTheDeleteUnderTheLockRefusesAnImportedRowToo(t *testing.T) {
 	}
 	if _, err := f.db.FindClip(ctx, clip); err != nil {
 		t.Errorf("the clip's row went: %v", err)
+	}
+}
+
+// A recording whose video is gone can still name its thumbnail. That is enough to tell by.
+func TestDeletingAnImportedMatchWithOnlyAThumbnailIsRefused(t *testing.T) {
+	f := newFixture(t)
+	library := readOnlyLibrary(t, f)
+	thumb := writeFile(t, filepath.Join(library, "imported.jpg"), testBytes(1))
+	id := f.insertMatch(store.NewMatch{ThumbPath: thumb})
+
+	rec := f.do(http.MethodDelete, fmt.Sprintf("/matches/%d", id), nil)
+
+	wantRefusedAsImported(t, rec)
+	if matchIsGone(t, f, id) || !fileExists(thumb) {
+		t.Fatal("the row or its thumbnail went")
+	}
+}
+
+// The other app's settings name the folders it uses now. A recording it made in a folder they no
+// longer name lies outside every folder this app knows: its file would be left like one in a
+// read-only folder, and nothing about its path says whose it is. Its id does.
+func TestDeletingAnImportedMatchOutsideEveryFolderIsRefused(t *testing.T) {
+	f := newFixture(t)
+	library := readOnlyLibrary(t, f)
+	video := writeFile(t, filepath.Join(t.TempDir(), "old-folder.mp4"), testBytes(3))
+	id := f.insertMatch(store.NewMatch{VideoPath: video})
+	f.insertMatch(store.NewMatch{VideoPath: writeFile(t, filepath.Join(library, "later.mp4"), testBytes(3))})
+
+	rec := f.do(http.MethodDelete, fmt.Sprintf("/matches/%d", id), nil)
+
+	wantRefusedAsImported(t, rec)
+	got, err := f.db.FindMatch(context.Background(), id)
+	if err != nil {
+		t.Fatalf("the row went: %v", err)
+	}
+	if got.VideoPath != video || !fileExists(video) {
+		t.Fatalf("the row's video is %q, on disk: %v", got.VideoPath, fileExists(video))
+	}
+}
+
+// A refused delete is over when it is answered. It doesn't wait behind a storage pass, nothing is
+// left in the queue, and no view is told a row went.
+func TestARefusedDeleteIsNotQueuedAndAnnouncesNothing(t *testing.T) {
+	f := newFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	library := readOnlyLibrary(t, f)
+	id := f.insertMatch(store.NewMatch{VideoPath: writeFile(t, filepath.Join(library, "imported.mp4"), testBytes(3))})
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	rec := answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", id)), hubTestTimeout)
+
+	wantRefusedAsImported(t, rec)
+	if got := f.server.deletes.Pending(); len(got.MatchIDs) != 0 || len(got.ClipIDs) != 0 {
+		t.Fatalf("pending = %+v, want nothing", got)
+	}
+	release()
+	noFrameOf(t, tap, "match.deleted")
+}
+
+// A folder can become read-only while a delete waits its turn. The delete under the lock asks again,
+// and with no request left to answer, a frame says why nothing was deleted.
+func TestADeleteQueuedBeforeItsFolderBecameReadOnlyIsRefusedWhenItRuns(t *testing.T) {
+	f := newFixture(t)
+	f.server.deletes.lockWait = 50 * time.Millisecond
+	library := t.TempDir()
+	video := writeFile(t, filepath.Join(library, "imported.mp4"), testBytes(3))
+	id := f.insertMatch(store.NewMatch{VideoPath: video})
+	tap := tapEvents(t, f.hub)
+	release := holdLock(t, f.lock)
+
+	wantQueued(t, answeredWithin(t, f.sendAsync(http.MethodDelete, fmt.Sprintf("/matches/%d", id)), hubTestTimeout))
+	if err := f.config.Update(func(s *settings.Settings) { s.ReadOnlyDirs = []string{library} }); err != nil {
+		t.Fatal(err)
+	}
+	release()
+
+	var got deleteFailure
+	if err := json.Unmarshal(nextFrameOf(t, tap, "delete.failed").Payload, &got); err != nil {
+		t.Fatal(err)
+	}
+	if want := (deleteFailure{Kind: "match", ID: id, Message: importedMatchMessage}); got != want {
+		t.Fatalf("delete.failed = %+v, want %+v", got, want)
+	}
+	if matchIsGone(t, f, id) || !fileExists(video) {
+		t.Fatal("the row or its file went")
+	}
+	if pending := f.server.deletes.Pending(); len(pending.MatchIDs) != 0 {
+		t.Fatalf("pending = %+v after the delete was refused", pending)
 	}
 }
 
