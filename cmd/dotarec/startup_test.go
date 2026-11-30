@@ -16,7 +16,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/internal/core"
 )
 
-const testLogDir = `C:\Users\someone\AppData\Roaming\dota-recorder-go\log`
+const testLogDir = `C:\Users\someone\AppData\Roaming\dota-recorder\log`
 
 func discardLogger() *slog.Logger { return slog.New(slog.DiscardHandler) }
 
@@ -29,24 +29,80 @@ func TestAPortAnotherProgramHoldsIsNamedInTheStartupDialog(t *testing.T) {
 	port := held.Addr().(*net.TCPAddr).Port
 
 	servers := &loopbackServers{log: discardLogger()}
-	err = servers.start("bridge", port, http.NotFoundHandler())
+	_, err = servers.listen("bridge", port)
 	if err == nil {
 		servers.shutdown()
 		t.Fatal("listened on a port another socket holds")
 	}
 	message := startupFailureMessage(err, testLogDir)
-	for _, want := range []string{"isn't recording", fmt.Sprintf("Port %d is in use", port), "another Windows account", testLogDir} {
+	for _, want := range []string{"isn't recording", fmt.Sprintf("Port %d is in use", port), "0.1.x", "another Windows account", testLogDir} {
 		if !strings.Contains(message, want) {
 			t.Errorf("the dialog doesn't say %q:\n%s", want, message)
 		}
 	}
 }
 
+// This app's ports are 0.1.x's, and so is its data folder. The launch holds both ports before it
+// opens the database, so that a 0.1.x still running stops it there; a port is then held from listen
+// on, answers once it is served, and is free again after shutdown.
+func TestAPortIsHeldFromListenOnAndServedLater(t *testing.T) {
+	servers := &loopbackServers{log: discardLogger()}
+	listener, err := servers.listen("bridge", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+	if second, err := net.Listen("tcp", address); err == nil {
+		second.Close()
+		servers.shutdown()
+		t.Fatal("another socket could take the port before it was served")
+	}
+
+	servers.serve("bridge", listener, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	response, err := http.Get("http://" + address + "/")
+	if err != nil {
+		servers.shutdown()
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Errorf("status = %d, want the handler's 204", response.StatusCode)
+	}
+
+	servers.shutdown()
+	again, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("the port is still taken after shutdown: %v", err)
+	}
+	again.Close()
+}
+
+// A launch that fails after it took its ports, on a database that won't open, say, has to let go of
+// them: the dialog it then shows stays up until someone closes it.
+func TestAPortThatWasNeverServedIsFreeAfterShutdown(t *testing.T) {
+	servers := &loopbackServers{log: discardLogger()}
+	listener, err := servers.listen("gsi", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := listener.Addr().String()
+
+	servers.shutdown()
+
+	again, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("the port is still taken after shutdown: %v", err)
+	}
+	again.Close()
+}
+
 // Hyper-V and WSL reserve port ranges, and a bind inside one fails with access denied.
 func TestAReservedPortIsToldApartFromOneInUse(t *testing.T) {
-	err := &listenError{name: "gsi", port: 3323, err: &net.OpError{Op: "listen", Net: "tcp", Err: os.NewSyscallError("bind", windows.WSAEACCES)}}
+	err := &listenError{name: "gsi", port: 3223, err: &net.OpError{Op: "listen", Net: "tcp", Err: os.NewSyscallError("bind", windows.WSAEACCES)}}
 	message := startupFailureMessage(err, testLogDir)
-	if !strings.Contains(message, "port 3323") || !strings.Contains(message, "reserve") {
+	if !strings.Contains(message, "port 3223") || !strings.Contains(message, "reserve") {
 		t.Errorf("the dialog doesn't name a reserved port:\n%s", message)
 	}
 	if strings.Contains(message, "is in use") {

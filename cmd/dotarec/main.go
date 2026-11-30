@@ -133,17 +133,29 @@ func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 
 	// Only now: shell.New exits a second launch, which must never get as far as the database, crash
 	// recovery or these ports.
-	recorder, err = core.Start(options)
+	//
+	// The ports come before the recorder. This app's data folder and its ports are the ones 0.1.x
+	// uses, the single-instance lock only knows this app, and a running 0.1.x holds both ports. So a
+	// launch beside it stops here, with the port named in the dialog, before it has opened the
+	// database 0.1.x is writing or run crash recovery on a recording 0.1.x is in the middle of. A
+	// request that arrives before the recorder is up waits for it.
+	bridgeListener, err := servers.listen("bridge", appinfo.BridgePort)
 	if err != nil {
 		return err
 	}
+	gsiListener, err := servers.listen("gsi", appinfo.GSIPort)
+	if err != nil {
+		servers.shutdown()
+		return err
+	}
+	recorder, err = core.Start(options)
+	if err != nil {
+		servers.shutdown()
+		return err
+	}
 	defer shutdown()
-	if err := servers.start("bridge", appinfo.BridgePort, recorder.BridgeHandler()); err != nil {
-		return err
-	}
-	if err := servers.start("gsi", appinfo.GSIPort, recorder.GSIHandler()); err != nil {
-		return err
-	}
+	servers.serve("bridge", bridgeListener, recorder.BridgeHandler())
+	servers.serve("gsi", gsiListener, recorder.GSIHandler())
 	startUpdater(updates, logger, app, prefs, options.DataDir, status)
 	return app.Run()
 }
@@ -199,14 +211,25 @@ func recorderOptions(logger *slog.Logger) (core.Options, error) {
 type loopbackServers struct {
 	log     *slog.Logger
 	servers []*http.Server
+	// held are the ports opened and not yet served.
+	held []net.Listener
 }
 
-func (l *loopbackServers) start(name string, port int, handler http.Handler) error {
+// listen opens a loopback port without answering on it yet, so the app can hold its ports before it
+// touches its data. serve answers on it, and shutdown lets go of one that was never served.
+func (l *loopbackServers) listen(name string, port int) (net.Listener, error) {
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
-		return &listenError{name: name, port: port, err: err}
+		return nil, &listenError{name: name, port: port, err: err}
 	}
+	l.held = append(l.held, listener)
+	return listener, nil
+}
+
+// serve answers on a port listen opened.
+func (l *loopbackServers) serve(name string, listener net.Listener, handler http.Handler) {
+	l.held = slices.DeleteFunc(l.held, func(held net.Listener) bool { return held == listener })
 	server := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -218,11 +241,16 @@ func (l *loopbackServers) start(name string, port int, handler http.Handler) err
 			l.log.Error("dotarec: server stopped", "server", name, "err", err)
 		}
 	}()
-	l.log.Info("dotarec: listening", "server", name, "address", address)
-	return nil
+	l.log.Info("dotarec: listening", "server", name, "address", listener.Addr().String())
 }
 
 func (l *loopbackServers) shutdown() {
+	for _, listener := range l.held {
+		if err := listener.Close(); err != nil {
+			l.log.Warn("dotarec: closing a port that was never served", "err", err)
+		}
+	}
+	l.held = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	for _, server := range l.servers {

@@ -74,7 +74,7 @@ func plainCause(err error) string {
 	var listen *listenError
 	switch {
 	case errors.As(err, &listen) && errors.Is(err, windows.WSAEADDRINUSE):
-		return fmt.Sprintf("Port %d is in use. Another program has it, or the app is already running under another Windows account.", listen.port)
+		return fmt.Sprintf("Port %d is in use. Another program has it: an older Dota 2 Recorder (0.1.x) that is still running, or this app under another Windows account.", listen.port)
 	case errors.As(err, &listen) && errors.Is(err, windows.WSAEACCES):
 		return fmt.Sprintf("Windows won't let it use port %d. The port may sit in a range Windows keeps for itself (Hyper-V and WSL reserve some), or another program may hold it.", listen.port)
 	case errors.As(err, &listen):
