@@ -31,8 +31,9 @@ recordings, and the way past that, `-replace`, takes what the Go app recorded ou
 If checks 1 and 2 have already run, delete the matches and clips they made in the Go window first,
 and the import goes through without `-replace`.
 
-1. **One real match, Go app recording.** Quit 0.1.x (two Game Capture hooks on one Dota conflict,
-   and the Go app refuses to start its OBS while 0.1.x and Dota are both running). Run
+1. **One real match, Go app recording.** Quit 0.1.x: two Game Capture hooks on one Dota conflict.
+   A build from before step 3 of the cut-over, `fcaf846` or older, refuses to start its OBS while
+   0.1.x and Dota are both running; a later one doesn't check. Run
    `bin\dotarec.exe`, install the GSI cfg from its settings page, restart Dota, play or spectate a
    match. Pass: a recording with picture and sound, kill and death markers that seek to the right
    moments, the match enriched from OpenDota within a few minutes, and a clean log
@@ -241,9 +242,11 @@ them is mechanical, and the tests name most of them, so a missed one fails.
 2. **Bring the soak back into 0.1.x's library**, on every machine that ran the soak. The cut-over
    build opens 0.1.x's library in place, so without this the matches the Go app recorded drop out
    of the app, and their files sit outside every folder it plays, deletes or budgets. Run it from
-   a checkout of `fcaf846`, the last commit before steps 3 and 4: the tool finds the Go app's
-   folder through `internal/appinfo`, which step 4 changes, and checks that 0.1.x is closed
-   through `LegacyExecutable`, which step 3 removes. In this order:
+   a checkout of `fcaf846`, the last commit before steps 3 and 4. The tool finds the Go app's
+   folder through `internal/appinfo`, which step 4 changes, so from step 4 on it can't do its
+   job from `main`. Step 3 alone leaves it working: the tool has to know 0.1.x's executable, to
+   refuse while it runs, and carries that name itself now that `internal/appinfo` doesn't. In
+   this order:
 
    1. Update 0.1.x to 0.1.21 or later. 0.1.21 is the first release built with
       raorbit/dota-recorder#111 merged, the 2026-11 review fixes: the adoption floors, the
@@ -356,10 +359,14 @@ them is mechanical, and the tests name most of them, so a missed one fails.
    again, from `bin\` either, unless the merge is undone first: its retention would delete or move
    files that 0.1.x's library now points at, and a second merge-back is refused, so nothing it
    recorded would be carried.
-3. **Remove the coexistence guards.** Not built yet. `legacyIsCapturingDota` in `internal/core`
-   (the Go app's OBS refuses to start while 0.1.x and Dota run) and `LegacyExecutable` in
-   `internal/appinfo`. `tools/import-legacy` uses the second, and has done its job once step 2 has
-   run.
+3. **Remove the coexistence guards.** Built. The Go app's OBS used to stay down while 0.1.x and
+   Dota were both running: `legacyIsCapturingDota` in `internal/core`, through a launch block in
+   the OBS supervisor that existed for nothing else. Both are gone, and so is `LegacyExecutable`
+   in `internal/appinfo`, so nothing in the app looks for 0.1.x's process any more. A copy built
+   from this step or later and started beside a running 0.1.x launches its OBS as soon as Dota is
+   up, and its Game Capture hooks the same Dota as 0.1.x's, which can cost either recording its
+   picture. So beside 0.1.x, run such a build only with `--dry-run`. The coexisting copy to record
+   with until the hand-over is the one built from `fcaf846`.
 4. **Switch the identity** per the table. Not built yet. `appinfo.ReleaseRepo` switches with it,
    to `dota-recorder`: after the hand-over this app reads its updates from the repository under
    that name, the same one 0.1.x reads.

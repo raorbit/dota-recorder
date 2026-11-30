@@ -319,8 +319,9 @@ videos folders differ because the orphan scan adopts recordings it finds in its 
 
 Two Game Capture hooks on one Dota conflict, so only one app may record a match. `dotarec.exe
 --dry-run` ingests GSI, runs the state machine and writes the journal without ever starting OBS, so
-it can watch matches 0.1.x is recording; each one ends as a row with no video. Without the flag the
-app still won't launch its OBS while 0.1.x and Dota are both running.
+it can watch matches 0.1.x is recording; each one ends as a row with no video. Up to `fcaf846` the
+app also held its OBS back, without the flag, while 0.1.x and Dota were both running. Step 3 of the
+cut-over removed that guard, so a later build run beside 0.1.x without the flag hooks the same Dota.
 
 ## Parity checklist
 
