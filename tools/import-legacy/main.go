@@ -20,6 +20,10 @@
 // merge, its retention would delete and move files 0.1.x's library then points at. It only reads
 // this app's folder, and keeps 0.1.x's database and settings beside the new ones. -undo-merge-back puts them back; renaming them by hand can corrupt the database, because each
 // has to move together with its -wal and -shm files. See docs/M5-soak-and-cutover.md.
+//
+// All of this is for the weeks the two apps ran side by side, each in a folder of its own. Since step 4
+// of the cut-over this app keeps its library in 0.1.x's folder, so from this commit on the tool only
+// says so and stops: run it from a checkout of the last coexisting commit, fcaf846.
 package main
 
 import (
@@ -30,6 +34,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/sys/windows/registry"
 
@@ -46,6 +51,10 @@ const legacyDataDirName = "dota-recorder"
 // they refuse while it runs. The app itself no longer looks for it: the name lives here, with the one
 // tool that still has to tell the two apps apart.
 const legacyExecutable = "Dota 2 Recorder.exe"
+
+// coexistingCommit is the last commit at which this app had a data folder of its own beside 0.1.x's,
+// which is what every mode of this tool works between.
+const coexistingCommit = "fcaf846"
 
 // appExecutables are the names this app runs under: installed, debug and dev builds.
 var appExecutables = []string{"dotarec.exe", "dotarec-debug.exe", "dotarec-dev.exe"}
@@ -80,16 +89,20 @@ func run(args []string) error {
 		return errors.New("-undo-merge-back goes on its own")
 	}
 
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return fmt.Errorf("locate the user config dir: %w", err)
+	}
+	legacyDir := filepath.Join(base, legacyDataDirName)
 	source := *from
 	if source == "" {
-		base, err := os.UserConfigDir()
-		if err != nil {
-			return fmt.Errorf("locate the user config dir: %w", err)
-		}
-		source = filepath.Join(base, legacyDataDirName)
+		source = legacyDir
 	}
 	dataDir, err := appinfo.DataDir()
 	if err != nil {
+		return err
+	}
+	if err := refuseOnceTheAppHasTheLegacyFolder(dataDir, legacyDir); err != nil {
 		return err
 	}
 	database, err := appinfo.DatabasePath()
@@ -178,6 +191,26 @@ func run(args []string) error {
 		fmt.Println("  " + dir)
 	}
 	return nil
+}
+
+// refuseOnceTheAppHasTheLegacyFolder stops every mode of the tool in a build whose data folder is
+// 0.1.x's own, whatever -from says. There the import would replace the real library with a copy of
+// itself or of another folder's, and the merge-back would look for the soak's recordings in the
+// library it is meant to merge them into. The soak's folder is only known to a build from before the
+// identity switch, so the refusal says where to get one.
+func refuseOnceTheAppHasTheLegacyFolder(dataDir, legacyDir string) error {
+	if !strings.EqualFold(filepath.Clean(dataDir), filepath.Clean(legacyDir)) {
+		return nil
+	}
+	return fmt.Errorf("this build keeps its library in 0.1.x's own folder, %s (step 4 of the cut-over), so it has "+
+		"nothing to import from 0.1.x and no folder of its own to merge back from.\n"+
+		"The import, the merge-back and its undo all belong to the build that ran beside 0.1.x. Run them from a "+
+		"checkout of %s, the last commit with a folder of its own:\n"+
+		"  git worktree add ..\\dotarec-%s %s\n"+
+		"  cd ..\\dotarec-%s\n"+
+		"  go run ./tools/import-legacy -merge-back\n"+
+		"docs/M5-soak-and-cutover.md, step 2, has the order to do it in",
+		legacyDir, coexistingCommit, coexistingCommit, coexistingCommit, coexistingCommit)
 }
 
 // refuseWhileRunning stops the tool while one of exes runs, naming the app and why it must be closed.

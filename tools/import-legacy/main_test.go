@@ -61,6 +61,38 @@ func TestTheMergeBackSaysWhetherRaisingTheCapKeepsEveryRecording(t *testing.T) {
 	}
 }
 
+// Since the identity switch the app's data folder is 0.1.x's own. Run there, the import would replace
+// the real library and the merge-back would look for the soak in the library it merges into, so the
+// tool stops before it reads a flag's folder, and says which commit to run it from.
+func TestTheToolStopsOnceTheAppKeepsItsLibraryInTheLegacyFolder(t *testing.T) {
+	legacy := `C:\Users\someone\AppData\Roaming\dota-recorder`
+
+	err := refuseOnceTheAppHasTheLegacyFolder(`c:\users\someone\appdata\roaming\DOTA-RECORDER\`, legacy)
+	if err == nil {
+		t.Fatal("the tool would run with the app's library in 0.1.x's folder")
+	}
+	for _, want := range []string{legacy, "fcaf846", "git worktree add", "-merge-back", "step 2"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the refusal doesn't say %q: %v", want, err)
+		}
+	}
+
+	if err := refuseOnceTheAppHasTheLegacyFolder(legacy+"-go", legacy); err != nil {
+		t.Fatalf("refused a build with a folder of its own: %v", err)
+	}
+}
+
+// This build's own folder is 0.1.x's, so every mode stops there, before anything is read or written,
+// -from or not.
+func TestEveryModeOfTheToolStopsInThisBuild(t *testing.T) {
+	for _, args := range [][]string{nil, {"-replace"}, {"-merge-back"}, {"-undo-merge-back"}, {"-from", t.TempDir()}} {
+		err := run(args)
+		if err == nil || !strings.Contains(err.Error(), "fcaf846") {
+			t.Errorf("run(%q) = %v, want the refusal naming fcaf846", args, err)
+		}
+	}
+}
+
 // The merge-back and its undo rewrite 0.1.x's database, so they wait until 0.1.x is closed. The app no
 // longer names 0.1.x's executable anywhere, so the tool has to: electron-builder names the exe after
 // the product, "Dota 2 Recorder".
