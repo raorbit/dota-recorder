@@ -399,34 +399,47 @@ fails.
    with nothing read or written. With 0.1.x closed there is no such stop. The same goes for
    `scripts/gsi-replay.mjs`, which posts to the port whichever app is listening on, and for an
    installer built before step 6: it would install into 0.1.x's folder without removing 0.1.x.
-5. **Adopt the library in place.** Not built yet. With the data folder switched, the Go app opens the real
+5. **Adopt the library in place.** Built, and tested on folders made up to look like 0.1.x's; no
+   launch has yet opened a real one. With the data folder switched, the Go app opens the real
    `%APPDATA%\dota-recorder` database and `settings.json` directly. That is what the schema and
    settings compatibility was kept for, and it needs no import: on a machine that ran the soak, step
-   2 has already put the Go app's matches and clips in it. Things to handle on that first launch:
+   2 has already put the Go app's matches and clips in it. What that first launch handles, and
+   where (each has a test named for what it protects, in the file beside the code):
    - 0.1.x does not keep `app-prefs.json` (launch at sign-in, auto-update) beside `settings.json`.
      It is in Electron's own folder, `%APPDATA%\@dota-recorder\app`, and so is the `relaunch-hidden`
      marker an unattended install leaves. Both have the same name and content in the two apps, but
-     this app looks for them in its data folder. So when it has no `app-prefs.json` of its own, copy
-     0.1.x's across, and honour a fresh marker from that folder. Without the first, anyone with
+     this app looks for them in its data folder. So when it has no `app-prefs.json` of its own, it
+     copies 0.1.x's across, and it honours a fresh marker from that folder (`adoptLegacyShellState`
+     in `cmd/dotarec`, `AdoptLegacyPrefs` in `internal/update`). Without the first, anyone with
      launch at sign-in turned on loses it without being told, because step 6 removes Electron's
      sign-in entry and this app's default is off, and then no match is recorded until they notice.
      Without the second, a hand-over that happened unattended opens the window on whatever the
-     user is doing;
-   - the settings carry 0.1.x's OBS password and port: rewrite the OBS config for the Go app's OBS;
+     user is doing. The copy happens once: a file this app already has is never replaced, so a
+     choice changed in this app's window stays changed. The marker is removed as it is read, stale
+     or not; nothing else in Electron's folder is read or changed;
+   - the settings carry 0.1.x's OBS password and port, and the OBS folder,
+     `%LOCALAPPDATA%\dota-recorder\obs`, is the one 0.1.x's OBS ran from. Nothing new was needed:
+     at every start the app writes obs-websocket's config again from the settings, and never
+     replaces a password that is set, so its OBS comes up on what the app dials. The test is new;
    - the settings may carry `readOnlyDirs` from a soak import in the *other* data folder: they
      don't, because that folder is abandoned, but a user who soaked should not have their real
-     library read-only. Clear the key at cut-over. An empty list is enough: it is no longer
-     written to `settings.json`, so the next save leaves a file 0.1.x can read again. That
-     matters for a rollback to a 0.1.x from before the release that keeps unknown keys, which
-     refuses a settings file with a key it doesn't know and falls back to its defaults, a 50 GB cap
-     among them;
+     library read-only. The key is cleared at every start that finds it, before recovery or
+     retention read the settings, and saved at once, which takes it out of `settings.json` and
+     so leaves a file 0.1.x can read again. That matters for a rollback to a 0.1.x from before the
+     release that keeps unknown keys, which refuses a settings file with a key it doesn't know and
+     falls back to its defaults, a 50 GB cap among them. A folder that was only in that list is
+     kept as a previous video folder, so its recordings still play and can be deleted. A start
+     that finds no such key doesn't rewrite the file. Nothing fills the list any more, since the
+     import that did stops in this build (step 2);
    - `orphan-adoption-floors.json` sits in the data folder: keep it as it is, never clear it and
      never fold it into `settings.json`. 0.1.x writes the same file from 0.1.21 on, the first
      release with the adoption-floor fix. An install that has started on 0.1.21 or later has set
      its floors before the hand-over, and the Go app can still adopt a leftover from a recording
      0.1.x was killed in. An install handed over straight from an older version has no such file
      (step 7): the Go app's first launch then sets every floor to now, and such a leftover stays
-     on disk, unlisted, while its recovered row has no video;
+     on disk, unlisted, while its recovered row has no video. A first launch on a folder holding
+     both of 0.1.x's files, in the form its Jackson writes them, leaves them byte for byte as
+     they were and adopts by the floor they hold (`internal/core/adopt_test.go`);
    - `orphan-adoption-release.json` may sit beside it: keep it too, and never clear it. A 0.1.x
      with the adoption floors writes it once it has released the unstarred recordings earlier
      versions adopted before any floor existed (rows only; the files stay where they are). The Go
