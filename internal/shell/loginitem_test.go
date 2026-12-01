@@ -17,6 +17,17 @@ type fakeRunKey struct {
 	deleteErr error
 	hasErr    error
 	deletes   []string
+	// switchedOn lists the entries whose switch in Task Manager's list was taken away.
+	switchedOn  []string
+	switchOnErr error
+}
+
+func (k *fakeRunKey) SwitchOn(name string) error {
+	if k.switchOnErr != nil {
+		return k.switchOnErr
+	}
+	k.switchedOn = append(k.switchedOn, name)
+	return nil
 }
 
 func (k *fakeRunKey) Set(name, command string) error {
@@ -167,5 +178,56 @@ func TestARefusedChangeLeavesThePreferenceAsTheRunKeyHasIt(t *testing.T) {
 	key := &fakeRunKey{}
 	if !s.switchLaunchAtLogin(key, `C:\app\dotarec.exe`, true) || !prefs.LaunchAtLogin() || key.values[appinfo.ProductName] == "" {
 		t.Fatalf("a change the key took isn't reported or stored: values %v", key.values)
+	}
+}
+
+// Task Manager has a switch of its own for each sign-in entry, and Windows skips an entry whose
+// switch is off. Someone who turns "start at sign-in" on in the app has to get an app that starts,
+// so the app's toggle clears that switch. The launch that puts the entry right every time must not:
+// it would undo, at every start, what the user set in Task Manager.
+func TestTurningSignInOnInTheAppSwitchesItOnInTaskManagerToo(t *testing.T) {
+	command := normalShell.loginCommand(`C:\app\dotarec.exe`)
+
+	asked := &fakeRunKey{}
+	if on, err := switchLoginItem(asked, "Recorder", command, true); !on || err != nil {
+		t.Fatalf("turning it on: %v, %v", on, err)
+	}
+	if len(asked.switchedOn) != 1 || asked.switchedOn[0] != "Recorder" {
+		t.Errorf("Task Manager's switch was cleared for %q, want the app's entry", asked.switchedOn)
+	}
+
+	atLaunch := &fakeRunKey{}
+	if err := applyLoginItem(atLaunch, "Recorder", command, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(atLaunch.switchedOn) != 0 {
+		t.Errorf("the launch cleared Task Manager's switch for %q, which is the user's to set", atLaunch.switchedOn)
+	}
+
+	turnedOff := &fakeRunKey{values: map[string]string{"Recorder": command}}
+	if on, err := switchLoginItem(turnedOff, "Recorder", command, false); on || err != nil {
+		t.Fatalf("turning it off: %v, %v", on, err)
+	}
+	if len(turnedOff.switchedOn) != 0 {
+		t.Errorf("turning it off cleared Task Manager's switch for %q", turnedOff.switchedOn)
+	}
+
+	refused := &fakeRunKey{setErr: errors.New("access is denied")}
+	if on, err := switchLoginItem(refused, "Recorder", command, true); on || err == nil {
+		t.Fatalf("an entry the key refused: %v, %v", on, err)
+	}
+	if len(refused.switchedOn) != 0 {
+		t.Errorf("the switch was cleared for an entry that was never written: %q", refused.switchedOn)
+	}
+}
+
+// The entry is in the Run key then, so the toggle says On, and the failure is reported for the log.
+func TestASwitchThatCannotBeClearedIsReportedWithTheEntryInPlace(t *testing.T) {
+	key := &fakeRunKey{switchOnErr: errors.New("access is denied")}
+
+	on, err := switchLoginItem(key, "Recorder", normalShell.loginCommand(`C:\app\dotarec.exe`), true)
+
+	if !on || err == nil || key.values["Recorder"] == "" {
+		t.Errorf("got %v, err %v, entry %q; want On, an error and the entry written", on, err, key.values["Recorder"])
 	}
 }
