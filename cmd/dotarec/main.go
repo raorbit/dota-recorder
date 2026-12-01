@@ -103,6 +103,10 @@ func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 	if err != nil {
 		return err
 	}
+	// Before anything opens the data folder, a dry run included: that too runs crash recovery on it.
+	if err := soakStillToMergeBack(appinfo.IsInstalledBuild(), options.DataDir, options.DatabasePath, os.Getenv); err != nil {
+		return err
+	}
 	options.BridgeToken = token
 	// The preferences the shell owns live beside the settings, in a file of their own.
 	prefs := update.NewPrefs(options.DataDir)
