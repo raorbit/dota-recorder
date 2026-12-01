@@ -34,7 +34,7 @@ func TestAPortAnotherProgramHoldsIsNamedInTheStartupDialog(t *testing.T) {
 		servers.shutdown()
 		t.Fatal("listened on a port another socket holds")
 	}
-	message := startupFailureMessage(err, testLogDir)
+	message := startupFailureMessage(err, testLogDir, "")
 	for _, want := range []string{"isn't recording", fmt.Sprintf("Port %d is in use", port), "0.1.x", "another Windows account", testLogDir} {
 		if !strings.Contains(message, want) {
 			t.Errorf("the dialog doesn't say %q:\n%s", want, message)
@@ -101,7 +101,7 @@ func TestAPortThatWasNeverServedIsFreeAfterShutdown(t *testing.T) {
 // Hyper-V and WSL reserve port ranges, and a bind inside one fails with access denied.
 func TestAReservedPortIsToldApartFromOneInUse(t *testing.T) {
 	err := &listenError{name: "gsi", port: 3223, err: &net.OpError{Op: "listen", Net: "tcp", Err: os.NewSyscallError("bind", windows.WSAEACCES)}}
-	message := startupFailureMessage(err, testLogDir)
+	message := startupFailureMessage(err, testLogDir, "")
 	if !strings.Contains(message, "port 3223") || !strings.Contains(message, "reserve") {
 		t.Errorf("the dialog doesn't name a reserved port:\n%s", message)
 	}
@@ -124,14 +124,14 @@ func TestADatabaseThatWontOpenIsNamedInTheStartupDialog(t *testing.T) {
 		recorder.Shutdown()
 		t.Fatal("the recorder started on a database that is a folder")
 	}
-	message := startupFailureMessage(err, testLogDir)
+	message := startupFailureMessage(err, testLogDir, "")
 	if !strings.Contains(message, "database couldn't be opened") || !strings.Contains(message, err.Error()) {
 		t.Errorf("the dialog doesn't name the database:\n%s", message)
 	}
 }
 
 func TestAnUnknownFailureStillReachesTheStartupDialog(t *testing.T) {
-	message := startupFailureMessage(errors.New("mint the bridge token: no entropy"), "")
+	message := startupFailureMessage(errors.New("mint the bridge token: no entropy"), "", "")
 	if !strings.Contains(message, "isn't recording") || !strings.Contains(message, "mint the bridge token: no entropy") {
 		t.Errorf("the dialog lost the error:\n%s", message)
 	}

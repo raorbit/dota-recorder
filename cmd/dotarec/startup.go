@@ -8,6 +8,7 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/raorbit/dota-recorder-go/internal/appinfo"
+	"github.com/raorbit/dota-recorder-go/internal/update"
 )
 
 // listenError is a port the app couldn't open, kept apart so the startup dialog can name the port.
@@ -22,8 +23,8 @@ func (e *listenError) Unwrap() error { return e.err }
 
 // showStartupFailure tells the user the app couldn't start. A launch at sign-in has no window, so
 // without this the process would vanish while the user believes it is recording.
-func showStartupFailure(err error, logDir string) {
-	showFailure(startupFailureMessage(err, logDir))
+func showStartupFailure(err error, logDir, newer string) {
+	showFailure(startupFailureMessage(err, logDir, newer))
 }
 
 // showFatalFailure tells the user the app has to close while it runs, for the same reason: it mostly
@@ -40,8 +41,9 @@ func showFailure(message string) {
 }
 
 // startupFailureMessage is what the startup dialog says: the cause in plain words where it is known,
-// the error itself, and where the log is.
-func startupFailureMessage(err error, logDir string) string {
+// the error itself, and where the log is. newer is a version that exists and wasn't installed, blank
+// when there is none: with auto-update off, or after its download failed, the user has to fetch it.
+func startupFailureMessage(err error, logDir, newer string) string {
 	var b strings.Builder
 	b.WriteString(appinfo.ProductName + " couldn't start, so it isn't recording.\n\n")
 	if cause := plainCause(err); cause != "" {
@@ -49,6 +51,10 @@ func startupFailureMessage(err error, logDir string) string {
 	}
 	b.WriteString("What went wrong: " + err.Error())
 	writeLogDir(&b, logDir)
+	if newer != "" {
+		b.WriteString("\n\nVersion " + newer + " is available and may fix this: " +
+			update.ReleaseNotesURL(appinfo.ReleaseOwner, appinfo.ReleaseRepo, newer))
+	}
 	return b.String()
 }
 

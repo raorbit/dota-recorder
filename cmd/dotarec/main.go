@@ -35,16 +35,26 @@ func run() int {
 	logDir, err := appinfo.LogDir()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "dotarec:", err)
-		showStartupFailure(err, "")
+		showStartupFailure(err, "", "")
 		return 1
 	}
 	logger, wailsLogger, logFile := logging.New(logDir)
 	defer logFile.Close()
 
 	if err := serve(logger, wailsLogger, logDir); err != nil {
+		var updating *updatingInstead
+		if errors.As(err, &updating) {
+			logger.Info("dotarec: exiting for the update", "version", updating.version)
+			return 0
+		}
 		logger.Error("dotarec: exiting", "err", err)
+		// Only a newer version can put right a start that fails, and only this start can fetch it.
+		installing, newer := rescueByUpdating(logger)
+		if installing {
+			return 1
+		}
 		// On a hidden launch too: that is the one nobody would otherwise notice.
-		showStartupFailure(err, logDir)
+		showStartupFailure(err, logDir, newer)
 		return 1
 	}
 	return 0
@@ -52,26 +62,34 @@ func run() int {
 
 // keepCrashTrace sends what the runtime prints as the process dies, from a panic nothing recovered or
 // a fatal error in any goroutine, to a file beside the log, and says so when the last run left one.
-// A crash ends the recording with the app, and the release build has no stderr to print it to.
-func keepCrashTrace(logger *slog.Logger, logDir string) {
+// A crash ends the recording with the app, and the release build has no stderr to print it to. It
+// reports whether the last run crashed.
+func keepCrashTrace(logger *slog.Logger, logDir string) (lastRunCrashed bool) {
 	file, lastCrash, err := logging.OpenCrashFile(logDir)
 	if lastCrash != "" {
 		logger.Warn("dotarec: the last run crashed, and the runtime's account of it is kept", "file", lastCrash)
 	}
 	if err != nil {
 		logger.Warn("dotarec: a crash in this run won't leave a trace", "err", err)
-		return
+		return lastCrash != ""
 	}
 	// SetCrashOutput keeps a duplicate of the handle, so this one can go.
 	defer file.Close()
 	if err := debug.SetCrashOutput(file, debug.CrashOptions{}); err != nil {
 		logger.Warn("dotarec: a crash in this run won't leave a trace", "err", err)
 	}
+	return lastCrash != ""
 }
 
 func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 	logger.Info("dotarec: starting", "version", appinfo.Version, "pid", os.Getpid())
-	keepCrashTrace(logger, logDir)
+	if keepCrashTrace(logger, logDir) {
+		// A version that crashes at every start never reaches its updater's first check, two minutes
+		// in. So after a crash the newer version is looked for first, and installed if there is one.
+		if installing, version := rescueByUpdating(logger); installing {
+			return &updatingInstead{version: version}
+		}
+	}
 
 	webviewData, err := appinfo.WebviewDataDir()
 	if err != nil {
