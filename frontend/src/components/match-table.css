@@ -10,16 +10,17 @@
 
 /* Shared grid for header + rows. The match table's column set is configurable, so its
    grid-template-columns is set inline (per visible-column widths); here we only declare
-   the grid. The Clips bucket keeps a fixed 4-col template below. */
+   the grid. The Clips bucket keeps a fixed 5-col template below. */
 .mt-header,
 .mt-row {
   display: grid;
 }
 
-/* Clips bucket: a flat 4-col grid (clip + length + kind + created). */
+/* Clips bucket: a flat 5-col grid (star + clip + length + kind + created), one track per column of
+   CLIP_COLUMN_META. The star's track is the match table's: the toggle plus the gap to the thumbnail. */
 .mt-clip-header,
 .mt-clip-row {
-  grid-template-columns: 2.4fr 0.8fr 0.9fr 1fr;
+  grid-template-columns: 32px 2.4fr 0.8fr 0.9fr 1fr;
 }
 
 /* --- toolbar: the Columns picker button, right-aligned above the header --- */
