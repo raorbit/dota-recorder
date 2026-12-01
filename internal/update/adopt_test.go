@@ -175,3 +175,26 @@ func TestAMarkerWrittenByTheLegacyAppIsReadTheSameWay(t *testing.T) {
 		t.Error("the stale marker was left in 0.1.x's folder")
 	}
 }
+
+// A power cut right after the copy can leave the file renamed into place and empty. Such a file holds
+// no preferences, so it must not stand in the copy's way for good.
+func TestAFileThatHoldsNoPreferencesIsNotTakenForTheAppsOwn(t *testing.T) {
+	for name, content := range map[string]string{"empty": "", "cut short": `{"launchAtLogin": tr`, "not an object": `[]`, "null": `null`} {
+		t.Run(name, func(t *testing.T) {
+			dir, legacy := t.TempDir(), t.TempDir()
+			writeLegacyPrefs(t, legacy, legacyPrefs(true, false))
+			if err := os.WriteFile(filepath.Join(dir, PrefsFileName), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			copied, err := AdoptLegacyPrefs(dir, legacy)
+
+			if err != nil || !copied {
+				t.Fatalf("AdoptLegacyPrefs = %v, %v, want 0.1.x's preferences copied", copied, err)
+			}
+			if prefs := NewPrefs(dir); !prefs.LaunchAtLogin() || prefs.AutoUpdate() {
+				t.Errorf("launch at sign-in = %v, auto-update = %v, want 0.1.x's on and off", prefs.LaunchAtLogin(), prefs.AutoUpdate())
+			}
+		})
+	}
+}

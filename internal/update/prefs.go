@@ -93,15 +93,21 @@ const maxLegacyPrefs = 1 << 20
 // installer removes 0.1.x's sign-in entry, this app's default is off, and no match is recorded after
 // the next restart until someone notices. Auto-update turned off would come back on the same way.
 //
-// It never replaces a file dir already has, so it happens once: from then on the preferences are this
-// app's own, and what 0.1.x's folder holds no longer matters. A legacy file that isn't there is not
-// an error. One that isn't a JSON object is left where it is: 0.1.x read such a file as its
+// It never replaces preferences dir already has, so it happens once: from then on the preferences
+// are this app's own, and what 0.1.x's folder holds no longer matters. A file there that holds no
+// preferences, empty or not a JSON object, is no such thing: a power cut right after the copy can
+// leave one, and it would otherwise stand in the copy's way for good. A legacy file that isn't there
+// is not an error. One that isn't a JSON object is left where it is: 0.1.x read such a file as its
 // defaults, and so does Prefs with no file at all.
 func AdoptLegacyPrefs(dir, legacyDir string) (bool, error) {
 	target := filepath.Join(dir, PrefsFileName)
-	if _, err := os.Lstat(target); err == nil {
-		return false, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	switch existing, err := os.ReadFile(target); {
+	case err == nil:
+		var own map[string]json.RawMessage
+		if json.Unmarshal(existing, &own) == nil && own != nil {
+			return false, nil
+		}
+	case !errors.Is(err, os.ErrNotExist):
 		return false, fmt.Errorf("look for %s: %w", target, err)
 	}
 	source := filepath.Join(legacyDir, PrefsFileName)
@@ -126,18 +132,35 @@ func AdoptLegacyPrefs(dir, legacyDir string) (bool, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return false, fmt.Errorf("create %s: %w", dir, err)
 	}
-	// Through a temporary file, as Prefs writes: a crash mid-copy must not leave half a file that
-	// then counts as this app's own and is never copied again.
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, content, 0o644); err != nil {
-		_ = os.Remove(tmp)
-		return false, fmt.Errorf("copy %s: %w", source, err)
-	}
-	if err := os.Rename(tmp, target); err != nil {
-		_ = os.Remove(tmp)
+	if err := replaceFile(target, content); err != nil {
 		return false, fmt.Errorf("copy %s: %w", source, err)
 	}
 	return true, nil
+}
+
+// replaceFile puts content at path through a temporary file, so a crash mid-write can't leave half a
+// file there. The bytes are on disk before the rename: renamed first, a file can come back empty
+// after a power cut.
+func replaceFile(path string, content []byte) error {
+	tmp := path + ".tmp"
+	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = out.Write(content)
+	if err == nil {
+		err = out.Sync()
+	}
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+	}
+	return err
 }
 
 func boolOr(raw json.RawMessage, def bool) bool {
@@ -172,13 +195,5 @@ func (p *Prefs) write(all map[string]json.RawMessage) error {
 	if err := os.MkdirAll(filepath.Dir(p.path), 0o755); err != nil {
 		return err
 	}
-	tmp := p.path + ".tmp"
-	if err := os.WriteFile(tmp, buf.Bytes(), 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, p.path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return replaceFile(p.path, buf.Bytes())
 }
