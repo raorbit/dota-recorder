@@ -97,8 +97,12 @@ func Start(opts Options) (*Core, error) {
 	clk := clock.System()
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// First, before anything here writes to the data folder.
-	keepLibraryAsFound(opts.DataDir, opts.DatabasePath, opts.Version, time.Now(), logger)
+	// First, before anything here writes to the data folder. Not in a dry run: the copy is made
+	// once, and one made while someone tries a build out would stand in for the library as the real
+	// first start found it.
+	if !opts.DryRun {
+		keepLibraryAsFound(opts.DataDir, opts.DatabasePath, opts.Version, time.Now(), logger)
+	}
 
 	config, err := settings.Load(opts.DataDir, opts.DefaultVideoDir, logger)
 	if err != nil {

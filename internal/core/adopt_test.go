@@ -130,16 +130,10 @@ func TestTheFirstLaunchOnALegacyDataFolderAdoptsItInPlace(t *testing.T) {
 		t.Errorf("settings.json no longer holds what 0.1.x saved: %+v", kept)
 	}
 
-	// The folder as this start found it is kept beside it, the key the start cleared included.
-	asFound := filepath.Join(data, keptLibraryDir)
-	if got := readAdoptFile(t, filepath.Join(asFound, "settings.json")); !strings.Contains(got, "readOnlyDirs") || !strings.Contains(got, "token-from-0.1.x") {
-		t.Errorf("the kept settings.json is not the one 0.1.x left:\n%s", got)
-	}
-	if got := readAdoptFile(t, filepath.Join(asFound, "orphan-adoption-floors.json")); got != floors {
-		t.Errorf("the kept floors file holds:\n%s", got)
-	}
-	if got := readAdoptFile(t, filepath.Join(asFound, "orphan-adoption-release.json")); got != release {
-		t.Errorf("the kept release file holds:\n%s", got)
+	// This was a dry run, someone trying a build out. The copy of the library as it was found is
+	// made once, by the first real start, so a dry run must not make it.
+	if _, err := os.Stat(filepath.Join(data, keptLibraryDir)); err == nil {
+		t.Error("a dry run made the copy of the library that the first real start is to make")
 	}
 }
 
