@@ -1,4 +1,4 @@
-# Dota 2 Recorder (Go)
+# Dota 2 Recorder
 
 The Go remake of [Dota 2 Recorder](https://github.com/raorbit/dota-recorder): a local-only Windows
 app that auto-records every Dota 2 match from Game State Integration, tags your kills and deaths on
