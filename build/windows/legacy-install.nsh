@@ -88,6 +88,9 @@
 ;   LEGACY_RUN_VALUE      the name of 0.1.x's sign-in entry
 ;   LEGACY_RUN_VALUE_OLD  the name it had in older versions
 ;   RUN_VALUE             the name of this app's own sign-in entry
+;   NOTIFY_SETTINGS_KEY   where Windows keeps each app's notification settings, in HKCU
+;   LEGACY_APP_ID         the id Windows knew 0.1.x's notifications by
+;   APP_ID                the id it knows this app's by
 ; and, for an install made for everyone:
 ;   LEGACY_MACHINE_ROOT           the registry root its keys are under: HKLM
 ;   LEGACY_MACHINE_INSTALL_KEY    the key under it that holds InstallLocation
@@ -119,6 +122,9 @@
 !insertmacro RequireLegacyDefine LEGACY_RUN_VALUE
 !insertmacro RequireLegacyDefine LEGACY_RUN_VALUE_OLD
 !insertmacro RequireLegacyDefine RUN_VALUE
+!insertmacro RequireLegacyDefine NOTIFY_SETTINGS_KEY
+!insertmacro RequireLegacyDefine LEGACY_APP_ID
+!insertmacro RequireLegacyDefine APP_ID
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_ROOT
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_INSTALL_KEY
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_UNINSTALL_KEY
@@ -405,9 +411,30 @@ Var LegacyUninstallCode
   ClearErrors
 !macroend
 
+; Moves what the user set for 0.1.x's notifications in Windows' settings (off, no banner, no sound)
+; to this app. Windows keeps those per app id, and this app's id is another: its product name, where
+; 0.1.x's was its appId. Without the move, notifications someone turned off would be back on.
+;
+; reg.exe copies the key whole, whatever the types of its values, over what this app's key holds.
+; Only a copy that worked is followed by removing 0.1.x's key, so the move happens once: a later
+; update finds nothing to move and leaves alone what the user has set for this app since. Uses $0.
+!macro KeepLegacyNotificationSettings
+  ClearErrors
+  EnumRegValue $0 HKCU "${NOTIFY_SETTINGS_KEY}\${LEGACY_APP_ID}" 0
+  ${IfNot} ${Errors}
+    nsExec::Exec '"$SYSDIR\reg.exe" copy "HKCU\${NOTIFY_SETTINGS_KEY}\${LEGACY_APP_ID}" "HKCU\${NOTIFY_SETTINGS_KEY}\${APP_ID}" /s /f'
+    Pop $0
+    ${If} $0 == 0
+      DeleteRegKey HKCU "${NOTIFY_SETTINGS_KEY}\${LEGACY_APP_ID}"
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+!macroend
+
 ; The whole takeover, in the order it has to happen. Afterwards $LegacyUninstallCode says whether to
 ; go on: 0, and the folder is free for this app; anything else, and the 0.1.x installed for this user
-; is still there whole, sign-in entry included, so the caller stops without having changed anything.
+; is still there whole, sign-in entry and notification settings included, so the caller stops without
+; having changed anything.
 ; $LegacyMachineLeft says whether one made for everyone stays beside this app.
 ;
 ; An elevated installer with its pages showing is turned away before anything is closed, and only
@@ -435,6 +462,7 @@ Var LegacyUninstallCode
     ${If} $LegacyUninstallCode == 0
       !insertmacro UninstallLegacyMachineApp
       !insertmacro RemoveLegacySignIn
+      !insertmacro KeepLegacyNotificationSettings
     ${EndIf}
   ${EndIf}
 !macroend

@@ -185,6 +185,8 @@ type legacyProbe struct {
 	machineUninstallKey string
 	runKey              string
 	approved            string
+	// notifyKey stands in for the key Windows keeps each app's notification settings under.
+	notifyKey string
 	appName             string // the image name the probe takes for 0.1.x's
 	log                 string // the stand-in uninstaller's log
 }
@@ -215,10 +217,11 @@ func newLegacyProbe(t *testing.T, defines ...string) *legacyProbe {
 		machineUninstallKey: root + `\machine-uninstall`,
 		runKey:              root + `\run`,
 		approved:            root + `\approved`,
+		notifyKey:           root + `\notifications`,
 		appName:             "dotarec legacy stand in.exe",
 		log:                 filepath.Join(dir, "uninstaller.log"),
 	}
-	for _, key := range []string{p.installKey, p.machineKey, p.machineUninstallKey, p.runKey, p.approved} {
+	for _, key := range []string{p.installKey, p.machineKey, p.machineUninstallKey, p.runKey, p.approved, p.notifyKey} {
 		if !strings.HasPrefix(key, probeKeyRoot) {
 			t.Fatalf("%s is not one of the test's own keys", key)
 		}
@@ -226,6 +229,7 @@ func newLegacyProbe(t *testing.T, defines ...string) *legacyProbe {
 	script := filepath.Join("testdata", "legacy-install-probe.nsi")
 	args := []string{"-V2", "-DOUT=" + p.probe,
 		"-DLEGACY_INSTALL_KEY=" + p.installKey, "-DRUN_KEY=" + p.runKey, "-DRUN_APPROVED_KEY=" + p.approved,
+		"-DNOTIFY_SETTINGS_KEY=" + p.notifyKey,
 		"-DLEGACY_EXE=" + p.appName,
 		"-DLEGACY_MACHINE_INSTALL_KEY=" + p.machineKey, "-DLEGACY_MACHINE_UNINSTALL_KEY=" + p.machineUninstallKey,
 		// Six seconds to quit by itself and one more to close when asked, where the installer waits
@@ -244,7 +248,8 @@ func newLegacyProbe(t *testing.T, defines ...string) *legacyProbe {
 }
 
 func (p *legacyProbe) deleteKeys() {
-	for _, key := range []string{p.installKey, p.machineKey, p.machineUninstallKey, p.runKey, p.approved, strings.TrimSuffix(p.installKey, `\install`)} {
+	for _, key := range []string{p.installKey, p.machineKey, p.machineUninstallKey, p.runKey, p.approved,
+		p.notifyKey + `\` + legacyAppID, p.notifyKey + `\` + appID, p.notifyKey, strings.TrimSuffix(p.installKey, `\install`)} {
 		if err := registry.DeleteKey(registry.CURRENT_USER, key); err != nil && !errors.Is(err, registry.ErrNotExist) {
 			p.t.Errorf(`delete HKCU\%s: %v`, key, err)
 		}
@@ -290,6 +295,24 @@ func (p *legacyProbe) setBinary(key, name string, value []byte) {
 	}
 	defer opened.Close()
 	if err := opened.SetBinaryValue(name, value); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// setNumber writes a DWORD, or a QWORD when wide is set.
+func (p *legacyProbe) setNumber(key, name string, value uint64, wide bool) {
+	p.t.Helper()
+	opened, _, err := registry.CreateKey(registry.CURRENT_USER, key, registry.SET_VALUE)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer opened.Close()
+	if wide {
+		err = opened.SetQWordValue(name, value)
+	} else {
+		err = opened.SetDWordValue(name, uint32(value))
+	}
+	if err != nil {
 		p.t.Fatal(err)
 	}
 }
@@ -614,6 +637,12 @@ func (p *legacyProbe) uninstallerRuns() []string {
 	return strings.Split(strings.TrimRight(string(raw), "\n"), "\n")
 }
 
+// The ids Windows knows the two apps' notifications by, as the probe has them.
+const (
+	legacyAppID = "dev.dotarec.recorder"
+	appID       = "Dota 2 Recorder"
+)
+
 // What is left of the sign-in entries once 0.1.x's are gone: this app's own and other programs'.
 var signInEntriesKept = []string{"Another Program", "Dota 2 Recorder"}
 
@@ -882,6 +911,87 @@ func TestASignInEntrySwitchedOffInTaskManagerStaysOff(t *testing.T) {
 		}
 		if got := p.value(p.approved, "Dota 2 Recorder"); got != wasThere {
 			t.Errorf("the switch for this app's entry is %q, want it as it was: %q", got, wasThere)
+		}
+	})
+}
+
+// Windows keeps what the user set for an app's notifications under the app's id, and this app's id
+// is another than 0.1.x's was. Someone who turned 0.1.x's notifications off keeps them off.
+func TestNotificationSettingsMadeForTheLegacyVersionComeAlong(t *testing.T) {
+	p := newLegacyProbe(t)
+	defaultFolder := filepath.Join(p.dir, "Dota 2 Recorder")
+	old, own := p.notifyKey+`\`+legacyAppID, p.notifyKey+`\`+appID
+
+	t.Run("turned off for 0.1.x", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+		p.setNumber(old, "Enabled", 0, false)
+		p.setNumber(old, "ShowInActionCenter", 0, false)
+		p.setNumber(old, "LastNotificationAddedTime", 134405469709091767, true)
+		p.setValue(old, "SoundFile", "")
+		// What this app's key holds already stays, where 0.1.x's key says nothing about it.
+		p.setNumber(own, "PeriodicNotificationCount", 2, false)
+		p.setNumber(own, "Enabled", 1, false)
+
+		decided := p.run("--updated /S --force-run", 0)
+
+		if decided["code"] != "0" {
+			t.Fatalf("decided %v, want 0.1.x removed", decided)
+		}
+		for name, want := range map[string]string{
+			"Enabled":                   "dword:0",
+			"ShowInActionCenter":        "dword:0",
+			"LastNotificationAddedTime": "qword:134405469709091767",
+			"SoundFile":                 "string:",
+			"PeriodicNotificationCount": "dword:2",
+		} {
+			if got := p.value(own, name); got != want {
+				t.Errorf("this app's %s is %q, want %q", name, got, want)
+			}
+		}
+		if got := p.valueNames(old); got != nil {
+			t.Errorf("0.1.x's settings are still there, to be moved again at the next update: %q", got)
+		}
+	})
+
+	// The move happened at the hand-over. What the user sets for this app afterwards is theirs.
+	t.Run("an update after the hand-over leaves this app's settings alone", func(t *testing.T) {
+		p.reset()
+		p.setNumber(own, "Enabled", 0, false)
+
+		p.run("/S /UPDATE", 0)
+
+		if got := p.value(own, "Enabled"); got != "dword:0" {
+			t.Errorf("this app's Enabled is %q, want it left at dword:0", got)
+		}
+	})
+
+	t.Run("nothing set for 0.1.x makes nothing for this app", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+
+		p.run("--updated /S --force-run", 0)
+
+		if got := p.valueNames(own); got != nil {
+			t.Errorf("a key was made for this app: %q", got)
+		}
+	})
+
+	t.Run("a 0.1.x that could not be removed keeps its settings", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+		p.setNumber(old, "Enabled", 0, false)
+
+		decided := p.run("--updated /S --force-run", 99)
+
+		if decided["code"] != "2" {
+			t.Fatalf("decided %v, want the uninstaller's exit code 2", decided)
+		}
+		if got := p.value(old, "Enabled"); got != "dword:0" {
+			t.Errorf("0.1.x's Enabled is %q, want it left at dword:0", got)
+		}
+		if got := p.valueNames(own); got != nil {
+			t.Errorf("a key was made for this app: %q", got)
 		}
 	})
 }
@@ -1193,8 +1303,12 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 		`!define LEGACY_STARTMENU_DIR "$SMPROGRAMS"`,
 		`!define LEGACY_RUN_VALUE "dev.dotarec.recorder"`,
 		`!define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"`,
-		// This app's own entry, which Task Manager's switch for 0.1.x's goes over to.
+		// This app's own entry, which Task Manager's switch for 0.1.x's goes over to, and the ids
+		// Windows keeps the two apps' notification settings under.
 		`!define RUN_VALUE "${PRODUCT_NAME}"`,
+		`!define APP_ID "${PRODUCT_NAME}"`,
+		`!define LEGACY_APP_ID "dev.dotarec.recorder"`,
+		`!define NOTIFY_SETTINGS_KEY "Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"`,
 		// An install made for everyone: electron-builder's keys under HKLM, its default folder, that
 		// folder and the shared shortcuts as the elevated cmd may name them, and the verb that asks
 		// for administrator rights.

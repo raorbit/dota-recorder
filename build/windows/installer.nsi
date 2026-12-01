@@ -22,8 +22,12 @@ SetCompressor /SOLID lzma
 ; it without braces.
 !define PRODUCT_GUID "b759289b-bdaf-56dc-b0f9-867b779d4d9d"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_GUID}"
-; Where Wails' notifications service registers the app's toasts, keyed by the product name.
-!define TOAST_KEY "Software\Classes\AppUserModelId\${PRODUCT_NAME}"
+; The id Windows knows the app's notifications by. Wails' notifications service uses the product name.
+!define APP_ID "${PRODUCT_NAME}"
+; Where that service registers the app's toasts.
+!define TOAST_KEY "Software\Classes\AppUserModelId\${APP_ID}"
+; Where Windows keeps what the user set for each app's notifications, by app id.
+!define NOTIFY_SETTINGS_KEY "Software\Microsoft\Windows\CurrentVersion\Notifications\Settings"
 ; obs-websocket's port. 0.1.x used the same one, and its installer made a rule of the same name
 ; for it, so an install that updates into this app keeps the rule it has.
 !define OBS_WS_PORT 4466
@@ -48,6 +52,9 @@ SetCompressor /SOLID lzma
 ; appId since 0.1.20, and Electron's default before that.
 !define LEGACY_RUN_VALUE "dev.dotarec.recorder"
 !define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"
+; The id Windows knew 0.1.x's notifications by: its appId, which it set as its AppUserModelID
+; (app/electron/main.ts in the 0.1.x repository).
+!define LEGACY_APP_ID "dev.dotarec.recorder"
 ; A 0.1.x installed for everyone who uses the computer: its keys are under HKLM, its files where
 ; electron-builder puts such an install by default, and its shortcuts on the Desktop and in the Start
 ; menu every account shares ($DESKTOP is read with those folders in effect). Removing it needs

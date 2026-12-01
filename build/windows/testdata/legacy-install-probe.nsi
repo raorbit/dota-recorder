@@ -21,6 +21,9 @@ Unicode true
 !ifndef RUN_APPROVED_KEY
   !error "pass -DRUN_APPROVED_KEY=<a test key under HKCU>"
 !endif
+!ifndef NOTIFY_SETTINGS_KEY
+  !error "pass -DNOTIFY_SETTINGS_KEY=<a test key under HKCU>"
+!endif
 !ifndef LEGACY_EXE
   !error "pass -DLEGACY_EXE=<the image name of the test's stand-in>"
 !endif
@@ -57,6 +60,8 @@ Unicode true
 !define LEGACY_RUN_VALUE "dev.dotarec.recorder"
 !define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"
 !define RUN_VALUE "Dota 2 Recorder"
+!define LEGACY_APP_ID "dev.dotarec.recorder"
+!define APP_ID "Dota 2 Recorder"
 !include "..\running-app.nsh"
 !include "..\legacy-install.nsh"
 
