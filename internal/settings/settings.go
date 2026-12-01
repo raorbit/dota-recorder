@@ -108,6 +108,13 @@ type Settings struct {
 	AutoClipOnRampage  bool          `json:"autoClipOnRampage"`
 	ClipPaddingSeconds int           `json:"clipPaddingSeconds"`
 	RecordDemoMatches  bool          `json:"recordDemoMatches"`
+
+	// unknown holds the keys of the file that no setting above takes, a newer version's, each with
+	// its value as it was written. They are written back after the settings, as 0.1.x writes back the
+	// ones it doesn't know. Left out, the first save would take them from a file that the version
+	// they belong to may read again: someone who goes back to it, or on to it, would find those
+	// settings at their defaults.
+	unknown map[string]json.RawMessage
 }
 
 func defaults() Settings {
@@ -131,6 +138,7 @@ func (s *Settings) clone() *Settings {
 	c.PreviousArchiveDirs = slices.Clone(s.PreviousArchiveDirs)
 	c.ReadOnlyDirs = slices.Clone(s.ReadOnlyDirs)
 	c.AudioSources = slices.Clone(s.AudioSources)
+	c.unknown = maps.Clone(s.unknown)
 	if s.AccountID != nil {
 		account := *s.AccountID
 		c.AccountID = &account
@@ -202,6 +210,9 @@ func readOrNil(path string, logger *slog.Logger) *Settings {
 // file unreadable, as it does in 0.1.x, so the caller falls back to the backup: dropped on its own, a
 // setting could be the archive drives, and with none the sweeper deletes what it would have moved.
 // Errors and logs name keys, never values, which can be tokens.
+//
+// A key of the file itself that no setting takes is kept as it is and written back by a save. One
+// inside an archive drive or an audio source is not, and neither is it in 0.1.x.
 func Decode(content []byte, logger *slog.Logger) (*Settings, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -210,7 +221,64 @@ func Decode(content []byte, logger *slog.Logger) (*Settings, error) {
 	if err := decodeInto(content, reflect.ValueOf(&parsed).Elem(), "", logger); err != nil {
 		return nil, err
 	}
+	parsed.unknown = unknownKeys(content)
 	return &parsed, nil
+}
+
+// unknownKeys returns the keys of a settings file that no setting takes, each with its value as
+// written, or nil when there are none. A key that only differs from a setting's in letter case is
+// not among them: decodeInto has logged it, and written back it would sit beside the setting for a
+// reader that ignores case to take in its place, which is why 0.1.x drops such a key too.
+func unknownKeys(content []byte) map[string]json.RawMessage {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(content, &fields) != nil {
+		return nil
+	}
+	declared := jsonKeys(reflect.TypeFor[Settings]())
+	var unknown map[string]json.RawMessage
+	for name, value := range fields {
+		if _, known := declared[name]; known {
+			continue
+		}
+		differsInCaseOnly := false
+		for setting := range declared {
+			if strings.EqualFold(name, setting) {
+				differsInCaseOnly = true
+				break
+			}
+		}
+		if differsInCaseOnly {
+			continue
+		}
+		if unknown == nil {
+			unknown = map[string]json.RawMessage{}
+		}
+		unknown[name] = value
+	}
+	return unknown
+}
+
+// encode is the content of a settings.json: the settings in their order, then the keys this build
+// has no setting for, by name. With none of those it is what it always was, byte for byte.
+func encode(s *Settings) ([]byte, error) {
+	content, err := json.Marshal(s)
+	if err != nil {
+		return nil, err
+	}
+	if len(s.unknown) > 0 {
+		rest, err := json.Marshal(s.unknown)
+		if err != nil {
+			return nil, err
+		}
+		// Two objects into one: all of the first but its closing brace, a comma, and all of the
+		// second but its opening one. Neither is empty.
+		content = append(append(content[:len(content)-1], ','), rest[1:]...)
+	}
+	var indented bytes.Buffer
+	if err := json.Indent(&indented, content, "", "  "); err != nil {
+		return nil, err
+	}
+	return indented.Bytes(), nil
 }
 
 // unreadableError names the key whose value made a settings file unreadable, and never the value.
@@ -243,8 +311,8 @@ func decodeInto(raw json.RawMessage, v reflect.Value, key string, logger *slog.L
 		for _, name := range slices.Sorted(maps.Keys(fields)) {
 			index, ok := declared[name]
 			if !ok {
-				// Any other key is one this build doesn't have, a newer 0.1.x's say, and is left out as
-				// it always was.
+				// Any other key is one this build doesn't have, a newer version's say. Nothing reads it
+				// here, and Decode keeps the ones of the file itself to write them back.
 				for setting := range declared {
 					if strings.EqualFold(name, setting) {
 						logger.Warn("settings: ignored a key that only differs from a setting's in letter case",
@@ -461,7 +529,7 @@ func (s *Store) save(updated *Settings) error {
 }
 
 func (s *Store) writePrimary(updated *Settings) error {
-	content, err := json.MarshalIndent(updated, "", "  ")
+	content, err := encode(updated)
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}

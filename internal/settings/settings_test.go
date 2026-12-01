@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -479,6 +480,97 @@ func TestASavedFileHoldsOnlyKeysThatZeroOneXDeclares(t *testing.T) {
 	update(t, store, func(s *Settings) { s.ReadOnlyDirs = []string{`D:\old-library`} })
 	update(t, store, func(s *Settings) { s.ReadOnlyDirs = []string{} })
 	requireOnlyLegacyKeysInFile(t, filepath.Join(dir, fileName))
+}
+
+// sameJSON reports whether two JSON texts hold the same value, whatever their spacing and escapes.
+func sameJSON(t *testing.T, a, b string) bool {
+	t.Helper()
+	var left, right any
+	if err := json.Unmarshal([]byte(a), &left); err != nil {
+		t.Fatalf("%s: %v", a, err)
+	}
+	if err := json.Unmarshal([]byte(b), &right); err != nil {
+		t.Fatalf("%s: %v", b, err)
+	}
+	return reflect.DeepEqual(left, right)
+}
+
+// A settings.json can hold keys this build has no setting for: a newer version's, left by someone
+// who went back to this one and may go on to that one again. 0.1.x writes such keys back and so does
+// this app. Dropped, they were gone from the file at the first save.
+func TestKeysThisBuildHasNoSettingForAreWrittenBack(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, fileName)
+	unknown := map[string]string{
+		"zoomOnKills":            `{"levels": [1, 2.5], "label": "a <b> & c"}`,
+		"anotherVersionsSetting": `null`,
+		"hotkey":                 `"Ctrl+Shift+R"`,
+	}
+	writeSettings(t, dir, `{
+		"retentionCapGb": 400,
+		"zoomOnKills": `+unknown["zoomOnKills"]+`,
+		"gsiAuthToken": "tok-1",
+		"anotherVersionsSetting": `+unknown["anotherVersionsSetting"]+`,
+		"hotkey": `+unknown["hotkey"]+`
+	}`)
+	requireKept := func(when string) {
+		t.Helper()
+		var saved map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(read(t, file)), &saved); err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		for name, want := range unknown {
+			got, there := saved[name]
+			if !there {
+				t.Errorf("%s: %s is gone from the file", when, name)
+			} else if !sameJSON(t, string(got), want) {
+				t.Errorf("%s: %s = %s, want %s", when, name, got, want)
+			}
+		}
+		if len(saved) != len(legacyKeys["settings"])+len(unknown) {
+			t.Errorf("%s: the file holds %d keys, want the %d settings and these %d", when, len(saved), len(legacyKeys["settings"]), len(unknown))
+		}
+	}
+	store := load(t, dir)
+
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+	requireKept("after a save")
+
+	// The second save works from the copy the first one made of the settings.
+	update(t, store, func(s *Settings) { s.RetentionCapGB = 300 })
+	requireKept("after a second save")
+	if got := store.Get(); got.RetentionCapGB != 300 || got.Resolution != "1280x720" || got.GSIAuthToken != "tok-1" {
+		t.Errorf("the settings themselves are %+v", got)
+	}
+
+	// And the next start reads them from the file again.
+	update(t, load(t, dir), func(s *Settings) { s.FPS = 60 })
+	requireKept("after a restart and a save")
+
+	// A file the app has to bring back from its backup has them too.
+	if err := os.WriteFile(file, []byte("{ cut off"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	load(t, dir)
+	requireKept("after a recovery from the backup")
+}
+
+// With no such key in it, the file is written as it always was, byte for byte.
+func TestAFileWithNoKeysOfAnotherVersionIsWrittenAsItAlwaysWas(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	update(t, store, func(s *Settings) {
+		s.StorageLocations = []StorageLocation{{ID: "a", Path: `D:\archive <1> & 2`, CapGB: 500}}
+		s.OpenDotaAPIKey = "key"
+	})
+
+	want, err := json.MarshalIndent(store.Get(), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := read(t, filepath.Join(dir, fileName)); got != string(want) {
+		t.Errorf("the file holds\n%s\nwant\n%s", got, want)
+	}
 }
 
 // capturedLog is a logger whose output the test reads back. It leaves out the time, whose digits
