@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import type { DriveUsage } from '../../../api/client';
+import type { DriveUsage, StorageUsage } from '../../../api/client';
 import {
   CAP_MAX_GB,
   CAP_MIN_GB,
   PADDING_MAX_S,
   PADDING_MIN_S,
+  allowedBytes,
   capExceedsDrive,
   clampCapGb,
   clampPadding,
   fmtSize,
+  fmtSizesTogether,
+  storageSummary,
   withStoredOption,
 } from './settings-helpers';
 
@@ -122,5 +125,80 @@ describe('capExceedsDrive', () => {
   it('is true when the cap exceeds used + free bytes', () => {
     // 100 GB reachable, 101 GB cap does not fit.
     expect(capExceedsDrive(101, usage(0, 100 * 1024 ** 3))).toBe(true);
+  });
+});
+
+const GB = 1024 ** 3;
+
+// One drive's usage row: its cap and its size (null for a drive that couldn't be read).
+function drive(role: DriveUsage['role'], capGb: number, totalGb: number | null): DriveUsage {
+  return {
+    role,
+    path: role === 'active' ? 'C:\\Videos' : 'D:\\archive',
+    capBytes: capGb * GB,
+    usedBytes: 0,
+    freeBytes: totalGb === null ? null : totalGb * GB,
+    totalBytes: totalGb === null ? null : totalGb * GB,
+  };
+}
+
+describe('allowedBytes', () => {
+  it('adds the recording drive cap and every archive drive cap', () => {
+    expect(allowedBytes([drive('active', 400, 1800), drive('archive', 800, 931)])).toBe(1200 * GB);
+    expect(allowedBytes([drive('active', 50, 500)])).toBe(50 * GB);
+  });
+
+  it('counts a cap larger than its drive as the drive, since that is all it can hold', () => {
+    expect(allowedBytes([drive('active', 400, 1800), drive('archive', CAP_MAX_GB, 931)])).toBe(
+      (400 + 931) * GB,
+    );
+  });
+
+  it('takes the cap as it is for a drive whose size is unknown', () => {
+    expect(allowedBytes([drive('active', 400, 1800), drive('archive', 800, null)])).toBe(1200 * GB);
+  });
+
+  it('is null when no drive has a cap to report', () => {
+    expect(allowedBytes([])).toBeNull();
+    expect(allowedBytes([drive('active', 0, 500)])).toBeNull();
+  });
+});
+
+describe('fmtSizesTogether', () => {
+  it('prints both in whole GB with thousands separators', () => {
+    expect(fmtSizesTogether(518 * GB, 1200 * GB)).toEqual(['518 GB', '1,200 GB']);
+    expect(fmtSizesTogether(0, 50 * GB)).toEqual(['0 GB', '50 GB']);
+    expect(fmtSizesTogether(1100.4 * GB, 1200 * GB)).toEqual(['1,100 GB', '1,200 GB']);
+  });
+
+  it('prints both in TB once the larger passes 10,000 GB', () => {
+    expect(fmtSizesTogether(518 * GB, 10_240 * GB)).toEqual(['0.5 TB', '10.0 TB']);
+    expect(fmtSizesTogether(12_288 * GB, 2048 * GB)).toEqual(['12.0 TB', '2.0 TB']);
+  });
+});
+
+describe('storageSummary', () => {
+  const usage = (drives: DriveUsage[]): StorageUsage => ({
+    drives,
+    totalBytes: 518 * GB,
+    starredBytes: 52 * GB,
+  });
+
+  it('says how much is stored out of how much the caps allow', () => {
+    expect(storageSummary(usage([drive('active', 400, 1800), drive('archive', 800, 931)]))).toBe(
+      'Storing 518 GB of recordings out of the 1,200 GB allowed across all drives — 52 GB starred (never auto-deleted).',
+    );
+  });
+
+  it('still reads right when more is stored than the caps allow', () => {
+    expect(storageSummary(usage([drive('active', 400, 1800)]))).toBe(
+      'Storing 518 GB of recordings out of the 400 GB allowed across all drives — 52 GB starred (never auto-deleted).',
+    );
+  });
+
+  it('says only what is stored when no drive reports a cap', () => {
+    expect(storageSummary(usage([]))).toBe(
+      'Storing 518 GB of recordings across all drives — 52 GB starred (never auto-deleted).',
+    );
   });
 });

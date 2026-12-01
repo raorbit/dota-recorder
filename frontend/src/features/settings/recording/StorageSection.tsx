@@ -1,6 +1,13 @@
 import type { Dispatch, SetStateAction } from 'react';
 import type { DriveUsage, StorageUsage } from '../../../api/client';
-import { CAP_MAX_GB, CAP_MIN_GB, capExceedsDrive, clampCapGb, fmtSize } from './settings-helpers';
+import {
+  CAP_MAX_GB,
+  CAP_MIN_GB,
+  capExceedsDrive,
+  clampCapGb,
+  fmtSize,
+  storageSummary,
+} from './settings-helpers';
 import type { SaveState } from './settings-helpers';
 
 interface StorageSectionProps {
@@ -8,7 +15,8 @@ interface StorageSectionProps {
   readonly setVideoDir: Dispatch<SetStateAction<string>>;
   readonly retentionGb: number;
   readonly setRetentionGb: Dispatch<SetStateAction<number>>;
-  // Library-wide totals (drives the "storing … across all drives" note). Null until stat'd.
+  // Library-wide totals and every drive's saved cap (drives the "storing … out of … allowed" note).
+  // Null until stat'd.
   readonly usage: StorageUsage | null;
   // The recording (active) drive's usage row, backing the free/total readout + cap warning.
   readonly activeUsage: DriveUsage | undefined;
@@ -127,8 +135,7 @@ export function StorageSection({
           <span className="rec-note-icon" aria-hidden="true">
             i
           </span>
-          Storing {fmtSize(usage.totalBytes)} of recordings across all drives —{' '}
-          {fmtSize(usage.starredBytes)} starred (never auto-deleted).
+          {storageSummary(usage)}
         </p>
       )}
     </section>
