@@ -427,10 +427,20 @@ fails.
      retention read the settings, and saved at once, which takes it out of `settings.json` and
      so leaves a file 0.1.x can read again. That matters for a rollback to a 0.1.x from before the
      release that keeps unknown keys, which refuses a settings file with a key it doesn't know and
-     falls back to its defaults, a 50 GB cap among them. A folder that was only in that list is
-     kept as a previous video folder, so its recordings still play and can be deleted. A start
-     that finds no such key doesn't rewrite the file. Nothing fills the list any more, since the
-     import that did stops in this build (step 2);
+     falls back to its defaults, a 50 GB cap among them. Nothing is put in the list's place: a
+     folder that was only in that list is then outside every folder the app knows, so its
+     recordings are neither counted nor swept nor deleted. Kept as a previous video folder it
+     would be a folder like any other, and one start would hand recordings the app was told never
+     to touch to retention. A start that finds no such key doesn't rewrite the file. Nothing
+     fills the list any more, since the import that did stops in this build (step 2);
+   - nothing else kept the library as 0.1.x left it. The database is at this app's schema already,
+     so no migration backs it up, and recovery, the release below and the first sweep all change
+     it within the hour. So the first start copies the database with its write-ahead log,
+     `settings.json` and its backup, and the two adoption files into `before-hand-over` in the
+     data folder, before it writes anything, and leaves a note there saying what it is and how to
+     put it back. It does that once: a later start finds files this app has changed, and a copy
+     of those must not pass for 0.1.x's. Recordings are not copied
+     (`internal/core/handover.go`);
    - `orphan-adoption-floors.json` sits in the data folder: keep it as it is, never clear it and
      never fold it into `settings.json`. 0.1.x writes the same file from 0.1.21 on, the first
      release with the adoption-floor fix. An install that has started on 0.1.21 or later has set
@@ -468,8 +478,8 @@ fails.
    own macros are compiled into small NSIS programs and run against a folder, registry keys, a
    Desktop, a Start menu and an uninstaller that are all the test's. The installer script itself
    is compiled by a test and has never been run, and no real 0.1.x has been taken over. The
-   request for administrator rights has never been shown at all: the tests start that
-   uninstaller without it. That is all step 8.
+   request for administrator rights has never been shown at all: the tests start the command it
+   is for without it, on folders and keys of their own. That is all step 8.
 
    What the installer does with an installed 0.1.x, in order (`build/windows/legacy-install.nsh`
    says where each fact was read):
@@ -489,17 +499,38 @@ fails.
      old version's uninstaller on every update, less `--keep-shortcuts`. A file in use makes that
      uninstaller put everything back and exit with 2, so it is tried five times, a second apart.
    - **It removes a 0.1.x that was installed for everyone**, which sits under `Program Files`
-     with its keys under `HKLM`, where this installer has no rights. It starts that install's
-     uninstaller where it is, as `/S /KEEP_APP_DATA /allusers --updated`, through one request for
-     administrator rights, and waits up to two minutes for the key under `HKLM` to go, which is
-     the last thing that uninstaller does. This app then goes into the user's own folder. Only an
-     install in `Program Files\Dota 2 Recorder`, where 0.1.x's installer put one by default, is
-     removed this way.
-   - **If 0.1.x can't be removed, nothing is changed.** The install stops with exit code 3. That
-     covers a file in use, a request for administrator rights that was turned down or left
-     unanswered, and an uninstaller that never finished. When the updater asked for the app to be
-     started afterwards (`--force-run`), it starts 0.1.x again, so nobody is left without a
-     recorder, and 0.1.x's updater offers this version again later.
+     with its keys under `HKLM`, where this installer has no rights. Through one request for
+     administrator rights it starts one `cmd` from the system folder, whose command line holds
+     nothing but constants: it ends 0.1.x in every session, renames the folder, and only if that
+     worked removes it, deletes the two keys and the two shared shortcuts. This app then goes
+     into the user's own folder. Only an install in `Program Files\Dota 2 Recorder`, where
+     0.1.x's installer put one by default, is removed this way.
+
+     0.1.x's own uninstaller is not what runs with those rights. Started in place it copies
+     itself into the user's temporary folder and runs the copy, and it starts PowerShell without
+     `-NoProfile`, which loads a script from the user's Documents. Both are places anything the
+     user runs can write to, so whatever was there when the prompt was answered would run as
+     administrator.
+   - **An install for everyone that stays does not stop the install.** One in a folder someone
+     chose, one whose removal was turned down or that an account without administrator rights
+     can't agree to, and one with a file in use (another account running it, which makes the
+     rename fail before anything is removed) all stay installed, whole. This app is installed for
+     the user beside it, and 0.1.x's sign-in entry goes, so this app is the one that starts and
+     records. With the pages showing, the installer says so. Stopping instead would start 0.1.x
+     again, whose updater would run the installer again about every quarter of an hour of idle
+     time, prompt and all, for as long as nobody said yes. What it costs: two entries of the same
+     name under Apps and in the Start menu until someone removes the older one, and a 0.1.x that
+     can still be started by hand, which then finds the ports taken or takes them first.
+   - **If the 0.1.x installed for the user can't be removed, nothing is changed.** The install
+     stops with exit code 3. That covers a file in use after five tries and an uninstaller that
+     could not be started. When the updater asked for the app to be started afterwards
+     (`--force-run`), it starts 0.1.x again, so nobody is left without a recorder, and 0.1.x's
+     updater offers this version again later: it runs the installer again about a quarter of an
+     hour into each idle spell until the file is free.
+   - **An installer started with "Run as administrator" stops before that**, when a 0.1.x is
+     installed for the user and the pages are showing. It would run the uninstaller a value under
+     `HKCU` names with those rights, and anything the user runs can set that value. A silent run
+     is 0.1.x's updater, with the rights 0.1.x itself had, and takes over as ever.
    - **It removes 0.1.x's sign-in entry**, which that uninstaller leaves: `dev.dotarec.recorder`,
      and `electron.app.Dota 2 Recorder` from versions before 0.1.20, under `Run` and under
      `Explorer\StartupApproved\Run`. This app's own entry has another name, and the app writes
@@ -550,24 +581,27 @@ fails.
      install exists is not known; the one on this machine is per-user. The installer handles it as
      the list above says, and the rest of this is what that costs:
      - one UAC prompt in the middle of an update, silent or not. 0.1.x's own installers asked the
-       same way when they updated such an install. Nobody at the screen means no answer, Windows
-       takes that for no, and the hand-over is put off: 0.1.x is started again and offers the
-       update again later;
+       same way when they updated such an install. A no, or an account that can't say yes, leaves
+       that 0.1.x installed and this app installed for the user beside it, as below. What Windows
+       does with a prompt nobody answers has not been tried: if it waits, the installer waits
+       with it, 0.1.x has already quit, and nothing records until someone answers;
      - the app becomes a per-user install, for the account that ran the update. The other accounts
        on the computer lose their Start-menu entry. Their own libraries, recordings and settings
        stay where they are, and each can install the app for themselves. Their sign-in entries
        for 0.1.x stay behind, pointing at an exe that is gone;
      - an install for everyone that was put somewhere other than `Program Files\Dota 2 Recorder`
-       is not removed: the installer won't start, with administrator rights, a program from a
-       folder that anything the user runs could have written to. This app is then installed for
+       is not removed: the installer won't remove, with administrator rights, a folder that
+       anything the user runs could have set up. Nor is one whose removal was turned down, or
+       that has a file in use. This app is then installed for
        the user beside it, the user's sign-in entry for 0.1.x is removed, and 0.1.x stays in
        Installed apps, with its Start-menu shortcut, until someone removes it. Started from that
        shortcut while this app runs, it would fail on the ports; started alone, it would run on
        the same library and offer the update again.
    - **electron-updater's download folder stays behind**: `%LOCALAPPDATA%\@dota-recorderapp-updater`
      (`updaterCacheDirName` in `app-update.yml`), holding the installer it downloaded for the
-     hand-over, about 170 MB. Nothing removes it. The installer can't delete the file it is
-     running from, and this app doesn't know the folder.
+     hand-over and often the one before it: 694 MB on this machine, two 0.1.x installers of
+     347 MB. Nothing removes it. The installer can't delete the file it is running from, and
+     this app doesn't know the folder.
 7. **Hand over: publish the first release under the `dota-recorder` name.** No 0.1.x release is
    part of this. Every 0.1.x install already asks `raorbit/dota-recorder` for its updates, and so
    does this app once step 4 has set `appinfo.ReleaseRepo`. The hand-over is done to the two
@@ -582,13 +616,33 @@ fails.
    4. Publish the draft.
 
    **Publishing is the point of no return.** From that moment every 0.1.x install that checks for
-   updates is offered the Go build, whoever it belongs to and whatever version it runs. Nobody is
-   asked and there is no staged rollout. A 0.1.20 or later with auto-update on, which is the
-   default, downloads it in the background and installs it by itself once the app has sat idle in
-   the tray. An older one, or one with auto-update off, shows "Restart to update": unattended
-   installs came with 0.1.20 (raorbit/dota-recorder#106). Deleting the release, or making it a
-   draft again, stops further installs and brings nobody back: a machine that has updated runs the
-   Go build, which looks to this repository for its next update too.
+   updates with auto-update on is offered the Go build, whoever it belongs to and whatever version
+   it runs. Nobody is asked. A 0.1.20 or later, with auto-update on as it is by default, downloads
+   it in the background and installs it by itself once the app has sat idle in the tray. A 0.1.10
+   to 0.1.19 downloads it and shows "Restart to update": unattended installs came with 0.1.20
+   (raorbit/dota-recorder#106). An install with auto-update off is not handed over at all: it
+   neither checks on its own nor downloads, and stays on 0.1.x until its user turns auto-update
+   on. Versions before 0.1.10 have no updater.
+
+   **It can go to a few installs first.** `task release:checksums -- -staging 10` writes a
+   `latest.yml` that offers the release to ten percent of 0.1.x installs: electron-updater gives
+   each install an id of its own and takes the release only when the id falls under the number.
+   The same installs stay under it as it is raised, so widen it by running the task again with a
+   higher number, or none, and uploading the new `latest.yml` over the release's
+   (`gh release upload <tag> bin\latest.yml --clobber`). The `package` workflow writes the file
+   without a number, so for a staged first release build it, replace the draft's `latest.yml`
+   that way, and only then publish. This app's own updater never reads the file, so a staged
+   release still reaches every install that is already the Go build.
+
+   **Deleting the release, or making it a draft again, stops less than it seems to.** An install
+   that has not finished the download stops there. One that has finished keeps the installer and
+   still installs it, about ten minutes into its next idle spell: a check that fails or finds
+   nothing does not drop a staged update, in 0.1.x or in this app. And it brings nobody back: a
+   machine that has updated runs the Go build, which looks to this repository for its next
+   update too. The way to put a bad release right is a better one, and the Go build looks for
+   one by itself when it can't start or when its last run crashed, so a release that fails at
+   start-up on some machine can still be replaced there (`rescueByUpdating` in
+   `cmd/dotarec/updates.go`).
 
    Until 4, nothing is offered to anyone, and 2 and 3 can be undone by renaming back. After 2,
    GitHub sends requests for the old name on to the renamed repository, where the latest release
@@ -608,6 +662,18 @@ fails.
    install's 0.1.x also refuses a `settings.json` holding a key it doesn't know and falls back to
    its defaults, a 50 GB cap among them. So a rollback, should one be needed, goes to 0.1.21 or
    later, never to the version the install came from.
+
+   **A rollback does not stay rolled back by itself.** A reinstalled 0.1.x asks the same name for
+   its updates, and that name is now this repository: it finds the Go release again and installs
+   it unattended, about twelve minutes into its next idle spell. So the first thing to do in the
+   reinstalled 0.1.x is turn auto-update off, in its Settings, before leaving it alone. Its
+   installer is under the old repository's new name (step 9), not under the links people have:
+   those now lead here. 0.1.x's installer removes this app through the shared uninstall key and
+   runs its uninstaller with `--updated`, which keeps the firewall rule, so the only prompt for
+   administrator rights is 0.1.x's own when it adds the rule back. The library as 0.1.x left it
+   is in `before-hand-over` in the data folder (step 5): close 0.1.x and copy those files over
+   the ones beside them to undo what the Go app's first hour changed. Recordings made with the
+   Go app meanwhile are then on disk and not in the library.
 
    What the hand-over takes, read from the source of electron-updater 6.8.9, the version 0.1.20's
    lockfile pins:
@@ -634,19 +700,34 @@ fails.
    0.1.x install updating itself from a published release. That is step 8.
 8. **Rehearse, then verify.** Nothing before step 7 runs the real thing, a 0.1.x install updating
    itself into the Go build, and step 7 can't be taken back. So rehearse it first, before any
-   release exists, on a second Windows user of a machine: its own `%APPDATA%`, registry and
-   install, away from anyone's library. Install the latest 0.1.x there, start it once, set it up
-   and record or import something, then quit it. Build this app's installer from the commit to be
-   released (`task fetch`, `task package`, `task release:checksums`), and serve `bin\` from a
-   local web server. Point that one install's updater at it: in its
-   `resources\app-update.yml`, replace the `provider`, `owner` and `repo` lines with
-   `provider: generic` and `url: http://127.0.0.1:<port>/`, which has electron-updater read
-   `latest.yml` and the installer from there instead of from GitHub. Start it and let it update,
-   once with "Restart to update" and once left idle in the tray. Nothing here has been tried: the
-   edit to `app-update.yml` is how electron-updater's generic provider is documented to work, not
-   something this project has done. The ports belong to the machine, not to the Windows user, so
-   no copy of either app may be running under the other user meanwhile. Everything below is the
-   pass mark for the rehearsal too.
+   release exists, **on another machine or a virtual machine, not on a second Windows user of a
+   machine that has a real install.** A second user has its own `%APPDATA%`, registry and
+   install, but three things belong to the machine and the rehearsal changes all three:
+   - Dota's cfg folder. A 0.1.x set up for a new user has no token of its own, mints one and
+     writes `gamestate_integration_dotarec.cfg` over the one that is there. The real user's
+     recorder then refuses every frame Dota sends and records nothing, without a word, until its
+     cfg is installed again. And this installer deletes `gamestate_integration_dotarec_go.cfg`,
+     which a soak build still running on that machine reads.
+   - The firewall rule, which both installs share by name and port.
+   - The ports. No copy of either app may run under another user meanwhile.
+
+   On that machine, install the latest 0.1.x, start it once, set it up and record or import
+   something, then quit it. Build this app's installer from the commit to be released
+   (`task fetch`, `task package`, `task release:checksums`).
+
+   Then give that one install's updater a release to find, on GitHub, so that the half of the
+   chain GitHub is in gets rehearsed too: the read of `releases.atom`, the look-up of the latest
+   tag, the download path under it and electron-updater's rewriting of the file name. Make a
+   public repository to throw away afterwards, publish a release there tagged with the version
+   to be released (`v0.2.0`) and carrying the installer, `checksums.txt` and `latest.yml` exactly
+   as built, and in the install's `resources\app-update.yml` change only the `repo` line, and
+   `owner` if the repository is under another account, to name it. `provider: github` stays.
+   (Serving `bin\` from a local web server with `provider: generic` skips all of that, and is
+   only worth doing as a first pass.) Start it and let it update, once with "Restart to update"
+   and once left idle in the tray. Nothing here has been tried. Everything below is the pass
+   mark for the rehearsal too, and so are: an install made for everyone, with the prompt
+   answered yes, answered no, and left unanswered; and a 0.1.x started with "Run as
+   administrator".
 
    Then, after step 7, **verify on a machine that has 0.1.x installed with a real library**: it
    updates itself to the Go build, the library is all there, the next match records, and the old
@@ -661,7 +742,11 @@ fails.
    has to be free before this repository can take it. Rename `raorbit/dota-recorder` (to
    `dota-recorder-legacy`, say), add a README pointer to its new home, and archive it. Its
    releases stay downloadable under the new name, which is where a rollback gets its installer
-   from. Nothing reads its release feed any more once this repository has the old name.
+   from. Nothing reads its release feed any more once this repository has the old name. Every
+   link to a 0.1.x release under the old name stops working once this repository has taken it
+   (`.../raorbit/dota-recorder/releases/download/v0.1.x/...` answers 404), so a link in a README
+   or a post has to be changed to the new name. And an archived repository takes no pushes: a
+   0.1.x hotfix would need it un-archived first.
 
 ### Decisions still open
 
@@ -673,7 +758,10 @@ fails.
 - **Code signing.** The plan accepted the SmartScreen click-through for now and signing before a
   public launch. An unsigned Go exe is flagged more often than an unsigned Electron one, and the
   hand-over in step 7 runs an unsigned installer through electron-updater, on every install and
-  not only this machine's. Worth deciding before that step, not after.
+  not only this machine's. Worth deciding before that step, not after. What an antivirus that
+  blocks it costs there: electron-updater quits 0.1.x as soon as it has asked Windows to start
+  the installer, whether or not it started, so a blocked installer leaves nothing running until
+  the next sign-in, and an exe quarantined after 0.1.x was removed leaves nothing installed.
 - **Navigation lockdown.** 0.1.x denied popups and blocked the window from navigating away from
   its page. Wails v3.1.0 has no navigation veto. The page has a strict CSP and no external links,
   and Wails dispatches bound calls only from its own origin, but this has not been tested.
