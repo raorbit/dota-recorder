@@ -622,10 +622,11 @@ fails.
       `raorbit/dota-recorder`, which is 0.1.x's last one here: the workflow asks GitHub for it.
       Leave the draft unpublished.
    2. Rename the 0.1.x repository and archive it (step 9).
-   3. Make this repository public and rename it to `raorbit/dota-recorder`. Its README still
-      describes a remake in progress, with milestones and a status that end before the first real
-      match, and it links to `raorbit/dota-recorder` as another repository. Replace it first with
-      one for the people who install the app: 0.1.x's README is the base.
+   3. Make this repository public and rename it to `raorbit/dota-recorder`. Its README is the one
+      for the people who install the app, with 0.1.x's as its base, and it is written for the
+      moment after this step: it links to the releases under the new name, and to the 0.1.x
+      repository as `raorbit/dota-recorder-legacy`. If step 9 gave that repository another name,
+      change the link first.
    4. Publish the draft.
 
    **Publishing is the point of no return.** From that moment every 0.1.x install that checks for
