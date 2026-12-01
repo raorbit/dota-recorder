@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unsafe"
 
@@ -50,7 +51,13 @@ type scriptAnswer struct {
 	bypass  string
 }
 
-// proxyChooser picks the proxy for a request. The two lookups are seams for tests.
+// scriptRetryAfter is how long a set-up script that gave no answer is left alone. Asking takes as
+// long as its server takes to be given up on, ten seconds and more for one that is out of reach (a
+// laptop away from the network its script is on), and every request asks: the check, the redirects
+// and each file of a download.
+const scriptRetryAfter = 5 * time.Minute
+
+// proxyChooser picks the proxy for a request. The two lookups and the clock are seams for tests.
 type proxyChooser struct {
 	log         *slog.Logger
 	environment func(*http.Request) (*url.URL, error)
@@ -59,9 +66,13 @@ type proxyChooser struct {
 	environmentSet func() bool
 	config         func() (windowsProxyConfig, error)
 	script         func(target, scriptURL string) (scriptAnswer, error)
+	now            func() time.Time
 
 	mu       sync.Mutex
 	lastSaid string
+	// failedScript is the set-up script that last gave no answer, and failedAt when.
+	failedScript string
+	failedAt     time.Time
 }
 
 func newProxyChooser(logger *slog.Logger) *proxyChooser {
@@ -78,7 +89,22 @@ func newProxyChooser(logger *slog.Logger) *proxyChooser {
 		},
 		config: readWindowsProxyConfig,
 		script: askProxyScript,
+		now:    time.Now,
 	}
+}
+
+// givenUpOn reports whether the script at scriptURL gave no answer a moment ago, so that it isn't
+// asked again yet.
+func (c *proxyChooser) givenUpOn(scriptURL string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.failedScript == scriptURL && c.now().Sub(c.failedAt) < scriptRetryAfter
+}
+
+func (c *proxyChooser) giveUpOn(scriptURL string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failedScript, c.failedAt = scriptURL, c.now()
 }
 
 // choose is an http.Transport's Proxy. It never fails a request over a lookup that went wrong: the
@@ -105,14 +131,16 @@ func (c *proxyChooser) fromWindows(target *url.URL) *url.URL {
 		c.log.Debug("update: could not read the proxy Windows is set to use", "err", err)
 		return nil
 	}
-	if config.scriptURL != "" {
+	if config.scriptURL != "" && !c.givenUpOn(config.scriptURL) {
 		// The script is asked about the server alone, as browsers ask it. A download's address can
 		// carry a signature that lets whoever holds it fetch the file, and a script has no need of it.
 		asked := url.URL{Scheme: target.Scheme, Host: target.Host, Path: "/"}
 		answer, err := c.script(asked.String(), config.scriptURL)
 		switch {
 		case err != nil:
-			// A script that can't be fetched is passed over, as browsers pass it over.
+			// A script that can't be fetched is passed over, as browsers pass it over, and not asked
+			// again for a while.
+			c.giveUpOn(config.scriptURL)
 			c.log.Debug("update: the proxy set-up script gave no answer", "err", err)
 		case answer.direct || bypassed(host, answer.bypass):
 			return nil

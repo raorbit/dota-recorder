@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTheProxyForASchemeIsReadFromTheListWindowsKeeps(t *testing.T) {
@@ -72,6 +73,7 @@ func chooserFor(config windowsProxyConfig, script func(target, scriptURL string)
 		environmentSet: func() bool { return false },
 		config:         func() (windowsProxyConfig, error) { return config, nil },
 		script:         script,
+		now:            time.Now,
 	}
 }
 
@@ -182,12 +184,15 @@ func TestASetUpScriptDecidesBeforeTheProxyTypedIn(t *testing.T) {
 		"https://direct.example/":     "",
 		"https://excepted.example/":   "",
 		"https://socks-only.example/": "",
-		// A script that can't be had is passed over, and the proxy typed in is what is left.
-		"https://unanswered.example/": "http://typed-in.example:8080",
 	} {
 		if got := chosen(t, c, target); got != want {
 			t.Errorf("%s goes through %q, want %q", target, got, want)
 		}
+	}
+	// Last, because the script is then left alone for a while: one that can't be had is passed over,
+	// and the proxy typed in is what is left.
+	if got, want := chosen(t, c, "https://unanswered.example/"), "http://typed-in.example:8080"; got != want {
+		t.Errorf("with no answer from the script the request goes through %q, want %q", got, want)
 	}
 }
 
@@ -268,6 +273,43 @@ func TestWindowsRunsASetUpScript(t *testing.T) {
 
 	if _, err := askProxyScript("https://proxied.example/releases", "http://127.0.0.1:1/no-such-script.pac"); err == nil {
 		t.Error("a script that is not there gave an answer")
+	}
+}
+
+// A set-up script on a server that can't be reached costs every request the time it takes to give
+// up on it. So one that gave no answer is left alone for a while, and the proxy typed in, or none,
+// is what requests get meanwhile.
+func TestASetUpScriptThatGaveNoAnswerIsNotAskedAgainAtOnce(t *testing.T) {
+	asked := map[string]int{}
+	now := time.Date(2026, 12, 6, 20, 0, 0, 0, time.UTC)
+	config := windowsProxyConfig{scriptURL: "http://unreachable.example/set-up.pac", proxies: "typed-in.example:8080"}
+	c := chooserFor(config, func(_, scriptURL string) (scriptAnswer, error) {
+		asked[scriptURL]++
+		return scriptAnswer{}, errors.New("the script could not be fetched")
+	})
+	c.config = func() (windowsProxyConfig, error) { return config, nil }
+	c.now = func() time.Time { return now }
+
+	for range 3 {
+		if got, want := chosen(t, c, feedURL), "http://typed-in.example:8080"; got != want {
+			t.Fatalf("the feed goes through %q, want the proxy typed in, %q", got, want)
+		}
+	}
+	if got := asked[config.scriptURL]; got != 1 {
+		t.Errorf("the script was asked %d times for three requests, want once", got)
+	}
+
+	// Another script is another server, and is asked at once.
+	config.scriptURL = "http://another.example/set-up.pac"
+	chosen(t, c, feedURL)
+	if got := asked[config.scriptURL]; got != 1 {
+		t.Errorf("a newly set script was asked %d times, want once", got)
+	}
+
+	now = now.Add(scriptRetryAfter + time.Second)
+	chosen(t, c, feedURL)
+	if got := asked[config.scriptURL]; got != 2 {
+		t.Errorf("after the wait the script was asked %d times in all, want 2", got)
 	}
 }
 
