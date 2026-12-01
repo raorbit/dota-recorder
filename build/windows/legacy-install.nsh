@@ -39,19 +39,36 @@
 ; puts the files under Program Files, the keys under HKLM (in the 64-bit view) and the shortcuts
 ; where every account sees them. This installer runs without administrator rights, as 0.1.x's
 ; updater starts it, and this app is always installed for one user. So such an install is removed
-; through one request for administrator rights, and this app then goes into the user's own folder:
-;   - the uninstaller is started where it is, with the "runas" verb, which shows the UAC prompt even
-;     in a silent run. 0.1.x's own updates of such an install asked the same way. It is not copied
-;     out first: the copy would sit in a folder the user can write to, and whatever was there when
-;     the prompt was answered would run with administrator rights. Started in place and without
-;     _?=, it copies itself out, runs the copy and returns at once, so the wait is for the key under
-;     HKLM to go, which is the last thing the uninstaller does;
-;   - only an install in the folder 0.1.x's installer chose for it, "Dota 2 Recorder" under Program
-;     Files, is removed this way. Only an administrator can have put the uninstaller there. One the
-;     user moved somewhere else is left installed, and this app is installed beside it;
-;   - a request that is turned down, or that nobody answers, leaves 0.1.x whole, like a file in use.
-; The other accounts on the computer lose the app with it. Their recordings, libraries and settings
-; are theirs and stay, and each can install this app for themselves.
+; through one request for administrator rights, and this app then goes into the user's own folder.
+;
+; What runs with those rights is one cmd from the system folder, with a command line made of nothing
+; but constants: it ends 0.1.x in every session, removes its folder, deletes its two keys under HKLM
+; and its two shared shortcuts. 0.1.x's own uninstaller is NOT what runs. Started in place it copies
+; itself into the user's temporary folder and runs the copy, and it starts PowerShell without
+; -NoProfile, which loads a script from the user's Documents: both are places anything the user runs
+; can write to, so whatever was there when the prompt was answered would run as administrator.
+;   - The folder is renamed first, which fails while anything in it is open, and only a rename that
+;     worked is followed by the rest. So a 0.1.x another account is still running stays whole.
+;   - The command names the folder and the shortcuts from the Windows folder ($WINDIR\..\Program
+;     Files, and so on), not from $PROGRAMFILES64 or the shell's folders: a cmd line may hold no
+;     variable whose value anything the user runs can set (scriptcheck_windows_test.go). On a machine
+;     that keeps those folders somewhere else the command finds nothing and changes nothing.
+;   - Only an install in the folder 0.1.x's installer chose for it, "Dota 2 Recorder" under Program
+;     Files, is removed this way. One the user put somewhere else is left installed.
+;   - A request that is turned down, or that an account without administrator rights can't answer,
+;     leaves that 0.1.x installed too.
+; An install that is left does not stop this one: this app is installed for the user beside it, and
+; 0.1.x's sign-in entry goes, so this app is the one that starts and records. Stopping instead would
+; start 0.1.x again, whose updater would run this installer again a quarter of an hour later, prompt
+; and all, for as long as nobody says yes. The other accounts on the computer lose the app with a
+; removal. Their recordings, libraries and settings are theirs and stay, and each can install this
+; app for themselves.
+;
+; With administrator rights. An installer someone started with "Run as administrator" would run the
+; uninstaller a value under HKCU names with those rights, and anything the user runs can set that
+; value. So with the pages showing, an elevated installer leaves a 0.1.x installed for the user alone
+; and stops. A silent run is 0.1.x's updater: its rights are the ones 0.1.x itself was running with,
+; from that same folder, so nothing is gained there.
 ;
 ; This lives apart from installer.nsi so that legacy_windows_test.go can compile it into a probe and
 ; run it against folders, registry keys and an uninstaller of the test's own. That is also why it
@@ -71,12 +88,20 @@
 ;   LEGACY_RUN_VALUE      the name of 0.1.x's sign-in entry
 ;   LEGACY_RUN_VALUE_OLD  the name it had in older versions
 ; and, for an install made for everyone:
-;   LEGACY_MACHINE_ROOT         the registry root its key is under: HKLM
-;   LEGACY_MACHINE_INSTALL_KEY  the key under it that holds InstallLocation
-;   LEGACY_MACHINE_DIR          the one folder such an install is removed from
-;   LEGACY_MACHINE_DESKTOP_DIR  where its Desktop shortcut is, read with every account's folders
-;                               in effect
-;   LEGACY_ELEVATE_VERB         the verb its uninstaller is started with: runas
+;   LEGACY_MACHINE_ROOT           the registry root its keys are under: HKLM
+;   LEGACY_MACHINE_INSTALL_KEY    the key under it that holds InstallLocation
+;   LEGACY_MACHINE_UNINSTALL_KEY  its uninstall key under the same root
+;   LEGACY_MACHINE_DIR            the one folder such an install is removed from
+;   LEGACY_MACHINE_PARENT_IN_CMD  the folder that one is in, as the elevated cmd names it
+;   LEGACY_MACHINE_LEAF           the install folder's own name
+;   LEGACY_MACHINE_DIR_IN_CMD     the two together
+;   LEGACY_MACHINE_DESKTOP_DIR    where its Desktop shortcut is, read with every account's folders
+;                                 in effect
+;   LEGACY_MACHINE_DESKTOP_LINK_IN_CMD and LEGACY_MACHINE_STARTMENU_LINK_IN_CMD
+;                                 its two shortcuts as the elevated cmd names them
+;   LEGACY_ELEVATE_VERB           the verb that cmd is started with: runas
+; A probe may also define LEGACY_ASSUME_ELEVATED (0 or 1) to say whether the installer was given
+; administrator rights through a prompt, which a test can't arrange.
 !macro RequireLegacyDefine NAME
   !ifndef ${NAME}
     !error "define ${NAME} before including legacy-install.nsh (installer.nsi has the real value; a probe passes one of the test's own)"
@@ -94,26 +119,39 @@
 !insertmacro RequireLegacyDefine LEGACY_RUN_VALUE_OLD
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_ROOT
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_INSTALL_KEY
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_UNINSTALL_KEY
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_DIR
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_PARENT_IN_CMD
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_DIR_IN_CMD
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_LEAF
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_DESKTOP_DIR
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_DESKTOP_LINK_IN_CMD
+!insertmacro RequireLegacyDefine LEGACY_MACHINE_STARTMENU_LINK_IN_CMD
 !insertmacro RequireLegacyDefine LEGACY_ELEVATE_VERB
 
 ; How long 0.1.x gets to quit by itself, and then to close when asked, in half seconds.
 !define /ifndef LEGACY_QUIT_WAIT 20
 !define /ifndef LEGACY_CLOSE_WAIT 30
-; How long the uninstaller of an install made for everyone gets, once started, in half seconds. It
-; moves a few hundred MB of files out of Program Files and checks for running processes first.
-!define /ifndef LEGACY_MACHINE_WAIT 240
 
 ; The folder 0.1.x is installed in for this user, or blank.
 Var LegacyDir
-; The folder a 0.1.x made for everyone is installed in, or blank: when there is none, and when it
-; is anywhere but LEGACY_MACHINE_DIR.
+; The folder a 0.1.x made for everyone is installed in, when that is the one folder such an install
+; is removed from. Blank otherwise.
 Var LegacyMachineDir
-; 1 when 0.1.x had a shortcut on the Desktop, which its uninstaller removes.
+; 1 when a 0.1.x made for everyone is installed somewhere this installer doesn't remove it from: in a
+; folder someone chose, or under a key whose folder is gone.
+Var LegacyMachineElsewhere
+; 1 when a 0.1.x made for everyone is still installed after the takeover: it was elsewhere, the
+; request for administrator rights was turned down, or one of its files was in use.
+Var LegacyMachineLeft
+; 1 when this installer has administrator rights it was given through a prompt.
+Var LegacyElevated
+; 1 when 0.1.x had a shortcut on the Desktop, which its removal takes away.
 Var LegacyHadDesktopLink
-; 0 when 0.1.x is gone or was never there. Anything else: its uninstaller could not remove it, and
-; nothing of it has changed.
+; 0 when the 0.1.x installed for this user is gone or was never there. Anything else: it is still
+; installed and nothing of it has changed. Its uninstaller's exit code when that could not remove it,
+; -1 when the uninstaller could not be started, and -4 when it was not started because this
+; installer runs with administrator rights.
 Var LegacyUninstallCode
 
 ; Sets $LegacyDir. Uses $R6.
@@ -127,21 +165,54 @@ Var LegacyUninstallCode
   ClearErrors
 !macroend
 
-; Sets $LegacyMachineDir. electron-builder writes its keys in the 64-bit view of the registry, and
-; this installer reads the 32-bit one everywhere else. Uses $R6.
+; Sets $LegacyMachineDir and $LegacyMachineElsewhere. electron-builder writes its keys in the 64-bit
+; view of the registry, and this installer reads the 32-bit one everywhere else.
+;
+; The install is one this installer removes only when its key names LEGACY_MACHINE_DIR and the folder
+; the elevated cmd would remove is that same folder, which also takes the folder being there: a key
+; left behind by a folder someone deleted is an install that is elsewhere. Uses $R6.
 !macro FindLegacyMachineInstall
   SetRegView 64
   ReadRegStr $LegacyMachineDir ${LEGACY_MACHINE_ROOT} "${LEGACY_MACHINE_INSTALL_KEY}" "InstallLocation"
   SetRegView 32
+  StrCpy $LegacyMachineElsewhere 0
   StrCpy $R6 $LegacyMachineDir 1 -1
   ${If} $R6 == "\"
     StrCpy $LegacyMachineDir $LegacyMachineDir -1
   ${EndIf}
-  ; != ignores letter case.
-  ${If} $LegacyMachineDir != "${LEGACY_MACHINE_DIR}"
-    StrCpy $LegacyMachineDir ""
+  ${If} $LegacyMachineDir != ""
+    ; Blank when the folder isn't there.
+    GetFullPathName $R6 "${LEGACY_MACHINE_DIR_IN_CMD}"
+    ; != ignores letter case.
+    ${If} $LegacyMachineDir != "${LEGACY_MACHINE_DIR}"
+    ${OrIf} $R6 != "${LEGACY_MACHINE_DIR}"
+      StrCpy $LegacyMachineDir ""
+      StrCpy $LegacyMachineElsewhere 1
+    ${EndIf}
   ${EndIf}
   ClearErrors
+!macroend
+
+; Sets $LegacyElevated: whether this process has administrator rights it was given through a prompt,
+; which is token elevation type 2 (full). Type 1 is an account with no split token, where everything
+; the user runs has those rights already, and type 3 is the limited half of a split one. Uses $0 to $3.
+!macro FindElevation
+  StrCpy $LegacyElevated 0
+  !ifdef LEGACY_ASSUME_ELEVATED
+    StrCpy $LegacyElevated ${LEGACY_ASSUME_ELEVATED}
+  !else
+    System::Call 'kernel32::GetCurrentProcess()p.r0'
+    System::Call 'advapi32::OpenProcessToken(pr0, i 0x0008, *p.r1)i.r2'
+    ${If} $2 != 0
+      ; TokenElevationType is class 18, a DWORD.
+      System::Call 'advapi32::GetTokenInformation(pr1, i 18, *i.r3, i 4, *i.r2)i.r0'
+      System::Call 'kernel32::CloseHandle(pr1)'
+      ${If} $0 != 0
+      ${AndIf} $3 == 2
+        StrCpy $LegacyElevated 1
+      ${EndIf}
+    ${EndIf}
+  !endif
 !macroend
 
 ; For .onInit. With no /D= and no install of this app, $INSTDIR is the default folder: then it
@@ -247,39 +318,43 @@ Var LegacyUninstallCode
   ${EndIf}
 !macroend
 
-; Removes the 0.1.x made for everyone in $LegacyMachineDir, through one request for administrator
-; rights, and waits until it is gone. Sets $LegacyUninstallCode to -2 when its uninstaller could not
-; be started, which is also what a request that was turned down looks like, and to -3 when the
-; install is still there after LEGACY_MACHINE_WAIT. Leaves it as it was otherwise. Uses $R4 to $R6.
+; Removes the 0.1.x made for everyone in $LegacyMachineDir through one request for administrator
+; rights, and sets $LegacyMachineLeft when such an install is still there afterwards, which stops
+; nothing (the top of this file says why, and why 0.1.x's own uninstaller isn't used).
+;
+; The cmd ends 0.1.x in every session and gives it two seconds to go. Then it goes to the folder the
+; install's folder is in, and only if it got there clears away what an earlier try may have left
+; under the new name and renames the install's folder. Only if that worked (&&) does it remove the
+; folder under its new name, delete the two keys in the registry's 64-bit view and the two shortcuts.
+; ExecShellWait returns when the cmd is done, so there is nothing to wait for but that.
+;
+; The line is kept short by naming the folder once: NSIS holds a string of at most 1024 characters
+; and cuts a longer one off without a word, which here would be a command that does nothing, or half
+; of one (legacy_windows_test.go measures it). Uses $R4 to $R6.
 !macro UninstallLegacyMachineApp
+  StrCpy $LegacyMachineLeft $LegacyMachineElsewhere
   ${If} $LegacyMachineDir != ""
     ; Its shortcuts are where every account sees them.
     SetShellVarContext all
     StrCpy $R5 "${LEGACY_MACHINE_DESKTOP_DIR}"
     SetShellVarContext current
+    StrCpy $R4 0
     ${If} ${FileExists} "$R5\${LEGACY_SHORTCUT}.lnk"
-      StrCpy $LegacyHadDesktopLink 1
+      StrCpy $R4 1
     ${EndIf}
     DetailPrint "Removing the ${LEGACY_SHORTCUT} installed for everyone (asks for administrator rights)..."
     ClearErrors
-    ExecShellWait "${LEGACY_ELEVATE_VERB}" "${LEGACY_MACHINE_DIR}\${LEGACY_UNINSTALLER}" "/S /KEEP_APP_DATA /allusers --updated" SW_HIDE
-    ${If} ${Errors}
-      StrCpy $LegacyUninstallCode -2
-    ${Else}
-      StrCpy $R4 0
-      ${Do}
-        !insertmacro FindLegacyMachineInstall
-        ${If} $LegacyMachineDir == ""
-          ${ExitDo}
-        ${EndIf}
-        Sleep 500
-        IntOp $R4 $R4 + 1
-      ${LoopUntil} $R4 >= ${LEGACY_MACHINE_WAIT}
-      ${If} $LegacyMachineDir != ""
-        StrCpy $LegacyUninstallCode -3
-      ${EndIf}
-    ${EndIf}
+    ExecShellWait "${LEGACY_ELEVATE_VERB}" "$SYSDIR\cmd.exe" '/d /c ""$SYSDIR\taskkill.exe" /f /im "${LEGACY_EXE}" & "$SYSDIR\ping.exe" -n 3 127.0.0.1 >nul & cd /d "${LEGACY_MACHINE_PARENT_IN_CMD}" && (rd /s /q "${LEGACY_MACHINE_LEAF}.removing" & ren "${LEGACY_MACHINE_LEAF}" "${LEGACY_MACHINE_LEAF}.removing" && (rd /s /q "${LEGACY_MACHINE_LEAF}.removing" & "$SYSDIR\reg.exe" delete "${LEGACY_MACHINE_ROOT}\${LEGACY_MACHINE_INSTALL_KEY}" /f /reg:64 & "$SYSDIR\reg.exe" delete "${LEGACY_MACHINE_ROOT}\${LEGACY_MACHINE_UNINSTALL_KEY}" /f /reg:64 & del /f /q "${LEGACY_MACHINE_DESKTOP_LINK_IN_CMD}" "${LEGACY_MACHINE_STARTMENU_LINK_IN_CMD}"))"' SW_HIDE
     ClearErrors
+    !insertmacro FindLegacyMachineInstall
+    ${If} $LegacyMachineDir != ""
+    ${OrIf} $LegacyMachineElsewhere == 1
+      ; Turned down, not to be had, or a file of it was in use.
+      DetailPrint "The ${LEGACY_SHORTCUT} installed for everyone stays installed."
+      StrCpy $LegacyMachineLeft 1
+    ${ElseIf} $R4 == 1
+      StrCpy $LegacyHadDesktopLink 1
+    ${EndIf}
   ${EndIf}
 !macroend
 
@@ -295,20 +370,35 @@ Var LegacyUninstallCode
 !macroend
 
 ; The whole takeover, in the order it has to happen. Afterwards $LegacyUninstallCode says whether to
-; go on: 0, and the folder is free for this app; anything else, and 0.1.x is still installed whole,
-; sign-in entry included, so the caller stops without having changed anything.
+; go on: 0, and the folder is free for this app; anything else, and the 0.1.x installed for this user
+; is still there whole, sign-in entry included, so the caller stops without having changed anything.
+; $LegacyMachineLeft says whether one made for everyone stays beside this app.
+;
+; An elevated installer with its pages showing is turned away before anything is closed, and only
+; when there is a 0.1.x for this user whose uninstaller it would run.
 !macro TakeOverLegacyInstall
   !insertmacro FindLegacyInstall
   !insertmacro FindLegacyMachineInstall
+  StrCpy $LegacyUninstallCode 0
+  StrCpy $LegacyHadDesktopLink 0
+  StrCpy $LegacyMachineLeft 0
   ${If} $LegacyDir != ""
-  ${OrIf} $LegacyMachineDir != ""
-    !insertmacro StopLegacyApp
+  ${AndIfNot} ${Silent}
+    !insertmacro FindElevation
+    ${If} $LegacyElevated == 1
+      StrCpy $LegacyUninstallCode -4
+    ${EndIf}
   ${EndIf}
-  !insertmacro UninstallLegacyApp
   ${If} $LegacyUninstallCode == 0
-    !insertmacro UninstallLegacyMachineApp
-  ${EndIf}
-  ${If} $LegacyUninstallCode == 0
-    !insertmacro RemoveLegacySignIn
+    ${If} $LegacyDir != ""
+    ${OrIf} $LegacyMachineDir != ""
+    ${OrIf} $LegacyMachineElsewhere == 1
+      !insertmacro StopLegacyApp
+    ${EndIf}
+    !insertmacro UninstallLegacyApp
+    ${If} $LegacyUninstallCode == 0
+      !insertmacro UninstallLegacyMachineApp
+      !insertmacro RemoveLegacySignIn
+    ${EndIf}
   ${EndIf}
 !macroend

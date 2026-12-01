@@ -46,14 +46,22 @@ SetCompressor /SOLID lzma
 ; appId since 0.1.20, and Electron's default before that.
 !define LEGACY_RUN_VALUE "dev.dotarec.recorder"
 !define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"
-; A 0.1.x installed for everyone who uses the computer: its key is under HKLM, its files where
-; electron-builder puts such an install by default, and its Desktop shortcut on the Desktop every
-; account shares ($DESKTOP is read with those folders in effect). Its uninstaller needs administrator
-; rights, and "runas" is the verb that asks for them.
+; A 0.1.x installed for everyone who uses the computer: its keys are under HKLM, its files where
+; electron-builder puts such an install by default, and its shortcuts on the Desktop and in the Start
+; menu every account shares ($DESKTOP is read with those folders in effect). Removing it needs
+; administrator rights, and "runas" is the verb that asks for them. The cmd that removes it names the
+; folder and the shortcuts from the Windows folder, where Windows puts them unless someone moved
+; them, because nothing anyone can set as a user may reach that command line (legacy-install.nsh).
 !define LEGACY_MACHINE_ROOT HKLM
 !define LEGACY_MACHINE_INSTALL_KEY "Software\${PRODUCT_GUID}"
-!define LEGACY_MACHINE_DIR "$PROGRAMFILES64\Dota 2 Recorder"
+!define LEGACY_MACHINE_UNINSTALL_KEY "${UNINSTALL_KEY}"
+!define LEGACY_MACHINE_LEAF "Dota 2 Recorder"
+!define LEGACY_MACHINE_DIR "$PROGRAMFILES64\${LEGACY_MACHINE_LEAF}"
+!define LEGACY_MACHINE_PARENT_IN_CMD "$WINDIR\..\Program Files"
+!define LEGACY_MACHINE_DIR_IN_CMD "${LEGACY_MACHINE_PARENT_IN_CMD}\${LEGACY_MACHINE_LEAF}"
 !define LEGACY_MACHINE_DESKTOP_DIR "$DESKTOP"
+!define LEGACY_MACHINE_DESKTOP_LINK_IN_CMD "$WINDIR\..\Users\Public\Desktop\${LEGACY_SHORTCUT}.lnk"
+!define LEGACY_MACHINE_STARTMENU_LINK_IN_CMD "$WINDIR\..\ProgramData\Microsoft\Windows\Start Menu\Programs\${LEGACY_SHORTCUT}.lnk"
 !define LEGACY_ELEVATE_VERB "runas"
 ; Where Steam records its folder: SteamPath for the user, and InstallPath for the machine (NSIS reads
 ; the 32-bit view of HKLM, which is where Steam's installer writes it).
@@ -116,7 +124,9 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 ${PUBLISHER}"
 !insertmacro MUI_LANGUAGE "English"
 
 !define INSTALL_DIR_TAKEN "$INSTDIR already holds other files.$\n$\nChoose an empty folder, or the one ${PRODUCT_NAME} is installed in. Installing replaces the obs folder in it, and uninstalling removes the obs and ffmpeg folders."
-!define LEGACY_STILL_INSTALLED "The installed ${PRODUCT_NAME} could not be removed, so the install has stopped. A file of it may be in use, or the request for administrator rights was turned down.$\n$\nClose anything that has its folder open and run this installer again."
+!define LEGACY_STILL_INSTALLED "The installed ${PRODUCT_NAME} could not be removed, so the install has stopped and nothing was changed. A file of it may be in use.$\n$\nClose anything that has its folder open and run this installer again."
+!define LEGACY_NOT_AS_ADMINISTRATOR "This installer was started with administrator rights, and it does not remove the installed ${PRODUCT_NAME} that way. Nothing was changed.$\n$\nStart it again without $\"Run as administrator$\"."
+!define LEGACY_MACHINE_LEFT "The ${PRODUCT_NAME} that was installed for everyone on this computer is still installed: it is in a folder of someone's choosing, or it could not be removed without administrator rights.$\n$\nThis version is now installed for you, and it is the one that starts when you sign in. You can remove the older one under Apps in Settings."
 
 ; Before any page: an update of an installed 0.1.x goes where 0.1.x is, and the directory page starts
 ; from that folder.
@@ -214,38 +224,55 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+; When the installer stops without having changed anything, an updater that asked for the app to be
+; started afterwards still gets one started: the app that is installed, which has quit for the update.
+; That is 0.1.x when its updater started this, and this app when its own did. Nobody is left without
+; a recorder, and the updater offers this version again.
+!macro StartWhatIsStillInstalled
+  ${If} $StartAppAfter == 1
+    ${If} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
+      Exec '"$INSTDIR\${LEGACY_EXE}"'
+    ${ElseIf} ${FileExists} "$INSTDIR\${PRODUCT_EXE}"
+      Exec '"$INSTDIR\${PRODUCT_EXE}"'
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 Section "Install"
+  !insertmacro ReadUpdateArgs
+
   ; The directory page has checked the folder already. A silent run shows no pages, so this turns
   ; away its /D= before anything is closed or changed, exiting with 2. Without /D= it installs into
   ; the folder the uninstall key names, or the default, both of which the check accepts.
   !insertmacro CheckInstallDir
   ${If} $InstallDirUsable != 1
     MessageBox MB_OK|MB_ICONSTOP "${INSTALL_DIR_TAKEN}" /SD IDOK
+    !insertmacro StartWhatIsStillInstalled
     SetErrorLevel 2
     Abort "$INSTDIR already holds other files."
   ${EndIf}
 
-  !insertmacro ReadUpdateArgs
   !insertmacro StopRunningApp
 
   ; An installed 0.1.x goes first: its own uninstaller clears its folder whole, and that is usually
   ; the folder being installed into. If it can't be removed it is still installed and whole, so the
-  ; install stops here, with exit code 3 and nothing changed. A silent run is 0.1.x's updater, and
-  ; 0.1.x has quit for it. When that updater asked for the app to be started afterwards, the app there
-  ; is to start is 0.1.x, so nobody is left without a recorder; its updater offers this version again.
-  ; One installed for everyone is started from its own folder, which is never the one installed into.
+  ; install stops here, with exit code 3 and nothing changed.
   !insertmacro TakeOverLegacyInstall
   ${If} $LegacyUninstallCode != 0
-    MessageBox MB_OK|MB_ICONSTOP "${LEGACY_STILL_INSTALLED}" /SD IDOK
-    ${If} $StartAppAfter == 1
-      ${If} ${FileExists} "$INSTDIR\${LEGACY_EXE}"
-        Exec '"$INSTDIR\${LEGACY_EXE}"'
-      ${ElseIf} ${FileExists} "${LEGACY_MACHINE_DIR}\${LEGACY_EXE}"
-        Exec '"${LEGACY_MACHINE_DIR}\${LEGACY_EXE}"'
-      ${EndIf}
+    ${If} $LegacyUninstallCode == -4
+      MessageBox MB_OK|MB_ICONSTOP "${LEGACY_NOT_AS_ADMINISTRATOR}" /SD IDOK
+    ${Else}
+      MessageBox MB_OK|MB_ICONSTOP "${LEGACY_STILL_INSTALLED}" /SD IDOK
     ${EndIf}
+    !insertmacro StartWhatIsStillInstalled
     SetErrorLevel 3
-    Abort "The installed ${PRODUCT_NAME} could not be removed (its uninstaller exited with $LegacyUninstallCode)."
+    Abort "The installed ${PRODUCT_NAME} could not be removed (code $LegacyUninstallCode)."
+  ${EndIf}
+  ; One made for everyone that stays is no reason to stop: this app goes in beside it. With the pages
+  ; showing, the user is told which of the two they now have.
+  ${If} $LegacyMachineLeft == 1
+  ${AndIfNot} ${Silent}
+    MessageBox MB_OK|MB_ICONINFORMATION "${LEGACY_MACHINE_LEFT}"
   ${EndIf}
   !insertmacro RemoveCoexistingCfg
 
@@ -268,7 +295,7 @@ Section "Install"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"
-  ; 0.1.x's installer put a shortcut on the Desktop, and its uninstaller has just removed it. Someone
+  ; 0.1.x's installer put a shortcut on the Desktop, and its removal has just taken it away. Someone
   ; who kept it gets it back, pointing at this app. A first install makes none.
   ${If} $LegacyHadDesktopLink == 1
     CreateShortcut "$DESKTOP\${PRODUCT_NAME}.lnk" "$INSTDIR\${PRODUCT_EXE}"

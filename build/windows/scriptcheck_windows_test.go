@@ -121,14 +121,15 @@ func TestTheInstallerCheckReadsScriptsTheWayNSISAndCmdDo(t *testing.T) {
 		}
 	}
 
-	// A bare name has to stay bare, and so does a program in a folder the user can write to: the
-	// 32-bit Program Files is not where 0.1.x installed, and a register can hold anything.
-	for _, bare := range []string{"cmd", "cmd.exe", `.\cmd.exe`, `$EXEDIR\cmd.exe`, `$CmdPath`, `$PROGRAMFILES\App\x.exe`, `$LOCALAPPDATA\Programs\App\x.exe`, `$R0\x.exe`, `$PROGRAMFILES64`} {
+	// A bare name has to stay bare, and so does a program in a folder the user can write to, or in
+	// one the installer neither filled nor is part of Windows: Program Files holds other people's
+	// programs, and a register can hold anything.
+	for _, bare := range []string{"cmd", "cmd.exe", `.\cmd.exe`, `$EXEDIR\cmd.exe`, `$CmdPath`, `$PROGRAMFILES\App\x.exe`, `$PROGRAMFILES64\App\x.exe`, `$LOCALAPPDATA\Programs\App\x.exe`, `$R0\x.exe`, `$SYSDIR`} {
 		if hasFullPath(bare) {
 			t.Errorf("%q passed as a full path", bare)
 		}
 	}
-	for _, full := range []string{`$SYSDIR\cmd.exe`, `$PLUGINSDIR\x.exe`, `$PROGRAMFILES64\App\x.exe`, `$programfiles64\App\x.exe`} {
+	for _, full := range []string{`$SYSDIR\cmd.exe`, `$PLUGINSDIR\x.exe`, `$sysdir\cmd.exe`, `$INSTDIR\x.exe`} {
 		if !hasFullPath(full) {
 			t.Errorf("%q did not pass as a full path", full)
 		}
@@ -277,12 +278,54 @@ func TestTheInstallerCheckReadsScriptsTheWayNSISAndCmdDo(t *testing.T) {
 	}
 }
 
-// programRoots are the folders a program may be named from: the system's, the ones the installer
-// fills itself, and Program Files, which only an administrator can write to. $EXEDIR, the folder the
-// installer was started from, is the one to keep away from. Program Files is there for one program,
-// the uninstaller of a 0.1.x that was installed for everyone, which is started with administrator
-// rights (legacy-install.nsh): it has to come from where a user-level process can't have put it.
-var programRoots = []string{`$SYSDIR\`, `$WINDIR\`, `$INSTDIR\`, `$PLUGINSDIR\`, `$PROGRAMFILES64\`}
+// programRoots are the folders a program may be named from: the system's and the ones the installer
+// fills itself. $EXEDIR, the folder the installer was started from, is the one to keep away from.
+// Program Files is not among them. Nothing the installer starts lives there: a 0.1.x installed for
+// everyone is removed by a cmd from the system folder, not by its own uninstaller, whose work the
+// check could not read (legacy-install.nsh).
+var programRoots = []string{`$SYSDIR\`, `$WINDIR\`, `$INSTDIR\`, `$PLUGINSDIR\`}
+
+// The one thing the installer asks administrator rights for is cmd from the system folder. Whatever
+// else were started with "runas" would do its work where this check can't follow, with those rights.
+func TestOnlyTheSystemsCmdIsStartedWithAdministratorRights(t *testing.T) {
+	scripts, err := filepath.Glob("*.ns[ih]")
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts := make([]string, len(scripts))
+	for i, name := range scripts {
+		body, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		texts[i] = string(body)
+	}
+	defines := definesIn(texts...)
+	elevated := regexp.MustCompile(`(?i)^\s*ExecShell(Wait)?\s+"runas"\s+"([^"]*)"`)
+	found := 0
+	for i, name := range scripts {
+		for number, line := range strings.Split(texts[i], "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), ";") {
+				continue
+			}
+			started := elevated.FindStringSubmatch(withDefines(line, defines))
+			if started == nil {
+				if strings.Contains(strings.ToLower(withDefines(line, defines)), `"runas"`) && strings.Contains(strings.ToLower(line), "exec") {
+					t.Errorf("%s:%d asks for administrator rights in a way this check can't read: %s", name, number+1, strings.TrimSpace(line))
+				}
+				continue
+			}
+			found++
+			if !strings.EqualFold(started[2], `$SYSDIR\cmd.exe`) {
+				t.Errorf("%s:%d starts %s with administrator rights, want only $SYSDIR\\cmd.exe", name, number+1, started[2])
+			}
+		}
+	}
+	// The firewall rule on install and on uninstall, and the removal of a 0.1.x made for everyone.
+	if found != 3 {
+		t.Errorf("found %d starts with administrator rights across %v, want 3", found, scripts)
+	}
+}
 
 func hasFullPath(program string) bool {
 	for _, root := range programRoots {
