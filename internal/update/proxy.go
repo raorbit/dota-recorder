@@ -106,7 +106,10 @@ func (c *proxyChooser) fromWindows(target *url.URL) *url.URL {
 		return nil
 	}
 	if config.scriptURL != "" {
-		answer, err := c.script(target.String(), config.scriptURL)
+		// The script is asked about the server alone, as browsers ask it. A download's address can
+		// carry a signature that lets whoever holds it fetch the file, and a script has no need of it.
+		asked := url.URL{Scheme: target.Scheme, Host: target.Host, Path: "/"}
+		answer, err := c.script(asked.String(), config.scriptURL)
 		switch {
 		case err != nil:
 			// A script that can't be fetched is passed over, as browsers pass it over.

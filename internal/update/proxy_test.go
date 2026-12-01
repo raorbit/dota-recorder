@@ -191,6 +191,26 @@ func TestASetUpScriptDecidesBeforeTheProxyTypedIn(t *testing.T) {
 	}
 }
 
+// A release's files are downloaded from an address that carries a signature. The set-up script is
+// told which server is being reached and nothing more.
+func TestASetUpScriptIsToldTheServerAndNothingElse(t *testing.T) {
+	var asked []string
+	c := chooserFor(windowsProxyConfig{scriptURL: "http://127.0.0.1:1080/set-up.pac"},
+		func(target, _ string) (scriptAnswer, error) {
+			asked = append(asked, target)
+			return scriptAnswer{proxies: "from-the-script.example:3128"}, nil
+		})
+
+	got := chosen(t, c, "https://objects.githubusercontent.com/release-asset/1/2?X-Amz-Signature=secret&actor_id=3")
+
+	if got != "http://from-the-script.example:3128" {
+		t.Errorf("the download goes through %q, want the script's proxy", got)
+	}
+	if want := []string{"https://objects.githubusercontent.com/"}; len(asked) != 1 || asked[0] != want[0] {
+		t.Errorf("the script was asked about %q, want %q", asked, want)
+	}
+}
+
 func TestSettingsThatCannotBeReadMeanNoProxy(t *testing.T) {
 	c := chooserFor(windowsProxyConfig{}, noScript(t))
 	c.config = func() (windowsProxyConfig, error) { return windowsProxyConfig{}, errors.New("no such call") }
