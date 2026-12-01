@@ -43,9 +43,23 @@ jobs:
       - name: Write checksums.txt and latest.yml
         run: task release:checksums
 
+      # A release no installed copy takes is worse than none: it has to be newer than the latest one
+      # published under the name both updaters read. That name is the 0.1.x repository until the
+      # hand-over and this one after it, and GitHub answers for it either way. Before anything is
+      # published there, it answers 404 and there is nothing to be newer than.
       - name: Verify the release
         shell: bash
-        run: task release:verify -- -tag "$GITHUB_REF_NAME"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if latest="$(gh api repos/raorbit/dota-recorder/releases/latest --jq .tag_name 2>latest.err)"; then
+            task release:verify -- -tag "$GITHUB_REF_NAME" -latest "$latest"
+          elif grep -q "HTTP 404" latest.err; then
+            task release:verify -- -tag "$GITHUB_REF_NAME"
+          else
+            cat latest.err >&2
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v4
         with:

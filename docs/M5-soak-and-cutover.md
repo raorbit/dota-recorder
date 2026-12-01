@@ -610,7 +610,9 @@ fails.
    1. Check that this repository has no published release. It has none today. A draft doesn't
       count: both updaters ignore drafts. Then push the version tag. The `package` workflow builds
       the installer, `checksums.txt` and `latest.yml`, verifies them and attaches them to a draft
-      release. Leave the draft unpublished.
+      release. Verifying includes that the version is newer than the latest release published as
+      `raorbit/dota-recorder`, which is 0.1.x's last one here: the workflow asks GitHub for it.
+      Leave the draft unpublished.
    2. Rename the 0.1.x repository and archive it (step 9).
    3. Make this repository public and rename it to `raorbit/dota-recorder`.
    4. Publish the draft.

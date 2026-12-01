@@ -154,6 +154,11 @@ func TestTheIdentityIsTheSameEverywhereItIsWritten(t *testing.T) {
 			`-LocalPort ` + gsi + `, ` + bridge + ` `,
 		}},
 		{"../.github/ISSUE_TEMPLATE/bug_report.yml", []string{`%APPDATA%\` + data + `\log\`}},
+		// The release a new one has to be newer than is the latest in the repository the updaters read.
+		{"../.github/workflows/package.yml", []string{
+			`gh api repos/` + appinfo.ReleaseOwner + `/` + appinfo.ReleaseRepo + `/releases/latest --jq .tag_name`,
+			`task release:verify -- -tag "$GITHUB_REF_NAME" -latest "$latest"`,
+		}},
 	} {
 		text := readText(t, c.file)
 		for _, want := range c.want {
