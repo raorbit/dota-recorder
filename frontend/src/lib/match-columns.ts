@@ -8,6 +8,7 @@
 import type { MatchSummary } from '../api/client';
 import { heroDisplayName } from '../data/heroes';
 import { bucketLabelOf } from '../store/buckets';
+import { compareKeys, sortKeysOf, sortRows, type SortDir, type SortableColumn } from './row-sort';
 
 // Em-dash shown for any field a row does not yet carry (un-enriched / not in the summary shape).
 export const EMDASH = '—';
@@ -89,16 +90,17 @@ export type ColumnKey =
   | 'storage'
   | 'date';
 
-export type SortDir = 'asc' | 'desc';
+export type { SortDir };
 
 export interface SortState {
   readonly key: ColumnKey;
   readonly dir: SortDir;
 }
 
-// The non-render metadata for a column: identity, layout, default visibility, and the sort accessor.
-// The matching cell renderer (JSX) lives in MatchTable.tsx keyed by `key`.
-export interface ColumnMeta {
+// The non-render metadata for a column: identity, layout, default visibility, and the sort accessors
+// (sortValue and the optional tieValue, see row-sort). The matching cell renderer (JSX) lives in
+// MatchTable.tsx keyed by `key`.
+export interface ColumnMeta extends SortableColumn<MatchSummary> {
   readonly key: ColumnKey;
   // Uppercase header label, matching the table's display type.
   readonly headerLabel: string;
@@ -119,11 +121,6 @@ export interface ColumnMeta {
   // Clicking a fresh column starts descending for numeric/date columns (largest/newest first),
   // ascending for text columns.
   readonly descFirst?: boolean;
-  // Sort key for this column; null/'' always sorts last regardless of direction.
-  readonly sortValue: (m: MatchSummary) => string | number | null;
-  // Second sort key, for a column whose rows mostly tie (the star has only two values): the larger
-  // one first in BOTH directions, ahead of the newest-id tiebreak.
-  readonly tieValue?: (m: MatchSummary) => number | null;
 }
 
 // When a recording was played, or when it was recorded if it isn't enriched yet (playedAt null).
@@ -341,40 +338,8 @@ export function loadSortByBucket(): Record<string, SortState> {
   });
 }
 
-// One row's extracted sort keys: the column's value, its tie value (null when the column has none),
-// and the row id.
-interface SortKeys {
-  readonly value: string | number | null;
-  readonly tie: number | null;
-  readonly id: number;
-}
-
-function sortKeysOf(m: MatchSummary, col: ColumnMeta): SortKeys {
-  return { value: col.sortValue(m), tie: col.tieValue?.(m) ?? null, id: m.id };
-}
-
-// Core 3-way compare over already-extracted sort keys. Null/blank sorts last in BOTH directions;
-// ties go to the larger tie value when the column has one, then to newest-id-first. Both tiebreaks
-// are stable and independent of the direction.
-function compareKeys(a: SortKeys, b: SortKeys, dir: SortDir): number {
-  const tiebreak = (): number =>
-    a.tie !== null && b.tie !== null && a.tie !== b.tie ? b.tie - a.tie : b.id - a.id;
-  const aEmpty = a.value === null || a.value === undefined || a.value === '';
-  const bEmpty = b.value === null || b.value === undefined || b.value === '';
-  if (aEmpty && bEmpty) return tiebreak();
-  if (aEmpty) return 1;
-  if (bEmpty) return -1;
-  let cmp: number;
-  if (typeof a.value === 'number' && typeof b.value === 'number') {
-    cmp = a.value - b.value;
-  } else {
-    cmp = String(a.value).localeCompare(String(b.value));
-  }
-  if (cmp !== 0) return dir === 'asc' ? cmp : -cmp;
-  return tiebreak();
-}
-
-// Compare two matches by a column's sort value. Re-derives the keys per call — fine for spot
+// Compare two matches by a column's sort value (see row-sort for the rules: empty values last, ties
+// to the column's tie value and then the newest id). Re-derives the keys per call — fine for spot
 // comparisons; for bulk sorting use sortMatches (derives each row's keys once).
 export function compareMatches(
   a: MatchSummary,
@@ -385,15 +350,11 @@ export function compareMatches(
   return compareKeys(sortKeysOf(a, col), sortKeysOf(b, col), dir);
 }
 
-// Sort matches by a column, deriving each row's sort keys exactly once (decorate-sort-undecorate)
-// rather than recomputing them on every O(N log N) comparison. Does not mutate the input array.
+// Sort matches by a column. Does not mutate the input array.
 export function sortMatches(
   rows: readonly MatchSummary[],
   col: ColumnMeta,
   dir: SortDir,
 ): MatchSummary[] {
-  return rows
-    .map((m) => ({ m, keys: sortKeysOf(m, col) }))
-    .sort((x, y) => compareKeys(x.keys, y.keys, dir))
-    .map((d) => d.m);
+  return sortRows(rows, col, dir);
 }
