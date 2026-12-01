@@ -212,8 +212,8 @@ type legacyProbe struct {
 	approved            string
 	// notifyKey stands in for the key Windows keeps each app's notification settings under.
 	notifyKey string
-	appName             string // the image name the probe takes for 0.1.x's
-	log                 string // the stand-in uninstaller's log
+	appName   string // the image name the probe takes for 0.1.x's
+	log       string // the stand-in uninstaller's log
 }
 
 // newLegacyProbe compiles the probe. defines are passed to makensis after the probe's own, each as
