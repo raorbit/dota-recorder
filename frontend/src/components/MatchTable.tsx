@@ -22,7 +22,19 @@ import {
   type ColumnMeta,
   type SortState,
 } from '../lib/match-columns';
+import {
+  clipKindLabel,
+  clipLengthS,
+  loadClipSort,
+  nextClipSort,
+  saveClipSort,
+  sortClips,
+  CLIP_COLUMN_META,
+  type ClipColumnKey,
+  type ClipSortState,
+} from '../lib/clip-columns';
 import { clipLabel } from '../lib/clip-format';
+import type { SortDir } from '../lib/row-sort';
 import { deleteMenuLabel, deleteBlockedLabel, clipDeleteMenuLabel } from '../lib/delete-labels';
 import { canRetryEnrichment } from '../lib/enrich-retry';
 import { deletableIds, deletingRows } from '../lib/library-delete';
@@ -189,6 +201,47 @@ function HeroIcon({ hero }: { readonly hero: string | null }): React.JSX.Element
   );
 }
 
+// One sortable header cell, shared by the match table and the clips table: the label, and a caret
+// when it is the sorted column.
+interface SortHeaderProps {
+  readonly col: {
+    readonly key: string;
+    readonly headerLabel: string;
+    readonly headerHint?: string;
+    readonly menuLabel: string;
+  };
+  // The direction, when this is the column the table is sorted by; null otherwise.
+  readonly sortedDir: SortDir | null;
+  readonly onSort: () => void;
+}
+
+function SortHeader({ col, sortedDir, onSort }: SortHeaderProps): React.JSX.Element {
+  const active = sortedDir !== null;
+  return (
+    <button
+      type="button"
+      className="mt-th"
+      data-col={col.key}
+      data-active={active ? 'true' : 'false'}
+      title={col.headerHint}
+      // Fold the live sort state into the accessible name — the caret is aria-hidden and
+      // there's no columnheader/aria-sort here (this is a CSS-grid pseudo-table), so the
+      // name is the only place a screen reader learns the active column + direction.
+      aria-label={
+        active
+          ? `${col.menuLabel}, sorted ${sortedDir === 'asc' ? 'ascending' : 'descending'}; activate to reverse`
+          : `Sort by ${col.menuLabel}`
+      }
+      onClick={onSort}
+    >
+      <span className="mt-th-label">{col.headerLabel}</span>
+      <span className="mt-sort-caret" aria-hidden="true">
+        {active ? (sortedDir === 'asc' ? '▲' : '▼') : ''}
+      </span>
+    </button>
+  );
+}
+
 function clipMatchesSearch(clip: Clip, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (q === '') return true;
@@ -273,7 +326,8 @@ function ClipRow({
         }
       }}
     >
-      <div className="mt-cell mt-hero">
+      {/* One cell per column of CLIP_COLUMN_META, in its order. */}
+      <div className="mt-cell mt-star-cell">
         <button
           type="button"
           className="mt-star"
@@ -288,21 +342,22 @@ function ClipRow({
         >
           {clip.starred ? '★' : '☆'}
         </button>
+      </div>
+      <div className="mt-cell mt-hero">
         <ClipThumb clip={clip} />
         <span className="mt-hero-name">{clipLabel(clip)}</span>
         {deleting && <span className="mt-deleting">{DELETING_LABEL}</span>}
       </div>
-      <div className="mt-cell mt-mono">
-        {Math.max(0, Math.round(clip.endOffsetS - clip.startOffsetS))}s
-      </div>
-      <div className="mt-cell mt-mode">{clip.kind === 'auto' ? 'Auto' : 'Manual'}</div>
+      <div className="mt-cell mt-mono">{clipLengthS(clip)}s</div>
+      <div className="mt-cell mt-mode">{clipKindLabel(clip)}</div>
       <div className="mt-cell mt-date">{formatPlayedAt(clip.createdAt)}</div>
     </div>
   );
 }
 
 // The Clips bucket view: a flat list of every saved clip (from the clips table, not
-// the matches list). Clicking a clip opens its parent match in the player and
+// the matches list), newest first until a header is clicked to sort it (clip-columns).
+// Clicking a clip opens its parent match in the player and
 // auto-plays that clip (selectClip). Right-clicking a row opens an actions menu —
 // the ONLY place a clip can be deleted from this view (two-step armed confirm).
 // Mirrors the match table's load/empty states.
@@ -346,7 +401,23 @@ function ClipTable(): React.JSX.Element {
     setMenuDeleteArmed(false);
   };
 
-  const visible = useMemo(() => clips.filter((c) => clipMatchesSearch(c, search)), [clips, search]);
+  // The tab's sort: click a header to sort by it, again to reverse. Kept between visits to the tab
+  // (which unmount this component) and between runs.
+  const [sort, setSort] = useState<ClipSortState>(loadClipSort);
+  const onSortBy = (key: ClipColumnKey): void => {
+    const next = nextClipSort(sort, key);
+    setSort(next);
+    saveClipSort(next);
+  };
+
+  const visible = useMemo(
+    () =>
+      sortClips(
+        clips.filter((c) => clipMatchesSearch(c, search)),
+        sort,
+      ),
+    [clips, search, sort],
+  );
   // The clips still listed, for the row menu and the selection.
   const listedClipIds = useMemo(() => new Set(clips.map((c) => c.id)), [clips]);
   // A clip that left the list (deleted here, from the player's strip, or by a sweep) leaves the
@@ -404,10 +475,14 @@ function ClipTable(): React.JSX.Element {
   return (
     <div className="mt-root">
       <div className="mt-header mt-clip-header">
-        <div>CLIP</div>
-        <div>LENGTH</div>
-        <div>KIND</div>
-        <div>CREATED</div>
+        {CLIP_COLUMN_META.map((col) => (
+          <SortHeader
+            key={col.key}
+            col={col}
+            sortedDir={sort.key === col.key ? sort.dir : null}
+            onSort={() => onSortBy(col.key)}
+          />
+        ))}
       </div>
 
       <div className="mt-body">
@@ -910,33 +985,14 @@ export function MatchTable(): React.JSX.Element {
       </div>
 
       <div className="mt-header" style={{ gridTemplateColumns: gridTemplate }}>
-        {columns.map((col) => {
-          const active = sort.key === col.key;
-          return (
-            <button
-              key={col.key}
-              type="button"
-              className="mt-th"
-              data-col={col.key}
-              data-active={active ? 'true' : 'false'}
-              title={col.headerHint}
-              // Fold the live sort state into the accessible name — the caret is aria-hidden and
-              // there's no columnheader/aria-sort here (this is a CSS-grid pseudo-table), so the
-              // name is the only place a screen reader learns the active column + direction.
-              aria-label={
-                active
-                  ? `${col.menuLabel}, sorted ${sort.dir === 'asc' ? 'ascending' : 'descending'}; activate to reverse`
-                  : `Sort by ${col.menuLabel}`
-              }
-              onClick={() => onSortBy(col.key)}
-            >
-              <span className="mt-th-label">{col.headerLabel}</span>
-              <span className="mt-sort-caret" aria-hidden="true">
-                {active ? (sort.dir === 'asc' ? '▲' : '▼') : ''}
-              </span>
-            </button>
-          );
-        })}
+        {columns.map((col) => (
+          <SortHeader
+            key={col.key}
+            col={col}
+            sortedDir={sort.key === col.key ? sort.dir : null}
+            onSort={() => onSortBy(col.key)}
+          />
+        ))}
       </div>
 
       <div className="mt-body">
