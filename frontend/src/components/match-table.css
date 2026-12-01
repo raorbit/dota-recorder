@@ -111,6 +111,26 @@
   color: var(--accent);
 }
 
+/* The star column's header is the star itself: the size of the row stars and centred over them, on
+   the header's own line height so the header doesn't grow. The caret sits against it, so the star
+   stays where it is when the column becomes the sorted one. */
+.mt-th[data-col='star'] {
+  gap: 0;
+}
+
+.mt-th[data-col='star'] .mt-th-label {
+  flex: 0 0 22px;
+  font-size: 15px;
+  line-height: 12px;
+  letter-spacing: 0;
+  text-align: center;
+  overflow: visible;
+}
+
+.mt-th[data-col='star'][data-active='true'] .mt-th-label {
+  color: var(--gold);
+}
+
 .mt-body {
   flex: 1;
   min-height: 0;
@@ -159,6 +179,12 @@
 
 .mt-cell {
   min-width: 0;
+}
+
+/* --- star cell: the star toggle, in its own narrow column ahead of the hero --- */
+.mt-star-cell {
+  display: flex;
+  align-items: center;
 }
 
 /* --- hero cell: gradient chip + name --- */

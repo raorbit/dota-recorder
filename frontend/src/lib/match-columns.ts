@@ -75,6 +75,7 @@ export function storageInfoOf(match: MatchSummary): StorageInfo {
 
 // ── Column model ──────────────────────────────────────────────────────────────
 export type ColumnKey =
+  | 'star'
   | 'hero'
   | 'result'
   | 'kda'
@@ -101,11 +102,13 @@ export interface ColumnMeta {
   readonly key: ColumnKey;
   // Uppercase header label, matching the table's display type.
   readonly headerLabel: string;
-  // Sentence-case label for the column-picker checkboxes.
+  // Tooltip for a header whose label is a symbol rather than a word.
+  readonly headerHint?: string;
+  // Sentence-case label for the column-picker checkboxes (and the header's accessible name).
   readonly menuLabel: string;
   // CSS grid track size for this column.
   readonly width: string;
-  // HERO is always shown and absent from the picker.
+  // The star and HERO are always shown and absent from the picker.
   readonly fixed?: boolean;
   // Whether the column is in the base default set (consulted only for non-fixed columns — fixed
   // columns like HERO are always rendered, so this is ignored for them and omitted there).
@@ -118,9 +121,31 @@ export interface ColumnMeta {
   readonly descFirst?: boolean;
   // Sort key for this column; null/'' always sorts last regardless of direction.
   readonly sortValue: (m: MatchSummary) => string | number | null;
+  // Second sort key, for a column whose rows mostly tie (the star has only two values): the larger
+  // one first in BOTH directions, ahead of the newest-id tiebreak.
+  readonly tieValue?: (m: MatchSummary) => number | null;
+}
+
+// When a recording was played, or when it was recorded if it isn't enriched yet (playedAt null).
+// Mirrors the core list order (ORDER BY COALESCE(played_at, created_at) DESC).
+function playedOrCreated(m: MatchSummary): number {
+  return m.playedAt ?? m.createdAt;
 }
 
 export const COLUMN_META: readonly ColumnMeta[] = [
+  // The star toggle's own narrow column, so the stars have a header to sort by: starred first, then
+  // unstarred first, each group newest first.
+  {
+    key: 'star',
+    headerLabel: '★',
+    headerHint: 'Sort by star',
+    menuLabel: 'Star',
+    width: '32px',
+    fixed: true,
+    descFirst: true,
+    sortValue: (m) => (m.starred ? 1 : 0),
+    tieValue: playedOrCreated,
+  },
   {
     key: 'hero',
     headerLabel: 'HERO',
@@ -223,9 +248,9 @@ export const COLUMN_META: readonly ColumnMeta[] = [
     },
   },
   // DATE sorts by playedAt but falls back to createdAt when a row isn't enriched yet (playedAt
-  // null), mirroring the core list order (ORDER BY COALESCE(played_at, created_at) DESC). Without the
-  // fallback a freshly-recorded row would sink to the bottom of the default date-desc view instead of
-  // appearing on top. (Display still uses formatPlayedAt(playedAt), so an un-enriched row shows "—".)
+  // null), mirroring the core list order. Without the fallback a freshly-recorded row would sink to
+  // the bottom of the default date-desc view instead of appearing on top. (Display still uses
+  // formatPlayedAt(playedAt), so an un-enriched row shows "—".)
   {
     key: 'date',
     headerLabel: 'DATE',
@@ -233,7 +258,7 @@ export const COLUMN_META: readonly ColumnMeta[] = [
     width: '1fr',
     defaultVisible: true,
     descFirst: true,
-    sortValue: (m) => m.playedAt ?? m.createdAt,
+    sortValue: playedOrCreated,
   },
 ];
 
@@ -248,7 +273,7 @@ export const DEFAULT_SORT: SortState = { key: 'date', dir: 'desc' };
 export const COLS_PREF_KEY = 'dotarec.matchTable.columnsByBucket';
 export const SORT_PREF_KEY = 'dotarec.matchTable.sortByBucket';
 
-// The base toggleable columns shown by default on every tab (HERO is fixed and not stored).
+// The base toggleable columns shown by default on every tab (the fixed columns are not stored).
 export const BASE_DEFAULT_KEYS: ColumnKey[] = COLUMN_META.filter(
   (c) => c.defaultVisible && c.fixed !== true,
 ).map((c) => c.key);
@@ -316,50 +341,59 @@ export function loadSortByBucket(): Record<string, SortState> {
   });
 }
 
-// Core 3-way compare over already-extracted sort values. Null/blank sorts last in BOTH directions;
-// ties fall back to newest-id-first (stable, direction-independent).
-function compareValues(
-  va: string | number | null,
-  vb: string | number | null,
-  dir: SortDir,
-  aId: number,
-  bId: number,
-): number {
-  const aEmpty = va === null || va === undefined || va === '';
-  const bEmpty = vb === null || vb === undefined || vb === '';
-  if (aEmpty && bEmpty) return bId - aId;
+// One row's extracted sort keys: the column's value, its tie value (null when the column has none),
+// and the row id.
+interface SortKeys {
+  readonly value: string | number | null;
+  readonly tie: number | null;
+  readonly id: number;
+}
+
+function sortKeysOf(m: MatchSummary, col: ColumnMeta): SortKeys {
+  return { value: col.sortValue(m), tie: col.tieValue?.(m) ?? null, id: m.id };
+}
+
+// Core 3-way compare over already-extracted sort keys. Null/blank sorts last in BOTH directions;
+// ties go to the larger tie value when the column has one, then to newest-id-first. Both tiebreaks
+// are stable and independent of the direction.
+function compareKeys(a: SortKeys, b: SortKeys, dir: SortDir): number {
+  const tiebreak = (): number =>
+    a.tie !== null && b.tie !== null && a.tie !== b.tie ? b.tie - a.tie : b.id - a.id;
+  const aEmpty = a.value === null || a.value === undefined || a.value === '';
+  const bEmpty = b.value === null || b.value === undefined || b.value === '';
+  if (aEmpty && bEmpty) return tiebreak();
   if (aEmpty) return 1;
   if (bEmpty) return -1;
   let cmp: number;
-  if (typeof va === 'number' && typeof vb === 'number') {
-    cmp = va - vb;
+  if (typeof a.value === 'number' && typeof b.value === 'number') {
+    cmp = a.value - b.value;
   } else {
-    cmp = String(va).localeCompare(String(vb));
+    cmp = String(a.value).localeCompare(String(b.value));
   }
   if (cmp !== 0) return dir === 'asc' ? cmp : -cmp;
-  return bId - aId; // stable tiebreak, independent of direction
+  return tiebreak();
 }
 
-// Compare two matches by a column's sort value. Re-derives the value per call — fine for spot
-// comparisons; for bulk sorting use sortMatches (derives each key once).
+// Compare two matches by a column's sort value. Re-derives the keys per call — fine for spot
+// comparisons; for bulk sorting use sortMatches (derives each row's keys once).
 export function compareMatches(
   a: MatchSummary,
   b: MatchSummary,
   col: ColumnMeta,
   dir: SortDir,
 ): number {
-  return compareValues(col.sortValue(a), col.sortValue(b), dir, a.id, b.id);
+  return compareKeys(sortKeysOf(a, col), sortKeysOf(b, col), dir);
 }
 
-// Sort matches by a column, deriving each row's sort key exactly once (decorate-sort-undecorate)
-// rather than recomputing it on every O(N log N) comparison. Does not mutate the input array.
+// Sort matches by a column, deriving each row's sort keys exactly once (decorate-sort-undecorate)
+// rather than recomputing them on every O(N log N) comparison. Does not mutate the input array.
 export function sortMatches(
   rows: readonly MatchSummary[],
   col: ColumnMeta,
   dir: SortDir,
 ): MatchSummary[] {
   return rows
-    .map((m) => ({ m, key: col.sortValue(m) }))
-    .sort((x, y) => compareValues(x.key, y.key, dir, x.m.id, y.m.id))
+    .map((m) => ({ m, keys: sortKeysOf(m, col) }))
+    .sort((x, y) => compareKeys(x.keys, y.keys, dir))
     .map((d) => d.m);
 }
