@@ -310,7 +310,7 @@ func NewController(opts Options) (*Controller, error) {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = defaultClient(c.log)
+		client = defaultClient(newProxyChooser(c.log))
 	}
 	base := opts.FeedBaseURL
 	if base == "" {
@@ -328,11 +328,11 @@ func NewController(opts Options) (*Controller, error) {
 
 // defaultClient is the HTTP client of a controller that was given none. It gives up on a server
 // that takes the request and never answers rather than wait for it, and it goes through the proxy
-// Windows is set to use, as 0.1.x's updater went (proxy.go).
-func defaultClient(logger *slog.Logger) *http.Client {
+// the chooser names: the one Windows is set to use, as 0.1.x's updater went (proxy.go).
+func defaultClient(proxy *proxyChooser) *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ResponseHeaderTimeout = responseHeaderTimeout
-	transport.Proxy = newProxyChooser(logger).choose
+	transport.Proxy = proxy.choose
 	return &http.Client{Transport: transport}
 }
 

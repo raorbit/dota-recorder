@@ -271,24 +271,41 @@ func TestWindowsRunsASetUpScript(t *testing.T) {
 	}
 }
 
-// With no HTTP client of the caller's, the controller's own goes through the chooser, and still gives
-// up on a server that never answers.
-func TestTheControllersOwnClientAsksForTheProxy(t *testing.T) {
-	client := defaultClient(slog.New(slog.NewTextHandler(io.Discard, nil)))
+// With no HTTP client of the caller's, the controller's own sends its requests through the proxy the
+// chooser names, and still gives up on a server that never answers. The proxy here is a server of
+// the test's, which sees the request for a host that doesn't exist.
+func TestTheControllersOwnClientGoesThroughTheProxyTheChooserNames(t *testing.T) {
+	through := make(chan string, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		through <- r.URL.String()
+		io.WriteString(w, "answered by the proxy")
+	}))
+	defer proxy.Close()
+	chooser := chooserFor(windowsProxyConfig{proxies: strings.TrimPrefix(proxy.URL, "http://")}, noScript(t))
 
-	transport, ok := client.Transport.(*http.Transport)
-	if !ok || transport.Proxy == nil {
-		t.Fatalf("the client's transport is %T, want one with a proxy function", client.Transport)
+	client := defaultClient(chooser)
+
+	response, err := client.Get("http://feed.invalid/releases/latest")
+	if err != nil {
+		t.Fatalf("the request: %v", err)
 	}
-	if transport.ResponseHeaderTimeout != responseHeaderTimeout {
-		t.Errorf("it waits %v for a server's answer, want %v", transport.ResponseHeaderTimeout, responseHeaderTimeout)
-	}
-	// Whatever this machine is set to, one of its own addresses is never proxied.
-	request, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:1/x", nil)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if proxy, err := transport.Proxy(request); err != nil || proxy != nil {
-		t.Errorf("a loopback request got proxy %v, err %v", proxy, err)
+	if string(body) != "answered by the proxy" {
+		t.Errorf("the answer is %q, want the proxy's", body)
+	}
+	select {
+	case got := <-through:
+		if got != "http://feed.invalid/releases/latest" {
+			t.Errorf("the proxy was asked for %q", got)
+		}
+	default:
+		t.Error("the request did not go through the proxy")
+	}
+	if transport := client.Transport.(*http.Transport); transport.ResponseHeaderTimeout != responseHeaderTimeout {
+		t.Errorf("it waits %v for a server's answer, want %v", transport.ResponseHeaderTimeout, responseHeaderTimeout)
 	}
 }
