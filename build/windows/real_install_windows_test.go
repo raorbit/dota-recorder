@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -17,13 +18,13 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// A test that uses the machine as it really is, where every other test in this folder runs the
+// Two tests that use the machine as it really is, where every other test in this folder runs the
 // installer's macros in a probe against folders and registry keys of its own.
 //
-// It runs the installer itself, which takes over whatever 0.1.x is installed for the user who runs
-// it, ends their running app, removes the cfg of the build that ran beside 0.1.x and writes their
-// registry. So it runs only on a build runner, which has none of those, and refuses on a machine
-// that has.
+// The first runs the installer itself. It takes over whatever 0.1.x is installed for the user who
+// runs it, ends their running app, removes the cfg of the build that ran beside 0.1.x and writes
+// their registry, so it runs only on a build runner, which has none of those, and refuses on a
+// machine that has. The second needs administrator rights and uses names of its own.
 
 // installerNames reads the names installer.nsi gives things, each with the defines in it filled in.
 func installerNames(t *testing.T) map[string]string {
@@ -369,6 +370,97 @@ func TestTheInstallerTakesOverInstallsAndIsRemovedAgain(t *testing.T) {
 	for name, content := range library {
 		if got, _ := os.ReadFile(filepath.Join(dataDir, name)); string(got) != content {
 			t.Errorf("after the uninstall %s holds %q, want it untouched", name, got)
+		}
+	}
+}
+
+// machineKey is one key under HKLM in the registry's 64-bit view, where electron-builder writes the
+// keys of an install made for everyone.
+type machineKey string
+
+const view64 = registry.WOW64_64KEY
+
+func (k machineKey) there() bool {
+	opened, err := registry.OpenKey(registry.LOCAL_MACHINE, string(k), registry.QUERY_VALUE|view64)
+	if err != nil {
+		return false
+	}
+	opened.Close()
+	return true
+}
+
+func (k machineKey) set(t *testing.T, name, value string) {
+	t.Helper()
+	opened, _, err := registry.CreateKey(registry.LOCAL_MACHINE, string(k), registry.SET_VALUE|view64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	if err := opened.SetStringValue(name, value); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (k machineKey) drop() {
+	if parent, err := registry.OpenKey(registry.LOCAL_MACHINE, filepath.Dir(string(k)), registry.ALL_ACCESS|view64); err == nil {
+		_ = registry.DeleteKey(parent, filepath.Base(string(k)))
+		parent.Close()
+	}
+}
+
+// The removal of an install made for everyone, where Windows keeps one: under Program Files, with
+// its keys under HKLM in the 64-bit view and its shortcuts where every account sees them, removed by
+// a cmd started with the verb that asks for administrator rights. The probes stand in for all four
+// (a temp folder, HKCU, two more temp folders and "open"), because a test can't write those places
+// and the verb is a prompt on the screen of whoever runs it. A process that already has the rights
+// can write them and is not asked, so there the real ones are used, under a name of the test's own.
+func TestAnInstallForEveryoneIsRemovedFromWhereWindowsKeepsOne(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("needs administrator rights, to make an install under Program Files and HKLM and to have its removal's request for them granted unasked; a build runner has them")
+	}
+	name := "dotarec-probe-" + strconv.Itoa(os.Getpid())
+	p := newLegacyProbe(t, "REAL_MACHINE_NAME="+name)
+	defaultFolder := filepath.Join(p.dir, "Dota 2 Recorder")
+	folder := filepath.Join(os.Getenv("ProgramW6432"), name)
+	desktopLink := filepath.Join(os.Getenv("PUBLIC"), "Desktop", name+".lnk")
+	startLink := filepath.Join(os.Getenv("ProgramData"), `Microsoft\Windows\Start Menu\Programs`, name+".lnk")
+	installKey, uninstallKey := machineKey(p.machineKey), machineKey(p.machineUninstallKey)
+	t.Cleanup(func() {
+		for _, path := range []string{folder, folder + ".removing", desktopLink, startLink} {
+			_ = removeAllOnceFree(path)
+		}
+		installKey.drop()
+		uninstallKey.drop()
+		machineKey(filepath.Dir(p.machineKey)).drop()
+	})
+	if os.Getenv("ProgramW6432") == "" || exists(folder) {
+		t.Fatalf("no Program Files folder to work in, or %s is there already", folder)
+	}
+	p.reset()
+	p.files(folder, true)
+	installKey.set(t, "InstallLocation", folder)
+	installKey.set(t, "ShortcutName", name)
+	uninstallKey.set(t, "DisplayName", name)
+	p.write(desktopLink)
+	p.write(startLink)
+
+	decided := p.run("--updated /S --force-run", 0)
+
+	if decided["dir"] != defaultFolder || decided["code"] != "0" || decided["left"] != "0" || decided["desktop"] != "1" {
+		t.Errorf("decided %v, want the install in %s, the one for everyone removed and its Desktop shortcut noted", decided, defaultFolder)
+	}
+	if runs := p.uninstallerRuns(); runs != nil {
+		t.Errorf("0.1.x's uninstaller was run with administrator rights: %q", runs)
+	}
+	if exists(folder) || exists(folder+".removing") {
+		t.Errorf("%s is still there", folder)
+	}
+	if installKey.there() || uninstallKey.there() {
+		t.Errorf("its keys under HKLM are still there: %v and %v", installKey.there(), uninstallKey.there())
+	}
+	for _, link := range []string{desktopLink, startLink} {
+		if exists(link) {
+			t.Errorf("%s is still there", link)
 		}
 	}
 }

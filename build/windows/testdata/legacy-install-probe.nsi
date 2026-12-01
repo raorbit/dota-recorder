@@ -43,18 +43,34 @@ Unicode true
 ; it started with "open", so that nothing here ever asks for administrator rights. The real installer
 ; names the folder and the shortcuts for that cmd from the Windows folder; here they are the same
 ; folders as everywhere else in the probe.
-!define LEGACY_MACHINE_ROOT HKCU
-!define LEGACY_MACHINE_LEAF "Dota 2 Recorder"
-!define LEGACY_MACHINE_PARENT_IN_CMD "$EXEDIR\Program Files"
-!define LEGACY_MACHINE_DIR "${LEGACY_MACHINE_PARENT_IN_CMD}\${LEGACY_MACHINE_LEAF}"
-!define LEGACY_MACHINE_DIR_IN_CMD "${LEGACY_MACHINE_DIR}"
-!define LEGACY_MACHINE_DESKTOP_DIR "$EXEDIR\public desktop"
-!define LEGACY_MACHINE_DESKTOP_LINK_IN_CMD "$EXEDIR\public desktop\Dota 2 Recorder.lnk"
-!define LEGACY_MACHINE_STARTMENU_LINK_IN_CMD "$EXEDIR\public start menu\Dota 2 Recorder.lnk"
-!ifndef LEGACY_ELEVATE_VERB
-  !define LEGACY_ELEVATE_VERB "open"
+!ifndef REAL_MACHINE_NAME
+  !define LEGACY_MACHINE_ROOT HKCU
+  !define LEGACY_MACHINE_LEAF "Dota 2 Recorder"
+  !define LEGACY_MACHINE_PARENT_IN_CMD "$EXEDIR\Program Files"
+  !define LEGACY_MACHINE_DIR "${LEGACY_MACHINE_PARENT_IN_CMD}\${LEGACY_MACHINE_LEAF}"
+  !define LEGACY_MACHINE_DIR_IN_CMD "${LEGACY_MACHINE_DIR}"
+  !define LEGACY_MACHINE_DESKTOP_DIR "$EXEDIR\public desktop"
+  !define LEGACY_MACHINE_DESKTOP_LINK_IN_CMD "$EXEDIR\public desktop\Dota 2 Recorder.lnk"
+  !define LEGACY_MACHINE_STARTMENU_LINK_IN_CMD "$EXEDIR\public start menu\Dota 2 Recorder.lnk"
+  !ifndef LEGACY_ELEVATE_VERB
+    !define LEGACY_ELEVATE_VERB "open"
+  !endif
+  !define LEGACY_SHORTCUT "Dota 2 Recorder"
+!else
+  ; For the one test that runs with administrator rights, a build runner's: the registry root, the
+  ; folders and the verb installer.nsi itself has, each written as it is there, with a name of the
+  ; test's own where the installer has "Dota 2 Recorder". The keys are still the test's.
+  !define LEGACY_MACHINE_ROOT HKLM
+  !define LEGACY_MACHINE_LEAF "${REAL_MACHINE_NAME}"
+  !define LEGACY_MACHINE_PARENT_IN_CMD "$WINDIR\..\Program Files"
+  !define LEGACY_MACHINE_DIR "$PROGRAMFILES64\${LEGACY_MACHINE_LEAF}"
+  !define LEGACY_MACHINE_DIR_IN_CMD "${LEGACY_MACHINE_PARENT_IN_CMD}\${LEGACY_MACHINE_LEAF}"
+  !define LEGACY_MACHINE_DESKTOP_DIR "$DESKTOP"
+  !define LEGACY_MACHINE_DESKTOP_LINK_IN_CMD "$WINDIR\..\Users\Public\Desktop\${REAL_MACHINE_NAME}.lnk"
+  !define LEGACY_MACHINE_STARTMENU_LINK_IN_CMD "$WINDIR\..\ProgramData\Microsoft\Windows\Start Menu\Programs\${REAL_MACHINE_NAME}.lnk"
+  !define LEGACY_ELEVATE_VERB "runas"
+  !define LEGACY_SHORTCUT "${REAL_MACHINE_NAME}"
 !endif
-!define LEGACY_SHORTCUT "Dota 2 Recorder"
 !define LEGACY_DESKTOP_DIR "$EXEDIR\desktop"
 !define LEGACY_STARTMENU_DIR "$EXEDIR\start menu"
 !define LEGACY_RUN_VALUE "dev.dotarec.recorder"
