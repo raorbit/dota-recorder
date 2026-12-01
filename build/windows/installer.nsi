@@ -28,8 +28,10 @@ SetCompressor /SOLID lzma
 ; for it, so an install that updates into this app keeps the rule it has.
 !define OBS_WS_PORT 4466
 !define FIREWALL_RULE "${PRODUCT_NAME} OBS WebSocket"
-; Where the app registers itself to start at sign-in (internal/shell/loginitem.go).
+; Where the app registers itself to start at sign-in, and under which name
+; (internal/shell/loginitem.go).
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
+!define RUN_VALUE "${PRODUCT_NAME}"
 ; Where Windows keeps Task Manager's on/off switch for each sign-in entry.
 !define RUN_APPROVED_KEY "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 
@@ -337,7 +339,7 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   ; Otherwise Windows would keep trying to start an exe that is gone at every sign-in.
-  DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT_NAME}"
+  DeleteRegValue HKCU "${RUN_KEY}" "${RUN_VALUE}"
 
   ; An installer that replaces this app runs this uninstaller with --updated, as electron-builder's
   ; installers do, 0.1.x's included: someone going back to 0.1.x. The rule is the next version's too

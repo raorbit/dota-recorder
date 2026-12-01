@@ -5,6 +5,7 @@ import (
 	"context"
 	"debug/pe"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -278,6 +279,68 @@ func (p *legacyProbe) valueNames(key string) []string {
 	}
 	slices.Sort(names)
 	return names
+}
+
+// setBinary writes a binary value, as Windows keeps Task Manager's switch for a sign-in entry.
+func (p *legacyProbe) setBinary(key, name string, value []byte) {
+	p.t.Helper()
+	opened, _, err := registry.CreateKey(registry.CURRENT_USER, key, registry.SET_VALUE)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer opened.Close()
+	if err := opened.SetBinaryValue(name, value); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p *legacyProbe) deleteValue(key, name string) {
+	p.t.Helper()
+	opened, err := registry.OpenKey(registry.CURRENT_USER, key, registry.SET_VALUE)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer opened.Close()
+	if err := opened.DeleteValue(name); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// value reads a value as "<type>:<content>": a string as it is, a number in decimal, anything else
+// in hex. Blank when the key or the value isn't there.
+func (p *legacyProbe) value(key, name string) string {
+	p.t.Helper()
+	opened, err := registry.OpenKey(registry.CURRENT_USER, key, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer opened.Close()
+	buffer := make([]byte, 256)
+	n, kind, err := opened.GetValue(name, buffer)
+	if errors.Is(err, registry.ErrNotExist) {
+		return ""
+	}
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	switch kind {
+	case registry.SZ:
+		text, _, err := opened.GetStringValue(name)
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		return "string:" + text
+	case registry.DWORD, registry.QWORD:
+		number, _, err := opened.GetIntegerValue(name)
+		if err != nil {
+			p.t.Fatal(err)
+		}
+		return map[uint32]string{registry.DWORD: "dword:", registry.QWORD: "qword:"}[kind] + strconv.FormatUint(number, 10)
+	}
+	return "binary:" + hex.EncodeToString(buffer[:n])
 }
 
 func (p *legacyProbe) write(path string) string {
@@ -732,6 +795,97 @@ func TestTheInstallerTakesOverAnInstalledLegacyVersion(t *testing.T) {
 	})
 }
 
+// Task Manager keeps its on/off switch for a sign-in entry under the entry's name, and this app's
+// entry has another name than 0.1.x's had. A switch that is off has to come along: the preference
+// inside the app still says "start at sign-in", so the app writes its entry, and Windows would start
+// it at the next sign-in for someone who had switched that off.
+func TestASignInEntrySwitchedOffInTaskManagerStaysOff(t *testing.T) {
+	p := newLegacyProbe(t)
+	defaultFolder := filepath.Join(p.dir, "Dota 2 Recorder")
+	// As Task Manager writes them: 03 and the time it was switched off, or 02 and nothing.
+	off := []byte{0x03, 0, 0, 0, 0xc6, 0x6d, 0x16, 0x30, 0xc5, 0x6f, 0xdd, 0x01}
+	on := []byte{0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	const wasThere = `string:"C:\somewhere\dotarec.exe" --hidden`
+
+	t.Run("0.1.x's entry switched off", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+		p.setBinary(p.approved, "dev.dotarec.recorder", off)
+
+		decided := p.run("--updated /S --force-run", 0)
+
+		if decided["code"] != "0" {
+			t.Fatalf("decided %v, want 0.1.x removed", decided)
+		}
+		if got, want := p.value(p.approved, "Dota 2 Recorder"), "binary:"+hex.EncodeToString(off); got != want {
+			t.Errorf("the switch for this app's entry is %q, want 0.1.x's, off: %q", got, want)
+		}
+		if got := p.valueNames(p.approved); !slices.Equal(got, signInEntriesKept) {
+			t.Errorf("the switches left are for %q, want %q", got, signInEntriesKept)
+		}
+	})
+
+	// Nothing is written for a switch that is on: an entry with no switch is on.
+	t.Run("0.1.x's entry switched on", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+		p.setBinary(p.approved, "dev.dotarec.recorder", on)
+
+		p.run("--updated /S --force-run", 0)
+
+		if got := p.value(p.approved, "Dota 2 Recorder"); got != wasThere {
+			t.Errorf("the switch for this app's entry is %q, want it as it was: %q", got, wasThere)
+		}
+	})
+
+	// 0.1.20 and 0.1.21 kept an entry under both names. One of them switched off left the other
+	// starting the app, so the app did start at sign-in, and it still has to.
+	t.Run("the older name switched off beside an entry under the newer one", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+		p.setBinary(p.approved, "electron.app.Dota 2 Recorder", off)
+
+		p.run("--updated /S --force-run", 0)
+
+		if got := p.value(p.approved, "Dota 2 Recorder"); got != wasThere {
+			t.Errorf("the switch for this app's entry is %q, want it as it was: %q", got, wasThere)
+		}
+	})
+
+	// A 0.1.x from before 0.1.20 has its entry under the older name only.
+	t.Run("the older name switched off with no entry under the newer one", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+		p.deleteValue(p.runKey, "dev.dotarec.recorder")
+		p.setBinary(p.approved, "electron.app.Dota 2 Recorder", off)
+
+		p.run("--updated /S --force-run", 0)
+
+		if got, want := p.value(p.approved, "Dota 2 Recorder"), "binary:"+hex.EncodeToString(off); got != want {
+			t.Errorf("the switch for this app's entry is %q, want the older entry's, off: %q", got, want)
+		}
+	})
+
+	// 0.1.x is still installed then, and starts at sign-in or not as it did.
+	t.Run("a 0.1.x that could not be removed keeps its switch", func(t *testing.T) {
+		p.reset()
+		p.install("Dota 2 Recorder", defaultFolder, true, false)
+		p.setBinary(p.approved, "dev.dotarec.recorder", off)
+
+		decided := p.run("--updated /S --force-run", 99)
+
+		if decided["code"] != "2" {
+			t.Fatalf("decided %v, want the uninstaller's exit code 2", decided)
+		}
+		if got, want := p.value(p.approved, "dev.dotarec.recorder"), "binary:"+hex.EncodeToString(off); got != want {
+			t.Errorf("0.1.x's switch is %q, want it untouched: %q", got, want)
+		}
+		if got := p.value(p.approved, "Dota 2 Recorder"); got != wasThere {
+			t.Errorf("the switch for this app's entry is %q, want it as it was: %q", got, wasThere)
+		}
+	})
+}
+
 // An install made for everyone is removed by one cmd that asks for administrator rights, not by
 // 0.1.x's uninstaller, which would run from places anything the user runs can write to. Whatever
 // happens to it, this app is installed for the user: one that stays is no reason to stop.
@@ -1039,6 +1193,8 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 		`!define LEGACY_STARTMENU_DIR "$SMPROGRAMS"`,
 		`!define LEGACY_RUN_VALUE "dev.dotarec.recorder"`,
 		`!define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"`,
+		// This app's own entry, which Task Manager's switch for 0.1.x's goes over to.
+		`!define RUN_VALUE "${PRODUCT_NAME}"`,
 		// An install made for everyone: electron-builder's keys under HKLM, its default folder, that
 		// folder and the shared shortcuts as the elevated cmd may name them, and the verb that asks
 		// for administrator rights.

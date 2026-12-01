@@ -56,6 +56,7 @@ Unicode true
 !define LEGACY_STARTMENU_DIR "$EXEDIR\start menu"
 !define LEGACY_RUN_VALUE "dev.dotarec.recorder"
 !define LEGACY_RUN_VALUE_OLD "electron.app.Dota 2 Recorder"
+!define RUN_VALUE "Dota 2 Recorder"
 !include "..\running-app.nsh"
 !include "..\legacy-install.nsh"
 

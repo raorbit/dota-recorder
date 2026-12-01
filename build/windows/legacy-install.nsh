@@ -87,6 +87,7 @@
 ;   RUN_APPROVED_KEY      Task Manager's switch for each of them, in HKCU
 ;   LEGACY_RUN_VALUE      the name of 0.1.x's sign-in entry
 ;   LEGACY_RUN_VALUE_OLD  the name it had in older versions
+;   RUN_VALUE             the name of this app's own sign-in entry
 ; and, for an install made for everyone:
 ;   LEGACY_MACHINE_ROOT           the registry root its keys are under: HKLM
 ;   LEGACY_MACHINE_INSTALL_KEY    the key under it that holds InstallLocation
@@ -117,6 +118,7 @@
 !insertmacro RequireLegacyDefine RUN_APPROVED_KEY
 !insertmacro RequireLegacyDefine LEGACY_RUN_VALUE
 !insertmacro RequireLegacyDefine LEGACY_RUN_VALUE_OLD
+!insertmacro RequireLegacyDefine RUN_VALUE
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_ROOT
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_INSTALL_KEY
 !insertmacro RequireLegacyDefine LEGACY_MACHINE_UNINSTALL_KEY
@@ -358,10 +360,44 @@ Var LegacyUninstallCode
   ${EndIf}
 !macroend
 
+; Carries Task Manager's switch for the sign-in entry NAME over to this app's entry. Windows keeps the
+; switch per entry name under RUN_APPROVED_KEY, as a binary value whose first byte is odd when the
+; entry is switched off. One that is off is written under this app's name as it is, date and all. One
+; that is on is what an entry without a value is anyway, so nothing is written. Uses $0 to $3.
+!macro KeepLegacySignInSwitch NAME
+  System::Alloc 64
+  Pop $1
+  ; RegGetValueW under HKCU, for a binary value only (0x8). $2 is the room going in and the value's
+  ; length coming out.
+  System::Call 'advapi32::RegGetValueW(p 0x80000001, w "${RUN_APPROVED_KEY}", w "${NAME}", i 0x8, p 0, p r1, *i 64 r2) i .r0'
+  ${If} $0 == 0
+  ${AndIf} $2 > 0
+    System::Call '*$1(&i1 .r3)'
+    IntOp $3 $3 & 1
+    ${If} $3 == 1
+      ; RegSetKeyValueW, as REG_BINARY (3).
+      System::Call 'advapi32::RegSetKeyValueW(p 0x80000001, w "${RUN_APPROVED_KEY}", w "${RUN_VALUE}", i 3, p r1, i r2) i .r0'
+    ${EndIf}
+  ${EndIf}
+  System::Free $1
+!macroend
+
 ; Removes 0.1.x's sign-in entry, under both names it has had. 0.1.x's uninstaller leaves it, and it
 ; starts an exe that is gone. This app's own entry has another name (the product name) and is written
 ; by the app, from the preference it took over from 0.1.x.
+;
+; Someone who switched 0.1.x's entry off in Task Manager, not in the app, still has that preference
+; on, and Windows would start the app's new entry at the next sign-in. So the switch goes over to the
+; new name first. The entry 0.1.x has now decides. The older name's switch counts only for a 0.1.x
+; from before 0.1.20, which has no entry under the newer name: 0.1.20 and 0.1.21 kept both entries,
+; and one of those switched off still left the other starting the app. Uses $0 to $3.
 !macro RemoveLegacySignIn
+  ReadRegStr $0 HKCU "${RUN_KEY}" "${LEGACY_RUN_VALUE}"
+  ${If} $0 != ""
+    !insertmacro KeepLegacySignInSwitch "${LEGACY_RUN_VALUE}"
+  ${Else}
+    !insertmacro KeepLegacySignInSwitch "${LEGACY_RUN_VALUE_OLD}"
+  ${EndIf}
   DeleteRegValue HKCU "${RUN_KEY}" "${LEGACY_RUN_VALUE}"
   DeleteRegValue HKCU "${RUN_KEY}" "${LEGACY_RUN_VALUE_OLD}"
   DeleteRegValue HKCU "${RUN_APPROVED_KEY}" "${LEGACY_RUN_VALUE}"
