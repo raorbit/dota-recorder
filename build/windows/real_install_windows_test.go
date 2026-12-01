@@ -419,6 +419,10 @@ func (k machineKey) drop() {
 // can write them and is not asked, so there the real ones are used, under a name of the test's own.
 func TestAnInstallForEveryoneIsRemovedFromWhereWindowsKeepsOne(t *testing.T) {
 	if !windows.GetCurrentProcessToken().IsElevated() {
+		// Skipped there too, nothing would ever run this.
+		if os.Getenv("GITHUB_ACTIONS") == "true" {
+			t.Fatal("this build runner's tests run without administrator rights, so the removal of an install made for everyone is tested nowhere")
+		}
 		t.Skip("needs administrator rights, to make an install under Program Files and HKLM and to have its removal's request for them granted unasked; a build runner has them")
 	}
 	name := "dotarec-probe-" + strconv.Itoa(os.Getpid())
