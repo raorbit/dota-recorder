@@ -9,9 +9,9 @@ import (
 )
 
 // A soak import made 0.1.x's folders read-only to the Go app, in the data folder it had then. In the
-// library the app owns since the cut-over nothing may stay read-only: its recordings have to be
-// deletable and inside the budgets again, and still play.
-func TestAdoptingTheReadOnlyFoldersMakesThemTheAppsOwn(t *testing.T) {
+// library the app owns since the cut-over none of its own folders may stay read-only: the recordings
+// in them have to be deletable and inside the budgets again.
+func TestAdoptingClearsTheReadOnlyFoldersAndAddsNoRoot(t *testing.T) {
 	s := defaults()
 	s.VideoDir = `D:\Dota2Rec`
 	s.StorageLocations = []StorageLocation{{ID: "hdd", Path: `E:\Archive`, CapGB: 500}}
@@ -26,17 +26,18 @@ func TestAdoptingTheReadOnlyFoldersMakesThemTheAppsOwn(t *testing.T) {
 	if s.ReadOnlyDirs != nil {
 		t.Errorf("readOnlyDirs = %q, want none", s.ReadOnlyDirs)
 	}
-	for _, path := range []string{`D:\Dota2Rec\a.mp4`, `E:\Archive\older\b.mp4`, `F:\Elsewhere\c.mp4`} {
-		if s.IsReadOnly(path) {
-			t.Errorf("%s is still read-only", path)
-		}
-		if !IsUnder(path, s.Roots()) {
-			t.Errorf("%s fell out of the folders the app plays and deletes from", path)
+	for _, path := range []string{`D:\Dota2Rec\a.mp4`, `E:\Archive\older\b.mp4`} {
+		if s.IsReadOnly(path) || !IsUnder(path, s.Roots()) {
+			t.Errorf("%s is not the app's own again", path)
 		}
 	}
-	// Only the folder no root covered had to be kept, and the ones already there stay as they were.
-	if want := []string{`C:\Users\me\Videos\Dota2Rec`, `F:\Elsewhere`}; !slices.Equal(s.PreviousVideoDirs, want) {
-		t.Errorf("previousVideoDirs = %q, want %q", s.PreviousVideoDirs, want)
+	// A folder nothing else names is forgotten, not handed to retention: outside every root, its
+	// recordings are neither counted nor swept nor deleted.
+	if IsUnder(`F:\Elsewhere\c.mp4`, s.Roots()) {
+		t.Error(`F:\Elsewhere became a folder the app sweeps`)
+	}
+	if want := []string{`C:\Users\me\Videos\Dota2Rec`}; !slices.Equal(s.PreviousVideoDirs, want) {
+		t.Errorf("previousVideoDirs = %q, want them as they were, %q", s.PreviousVideoDirs, want)
 	}
 	if s.VideoDir != `D:\Dota2Rec` || len(s.StorageLocations) != 1 {
 		t.Errorf("the video folder or the archive drives changed: %q, %v", s.VideoDir, s.StorageLocations)

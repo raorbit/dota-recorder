@@ -269,10 +269,10 @@ func Start(opts Options) (*Core, error) {
 	return c, nil
 }
 
-// adoptReadOnlyDirs takes the read-only folders a soak import left in the settings back as the app's
-// own, before recovery, retention or the window read them (settings.AdoptReadOnlyDirs has the why).
-// A save that fails leaves them read-only for this run, which only keeps files from being deleted or
-// moved, and the next start tries again.
+// adoptReadOnlyDirs clears the read-only folders a soak import left in the settings, before recovery,
+// retention or the window read them (settings.AdoptReadOnlyDirs has the why). A save that fails
+// leaves them read-only for this run, which only keeps files from being deleted or moved, and the
+// next start tries again.
 func adoptReadOnlyDirs(config *settings.Store, logger *slog.Logger) {
 	if len(config.Get().ReadOnlyDirs) == 0 {
 		return
@@ -280,10 +280,10 @@ func adoptReadOnlyDirs(config *settings.Store, logger *slog.Logger) {
 	var adopted []string
 	err := config.Update(func(s *settings.Settings) { adopted = settings.AdoptReadOnlyDirs(s) })
 	if err != nil {
-		logger.Warn("core: could not take the read-only folders back as the app's own; they stay read-only for this run", "err", err)
+		logger.Warn("core: could not clear the read-only folders; they stay read-only for this run", "err", err)
 		return
 	}
-	logger.Info("core: the folders a soak import had made read-only are the app's own again", "folders", len(adopted))
+	logger.Info("core: no folder is read-only any more; the ones a soak import had named are the app's own where its settings name them", "folders", len(adopted))
 }
 
 // GSIHandler serves POST /gsi.

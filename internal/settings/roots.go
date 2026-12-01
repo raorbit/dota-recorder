@@ -49,37 +49,26 @@ func (s *Settings) OverlapsReadOnly(dir string) bool {
 	return false
 }
 
-// AdoptReadOnlyDirs makes the read-only folders the app's own and returns the ones there were. Since
-// the cut-over the library in the data folder is this app's: nothing else manages its recordings, so
-// none of them may stay out of reach of delete, retention and the budgets. Only the soak's import
-// ever filled the list, in the data folder this app had then, so a settings.json that still carries
-// it is one that came from there.
+// AdoptReadOnlyDirs clears the read-only folders and returns the ones there were. Since the cut-over
+// the library in the data folder is this app's: nothing else manages its recordings, so a folder the
+// app records or archives into must not stay out of reach of delete, retention and the budgets. Only
+// the soak's import ever filled the list, in the data folder this app had then, so a settings.json
+// that still carries it is one that came from there.
 //
 // The list ends empty, which leaves the key out of the file at the next save: a 0.1.x from before its
 // settings loader kept unknown keys refuses a file with one and falls back to its defaults, a 50 GB
-// cap among them, and a rollback has to be able to read what this app wrote. A folder that no other
-// root covers stays as a previous video folder, so the recordings in it still play and can be
-// deleted. Call it from inside an update.
+// cap among them, and a rollback has to be able to read what this app wrote.
+//
+// Nothing is put in the list's place. A folder no other root covers is then outside every root: its
+// recordings are neither counted nor swept nor deleted, which is the safe way for the app to forget
+// a folder. Kept as a previous video folder it would be a root like any other, and one start would
+// hand recordings the app was told never to touch to retention. Call it from inside an update.
 func AdoptReadOnlyDirs(s *Settings) []string {
 	if len(s.ReadOnlyDirs) == 0 {
 		return nil
 	}
 	adopted := s.ReadOnlyDirs
 	s.ReadOnlyDirs = nil
-	for _, dir := range adopted {
-		if strings.TrimSpace(dir) == "" {
-			continue
-		}
-		var covering []string
-		for _, root := range s.Roots() {
-			if strings.TrimSpace(root) != "" {
-				covering = append(covering, canonicalDir(root))
-			}
-		}
-		if !coveredByAny(canonicalDir(dir), covering) {
-			s.PreviousVideoDirs = append(s.PreviousVideoDirs, strings.TrimSpace(dir))
-		}
-	}
 	return adopted
 }
 
