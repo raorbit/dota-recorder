@@ -47,7 +47,7 @@ function matchesSearch(match: MatchSummary, query: string): boolean {
   );
 }
 
-// Context threaded to each cell renderer: the star toggle (for the hero cell's keep-from-deletion
+// Context threaded to each cell renderer: the star toggle (for the star cell's keep-from-deletion
 // button) and the recordings being deleted (the hero cell tags them).
 interface CellCtx {
   readonly onToggleStar: (id: number, starred: boolean) => void;
@@ -77,24 +77,29 @@ const CELL: Record<
     readonly render: (m: MatchSummary, ctx: CellCtx) => React.ReactNode;
   }
 > = {
+  star: {
+    cellClass: 'mt-star-cell',
+    render: (m, ctx) => (
+      <button
+        type="button"
+        className="mt-star"
+        data-on={m.starred ? 'true' : 'false'}
+        aria-pressed={m.starred}
+        aria-label={m.starred ? 'Unstar recording' : 'Star recording to keep it'}
+        title={m.starred ? 'Starred — kept from auto-delete' : 'Star to keep from auto-delete'}
+        onClick={(e) => {
+          e.stopPropagation();
+          ctx.onToggleStar(m.id, !m.starred);
+        }}
+      >
+        {m.starred ? '★' : '☆'}
+      </button>
+    ),
+  },
   hero: {
     cellClass: 'mt-hero',
     render: (m, ctx) => (
       <>
-        <button
-          type="button"
-          className="mt-star"
-          data-on={m.starred ? 'true' : 'false'}
-          aria-pressed={m.starred}
-          aria-label={m.starred ? 'Unstar recording' : 'Star recording to keep it'}
-          title={m.starred ? 'Starred — kept from auto-delete' : 'Star to keep from auto-delete'}
-          onClick={(e) => {
-            e.stopPropagation();
-            ctx.onToggleStar(m.id, !m.starred);
-          }}
-        >
-          {m.starred ? '★' : '☆'}
-        </button>
         <HeroIcon hero={m.hero} />
         <span className="mt-hero-name">{heroDisplayName(m.hero)}</span>
         {ctx.deleting.has(m.id) && <span className="mt-deleting">{DELETING_LABEL}</span>}
@@ -661,7 +666,8 @@ function MatchRow({
 
 // The match table: a configurable, sortable set of columns over a sticky header + rows,
 // with loading / empty / error states. Filtering (bucket, win/loss, search) happens here
-// against the store's match list; clicking a header sorts; a "Columns" button toggles
+// against the store's match list; clicking a header sorts (the ★ header puts the starred
+// recordings first); a "Columns" button toggles
 // which columns show (incl. storage location); right-clicking a row opens an actions menu.
 // Selecting a row sets selectedMatchId (the player reads it). The "Clips" bucket lists
 // clips from their own table instead (see ClipTable).
@@ -911,7 +917,9 @@ export function MatchTable(): React.JSX.Element {
               key={col.key}
               type="button"
               className="mt-th"
+              data-col={col.key}
               data-active={active ? 'true' : 'false'}
+              title={col.headerHint}
               // Fold the live sort state into the accessible name — the caret is aria-hidden and
               // there's no columnheader/aria-sort here (this is a CSS-grid pseudo-table), so the
               // name is the only place a screen reader learns the active column + direction.

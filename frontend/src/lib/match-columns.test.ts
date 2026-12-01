@@ -194,6 +194,47 @@ describe('sortMatches', () => {
     expect(rows.map((m) => m.id)).toEqual([1, 2]);
   });
 
+  describe('by star', () => {
+    const starCol = COLUMN_META_BY_KEY.get('star') as ColumnMeta;
+    // Ids deliberately out of date order, so the date and not the id is seen to order each group.
+    const rows = [
+      mk({ id: 1, starred: false, playedAt: 4000 }),
+      mk({ id: 2, starred: true, playedAt: 1000 }),
+      mk({ id: 3, starred: false, playedAt: 2000 }),
+      mk({ id: 4, starred: true, playedAt: 3000 }),
+    ];
+
+    it('puts the starred recordings first, each group newest first', () => {
+      expect(sortMatches(rows, starCol, 'desc').map((m) => m.id)).toEqual([4, 2, 1, 3]);
+    });
+
+    it('reversed, puts the unstarred first and still lists each group newest first', () => {
+      expect(sortMatches(rows, starCol, 'asc').map((m) => m.id)).toEqual([1, 3, 4, 2]);
+    });
+
+    it('dates an un-enriched recording by when it was recorded', () => {
+      const enriched = mk({ id: 1, starred: true, playedAt: 1000, createdAt: 1000 });
+      const fresh = mk({ id: 2, starred: true, playedAt: null, createdAt: 5000 });
+      const older = mk({ id: 3, starred: true, playedAt: null, createdAt: 500 });
+      expect(sortMatches([enriched, older, fresh], starCol, 'desc').map((m) => m.id)).toEqual([
+        2, 1, 3,
+      ]);
+    });
+
+    it('falls back to newest id first for two recordings of the same star and date', () => {
+      const a = mk({ id: 1, starred: true, playedAt: 1000 });
+      const b = mk({ id: 2, starred: true, playedAt: 1000 });
+      expect(sortMatches([a, b], starCol, 'desc').map((m) => m.id)).toEqual([2, 1]);
+      expect(sortMatches([a, b], starCol, 'asc').map((m) => m.id)).toEqual([2, 1]);
+      expect(compareMatches(a, b, starCol, 'desc')).toBeGreaterThan(0);
+    });
+
+    it('starts with the starred first, and is always shown', () => {
+      expect(starCol.descFirst).toBe(true);
+      expect(starCol.fixed).toBe(true);
+    });
+  });
+
   it('default date sort keeps an un-enriched (playedAt=null) recording on top via createdAt', () => {
     // The C1 regression guard: a freshly recorded row (not yet enriched, playedAt null) must NOT
     // sink below older enriched rows under the default date-desc sort — it falls back to createdAt.
@@ -225,8 +266,8 @@ describe('defaultVisibleKeysFor', () => {
 });
 
 describe('sanitizeKeys', () => {
-  it('keeps known non-fixed keys and drops unknown + fixed (hero) keys', () => {
-    expect(sanitizeKeys(['gpm', 'bogus', 'hero', 'date'])).toEqual(['gpm', 'date']);
+  it('keeps known non-fixed keys and drops unknown + fixed (star, hero) keys', () => {
+    expect(sanitizeKeys(['star', 'gpm', 'bogus', 'hero', 'date'])).toEqual(['gpm', 'date']);
   });
   it('returns [] for an array with no valid keys', () => {
     expect(sanitizeKeys(['bogus', 'hero'])).toEqual([]);
@@ -302,6 +343,10 @@ describe('loadSortByBucket', () => {
       }),
     );
     expect(loadSortByBucket()).toEqual({ ranked: { key: 'gpm', dir: 'asc' } });
+  });
+  it('keeps a tab sorted by star', () => {
+    localStorage.setItem(SORT_PREF_KEY, JSON.stringify({ turbo: { key: 'star', dir: 'desc' } }));
+    expect(loadSortByBucket()).toEqual({ turbo: { key: 'star', dir: 'desc' } });
   });
   it('returns {} on corrupt JSON', () => {
     localStorage.setItem(SORT_PREF_KEY, 'nope');
