@@ -125,16 +125,6 @@ func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 		// own. The shell has run the one above by then.
 		OnFatal: func(err error) { showFatalFailure(err, logDir) },
 	})
-	// After an unattended update the new version comes back the way the old one was: in the tray.
-	// Read only now, so a second launch that exits inside shell.New can't use the marker up.
-	legacyUserData, err := appinfo.LegacyUserDataDir()
-	if err != nil {
-		logger.Warn("dotarec: 0.1.x's own folder can't be found, so nothing is taken over from it", "err", err)
-	}
-	if adoptLegacyShellState(logger, options.DataDir, legacyUserData, time.Now()) {
-		app.StartHidden()
-	}
-
 	// Only now: shell.New exits a second launch, which must never get as far as the database, crash
 	// recovery or these ports.
 	//
@@ -151,6 +141,18 @@ func serve(logger, wailsLogger *slog.Logger, logDir string) error {
 	if err != nil {
 		servers.shutdown()
 		return err
+	}
+	// After an unattended update the new version comes back the way the old one was: in the tray.
+	// Read only now. A second launch has exited inside shell.New, so it can't use the marker up, and
+	// a launch beside a running 0.1.x has stopped at the ports: that one must not take 0.1.x's
+	// preferences either, or the copy made then would stand for good and miss a change the user
+	// makes in 0.1.x before the real hand-over.
+	legacyUserData, err := appinfo.LegacyUserDataDir()
+	if err != nil {
+		logger.Warn("dotarec: 0.1.x's own folder can't be found, so nothing is taken over from it", "err", err)
+	}
+	if adoptLegacyShellState(logger, options.DataDir, legacyUserData, time.Now()) {
+		app.StartHidden()
 	}
 	recorder, err = core.Start(options)
 	if err != nil {
