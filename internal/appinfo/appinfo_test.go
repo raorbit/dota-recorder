@@ -49,3 +49,30 @@ func TestOnlyACopyBesideTheInstallersUninstallerCountsAsInstalled(t *testing.T) 
 		t.Error("a folder named like the uninstaller was taken for it")
 	}
 }
+
+// An install that updates from 0.1.x brings its library, and the app finds it by these names and no
+// others. Under another name it would start on an empty library with the real one beside it, and
+// nothing would say so. The names are 0.1.x's (AppPaths.java and DataSourceConfig.java there, and
+// Electron's folder for the package @dota-recorder/app).
+func TestTheAppLooksWhereTheLegacyVersionKeptItsData(t *testing.T) {
+	config := t.TempDir()
+	t.Setenv("AppData", config)
+	local := t.TempDir()
+	t.Setenv("LocalAppData", local)
+
+	for name, c := range map[string]struct {
+		get  func() (string, error)
+		want string
+	}{
+		"the data folder":         {DataDir, filepath.Join(config, "dota-recorder")},
+		"the database":            {DatabasePath, filepath.Join(config, "dota-recorder", "dota-recorder.sqlite")},
+		"the log folder":          {LogDir, filepath.Join(config, "dota-recorder", "log")},
+		"0.1.x's own folder":      {LegacyUserDataDir, filepath.Join(config, "@dota-recorder", "app")},
+		"the working copy of OBS": {OBSDir, filepath.Join(local, "dota-recorder", "obs")},
+	} {
+		got, err := c.get()
+		if err != nil || got != c.want {
+			t.Errorf("%s is %q (%v), want %q", name, got, err, c.want)
+		}
+	}
+}
