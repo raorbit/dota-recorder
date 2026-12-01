@@ -1,11 +1,12 @@
 // Command release prepares and checks a GitHub release, so a release the updater can't use is never
 // uploaded.
 //
-//	go run ./tools/release checksums [-dir bin]
+//	go run ./tools/release checksums [-dir bin] [-staging N]
 //	go run ./tools/release verify [-dir bin] [-tag vX.Y.Z] [-latest X.Y.Z] [-allow-small]
 //
 // checksums writes the two files a release carries beside this version's installer: checksums.txt for
-// this app's updater, and latest.yml for the electron-updater inside 0.1.x. verify lists every problem
+// this app's updater, and latest.yml for the electron-updater inside 0.1.x. With -staging the
+// latest.yml offers the release to that percentage of 0.1.x installs only. verify lists every problem
 // it finds and, when there are none, prints the gh command that publishes the release. It never calls
 // gh or the network: the caller passes the pushed tag and the latest published version.
 package main
@@ -22,7 +23,7 @@ import (
 )
 
 const usage = `usage:
-  go run ./tools/release checksums [-dir bin]
+  go run ./tools/release checksums [-dir bin] [-staging N]
   go run ./tools/release verify [-dir bin] [-tag vX.Y.Z] [-latest X.Y.Z] [-allow-small]`
 
 func main() {
@@ -45,6 +46,7 @@ func run(args []string) error {
 
 	switch args[0] {
 	case "checksums":
+		staging := flags.Int("staging", 0, "offer the release to this percentage of 0.1.x installs only (1 to 99); 0 offers it to all")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -57,11 +59,16 @@ func run(args []string) error {
 			return err
 		}
 		fmt.Println("Wrote", sums)
-		yml, err := writeLatestYML(resolve(root, *dir), version, time.Now())
+		yml, err := writeLatestYML(resolve(root, *dir), version, time.Now(), *staging)
 		if err != nil {
 			return err
 		}
 		fmt.Println("Wrote", yml)
+		if *staging > 0 {
+			fmt.Printf("It offers the release to %d%% of 0.1.x installs. To widen that later, run this again with a higher -staging\n"+
+				"(or none) and upload the new %s over the release's: gh release upload v%s %s --clobber\n",
+				*staging, latestYMLName, version, filepath.Join(*dir, latestYMLName))
+		}
 		return nil
 
 	case "verify":

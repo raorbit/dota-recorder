@@ -31,7 +31,17 @@ type latestYML struct {
 	path        string // the older copy of url
 	pathSHA512  string // the older copy of sha512
 	releaseDate string
+	// staging is the share of 0.1.x installs, in percent, that are offered this release: 1 to 99,
+	// or 0 for all of them, which leaves the line out.
+	staging int
 }
+
+// stagingField is the optional last line. electron-updater gives each install an id of its own when
+// it first checks, and takes the release only when that id falls under the percentage (6.8.9,
+// AppUpdater.isStagingMatch). The same installs stay under it as it is raised, so a release can be
+// published to a few and widened by uploading latest.yml again with a higher number. This app's own
+// updater never reads the file, so the number holds back 0.1.x installs only.
+const stagingField = "stagingPercentage: "
 
 // latestYMLFields are the lines of the file in order. The reader accepts this layout and no other,
 // so a file that passes it is one whose shape has been run through electron-updater's own parser.
@@ -47,12 +57,20 @@ var latestYMLFields = []string{
 }
 
 func (y latestYML) String() string {
-	return fmt.Sprintf("version: %s\nfiles:\n  - url: %s\n    sha512: %s\n    size: %d\npath: %s\nsha512: %s\nreleaseDate: '%s'\n",
+	text := fmt.Sprintf("version: %s\nfiles:\n  - url: %s\n    sha512: %s\n    size: %d\npath: %s\nsha512: %s\nreleaseDate: '%s'\n",
 		y.version, y.url, y.sha512, y.size, y.path, y.pathSHA512, y.releaseDate)
+	if y.staging > 0 {
+		text += fmt.Sprintf("%s%d\n", stagingField, y.staging)
+	}
+	return text
 }
 
-// writeLatestYML writes latest.yml in dir for version's installer.
-func writeLatestYML(dir, version string, now time.Time) (string, error) {
+// writeLatestYML writes latest.yml in dir for version's installer. staging is the percentage of
+// 0.1.x installs to offer it to, or 0 for all of them.
+func writeLatestYML(dir, version string, now time.Time, staging int) (string, error) {
+	if staging < 0 || staging > 99 {
+		return "", fmt.Errorf("a staging percentage is 1 to 99, or 0 for everyone, not %d", staging)
+	}
 	name := update.InstallerName(version)
 	hashed, err := hashFile(filepath.Join(dir, name))
 	if err != nil {
@@ -66,6 +84,7 @@ func writeLatestYML(dir, version string, now time.Time) (string, error) {
 		path:        name,
 		pathSHA512:  hashed.sha512,
 		releaseDate: now.UTC().Format(releaseDateLayout),
+		staging:     staging,
 	}
 	path := filepath.Join(dir, latestYMLName)
 	if err := os.WriteFile(path, []byte(yml.String()), 0o644); err != nil {
@@ -77,8 +96,21 @@ func writeLatestYML(dir, version string, now time.Time) (string, error) {
 // parseLatestYML reads the file writeLatestYML writes.
 func parseLatestYML(body []byte) (latestYML, error) {
 	lines := strings.Split(strings.TrimRight(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n"), "\n")
+	staging := 0
+	if len(lines) == len(latestYMLFields)+1 {
+		last := lines[len(lines)-1]
+		value, ok := strings.CutPrefix(last, stagingField)
+		percent, err := strconv.Atoi(value)
+		// A number electron-updater can't read counts as no staging at all, and the release would
+		// go to everyone.
+		if !ok || err != nil || percent < 1 || percent > 99 || strconv.Itoa(percent) != value {
+			return latestYML{}, fmt.Errorf("line %d is %q, not %q and a number from 1 to 99", len(lines), last, strings.TrimRight(stagingField, " "))
+		}
+		staging = percent
+		lines = lines[:len(lines)-1]
+	}
 	if len(lines) != len(latestYMLFields) {
-		return latestYML{}, fmt.Errorf("it has %d lines, not the %d this tool writes", len(lines), len(latestYMLFields))
+		return latestYML{}, fmt.Errorf("it has %d lines, not the %d this tool writes, or one more for a staged release", len(lines), len(latestYMLFields))
 	}
 	values := make([]string, len(lines))
 	for i, field := range latestYMLFields {
@@ -115,6 +147,7 @@ func parseLatestYML(body []byte) (latestYML, error) {
 		path:        values[5],
 		pathSHA512:  values[6],
 		releaseDate: date,
+		staging:     staging,
 	}, nil
 }
 

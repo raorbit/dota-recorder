@@ -34,7 +34,7 @@ func newRepo(t *testing.T, version string) options {
 	if _, err := writeChecksums(dir, version); err != nil {
 		t.Fatalf("writeChecksums: %v", err)
 	}
-	if _, err := writeLatestYML(dir, version, builtAt); err != nil {
+	if _, err := writeLatestYML(dir, version, builtAt, 0); err != nil {
 		t.Fatalf("writeLatestYML: %v", err)
 	}
 	return options{root: root, dir: dir, allowSmall: true}
@@ -156,7 +156,7 @@ func TestAMalformedChecksumIsReported(t *testing.T) {
 func TestAChecksumThatDoesNotMatchTheInstallerIsReported(t *testing.T) {
 	opts := newRepo(t, "1.0.0")
 	write(t, filepath.Join(opts.dir, update.InstallerName("1.0.0")), "a rebuilt installer")
-	if _, err := writeLatestYML(opts.dir, "1.0.0", builtAt); err != nil {
+	if _, err := writeLatestYML(opts.dir, "1.0.0", builtAt, 0); err != nil {
 		t.Fatal(err)
 	}
 	wantProblems(t, opts, "checksums.txt says")
@@ -186,7 +186,7 @@ func TestLatestYMLIsWhatElectronBuilderWrites(t *testing.T) {
 }
 
 func TestLatestYMLNeedsTheInstaller(t *testing.T) {
-	if _, err := writeLatestYML(t.TempDir(), "1.0.0", builtAt); err == nil {
+	if _, err := writeLatestYML(t.TempDir(), "1.0.0", builtAt, 0); err == nil {
 		t.Fatal("no error for a missing installer")
 	}
 }
@@ -334,5 +334,68 @@ func TestAMissingPackageJSONStopsEarly(t *testing.T) {
 	_, problems := verify(options{root: t.TempDir(), dir: t.TempDir()})
 	if len(problems) != 1 || !strings.Contains(problems[0], "read the version") {
 		t.Fatalf("problems = %v", problems)
+	}
+}
+
+// A staged release is the same file with one more line, which electron-updater reads as the share of
+// installs to offer the release to. It is how the first release that reaches 0.1.x installs can go
+// to a few of them first.
+func TestAStagedLatestYMLEndsWithThePercentage(t *testing.T) {
+	opts := newRepo(t, "1.0.0")
+	if _, err := writeLatestYML(opts.dir, "1.0.0", builtAt, 10); err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := os.ReadFile(filepath.Join(opts.dir, latestYMLName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimRight(string(body), "\n"), "\n")
+	if len(lines) != len(latestYMLFields)+1 || lines[len(lines)-1] != "stagingPercentage: 10" {
+		t.Fatalf("latest.yml =\n%s\nwant the usual lines and then the percentage", body)
+	}
+	if !strings.HasPrefix(lines[len(lines)-2], "releaseDate: ") {
+		t.Errorf("the line before the percentage is %q, want the usual last one", lines[len(lines)-2])
+	}
+	parsed, err := parseLatestYML(body)
+	if err != nil || parsed.staging != 10 {
+		t.Fatalf("read back staging %d, %v, want 10", parsed.staging, err)
+	}
+	if _, problems := verify(opts); len(problems) != 0 {
+		t.Errorf("a staged release fails verification: %q", problems)
+	}
+}
+
+// A number electron-updater can't read counts as no staging at all there, and the release would go
+// to everyone, so nothing but 1 to 99 written plainly passes.
+func TestAStagingPercentageThatWouldNotHoldAnyoneBackIsReported(t *testing.T) {
+	for name, line := range map[string]string{
+		"a word":         "stagingPercentage: ten",
+		"zero":           "stagingPercentage: 0",
+		"a hundred":      "stagingPercentage: 100",
+		"a leading zero": "stagingPercentage: 010",
+		"a fraction":     "stagingPercentage: 0.1",
+		"a percent sign": "stagingPercentage: 10%",
+		"another key":    "stagingPercent: 10",
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := newRepo(t, "1.0.0")
+			path := filepath.Join(opts.dir, latestYMLName)
+			body, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, path, string(body)+line+"\n")
+			wantProblems(t, opts, "latest.yml is not the file")
+		})
+	}
+}
+
+func TestOnlyAPercentageThatHoldsSomeoneBackIsWritten(t *testing.T) {
+	opts := newRepo(t, "1.0.0")
+	for _, staging := range []int{-1, 100, 250} {
+		if _, err := writeLatestYML(opts.dir, "1.0.0", builtAt, staging); err == nil {
+			t.Errorf("wrote a latest.yml with stagingPercentage %d", staging)
+		}
 	}
 }
