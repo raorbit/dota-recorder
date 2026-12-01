@@ -1,7 +1,10 @@
 package windows_test
 
 import (
+	"bytes"
 	"context"
+	"debug/pe"
+	"encoding/binary"
 	"errors"
 	"os"
 	"os/exec"
@@ -64,6 +67,11 @@ func TestMain(m *testing.M) {
 // Started without _?=, it does what every NSIS uninstaller does: it copies itself out of its folder,
 // starts the copy with _?= naming that folder, and returns at once, long before the copy is done.
 func standInForTheLegacyUninstaller(log string) int {
+	// The real uninstaller is a windowed program. A stand-in that was given a console is a window on
+	// the screen of whoever runs the tests, so it says so and the test that started the probe fails.
+	if hasConsoleWindow() {
+		_ = os.WriteFile(log+consoleSuffix, nil, 0o644)
+	}
 	line := windows.UTF16PtrToString(windows.GetCommandLine())
 	// Past the quoted path of this exe.
 	if strings.HasPrefix(line, `"`) {
@@ -296,6 +304,45 @@ func (p *legacyProbe) reset() {
 // "install" in it, and Windows would ask for administrator rights before starting the stand-in.
 const probeUninstaller = "Remove Dota 2 Recorder.exe"
 
+// consoleSuffix, after the name of the stand-in uninstaller's log, is the file a run of it leaves
+// when it was given a console window.
+const consoleSuffix = ".console"
+
+var getConsoleWindow = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetConsoleWindow")
+
+// hasConsoleWindow reports whether this process has a console with a window, shown or hidden.
+func hasConsoleWindow() bool {
+	window, _, _ := getConsoleWindow.Call()
+	return window != 0
+}
+
+// windowed returns a copy of a Windows program that the system starts without a console: the same
+// image with its subsystem set to GUI.
+//
+// The stand-in uninstaller is this test binary, a console program. The installer that starts it has
+// no console to share, so Windows would give each run a console window of its own, on the screen of
+// whoever runs the tests for as long as the run takes. The uninstaller it stands in for is a
+// windowed program, and so is the stand-in.
+func windowed(image []byte) ([]byte, error) {
+	const (
+		headerOffsetAt = 0x3c   // e_lfanew, where the PE header's offset is kept
+		optionalHeader = 4 + 20 // from the PE header: past its signature and the COFF header
+		subsystemAt    = 68     // in the optional header, of a 32-bit and a 64-bit image alike
+		subsystemGUI   = 2      // IMAGE_SUBSYSTEM_WINDOWS_GUI
+	)
+	if len(image) < headerOffsetAt+4 {
+		return nil, errors.New("not a Windows program: too short")
+	}
+	header := int(binary.LittleEndian.Uint32(image[headerOffsetAt:]))
+	at := header + optionalHeader + subsystemAt
+	if header <= 0 || at+2 > len(image) || string(image[header:header+4]) != "PE\x00\x00" {
+		return nil, errors.New("not a Windows program: no PE header")
+	}
+	out := slices.Clone(image)
+	binary.LittleEndian.PutUint16(out[at:], subsystemGUI)
+	return out, nil
+}
+
 // files puts what 0.1.x's installer puts in a folder there, with the stand-in as its uninstaller
 // unless the install has lost it.
 func (p *legacyProbe) files(path string, withUninstaller bool) {
@@ -315,8 +362,70 @@ func (p *legacyProbe) files(path string, withUninstaller bool) {
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(path, probeUninstaller), body, 0o755); err != nil {
+	standIn, err := windowed(body)
+	if err != nil {
 		p.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, probeUninstaller), standIn, 0o755); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// The stand-in uninstaller has to be a windowed program like the one it stands in for, and the same
+// program in every other byte.
+func TestWindowedMakesAProgramTheSystemStartsWithoutAConsole(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subsystem := func(image []byte) uint16 {
+		t.Helper()
+		file, err := pe.NewFile(bytes.NewReader(image))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+		switch header := file.OptionalHeader.(type) {
+		case *pe.OptionalHeader64:
+			return header.Subsystem
+		case *pe.OptionalHeader32:
+			return header.Subsystem
+		}
+		t.Fatal("the image has no optional header")
+		return 0
+	}
+	if got := subsystem(body); got != pe.IMAGE_SUBSYSTEM_WINDOWS_CUI {
+		t.Fatalf("this test binary's subsystem is %d, want the console's: the test would prove nothing", got)
+	}
+
+	got, err := windowed(body)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := subsystem(got); got != pe.IMAGE_SUBSYSTEM_WINDOWS_GUI {
+		t.Errorf("subsystem = %d, want the windowed one, %d", got, pe.IMAGE_SUBSYSTEM_WINDOWS_GUI)
+	}
+	differing := 0
+	for i := range body {
+		if body[i] != got[i] {
+			differing++
+		}
+	}
+	if len(got) != len(body) || differing != 1 {
+		t.Errorf("%d bytes differ and the length went from %d to %d, want one byte changed", differing, len(body), len(got))
+	}
+	if subsystem(body) != pe.IMAGE_SUBSYSTEM_WINDOWS_CUI {
+		t.Error("the image passed in was changed")
+	}
+	for name, image := range map[string][]byte{"text": []byte("not a program"), "nothing": nil, "no header where one is named": make([]byte, 0x200)} {
+		if _, err := windowed(image); err == nil {
+			t.Errorf("%s: taken for a Windows program", name)
+		}
 	}
 }
 
@@ -375,6 +484,9 @@ func (p *legacyProbe) run(commandLine string, failures int) map[string]string {
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		p.t.Fatalf("run the probe with %s: %v\n%s", commandLine, err, out)
+	}
+	if _, err := os.Stat(p.log + consoleSuffix); err == nil {
+		p.t.Error("the stand-in uninstaller was given a console window, which whoever runs the tests sees open and close")
 	}
 	raw, err := os.ReadFile(result)
 	if err != nil {
