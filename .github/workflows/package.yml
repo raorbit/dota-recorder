@@ -55,6 +55,7 @@ jobs:
           if latest="$(gh api repos/raorbit/dota-recorder/releases/latest --jq .tag_name 2>latest.err)"; then
             task release:verify -- -tag "$GITHUB_REF_NAME" -latest "$latest"
           elif grep -q "HTTP 404" latest.err; then
+            echo "::warning::GitHub names no published release for raorbit/dota-recorder, so this version was not checked to be newer than one."
             task release:verify -- -tag "$GITHUB_REF_NAME"
           else
             cat latest.err >&2
