@@ -1407,6 +1407,9 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 		"!macro StartWhatIsStillInstalled\n  ${If} $StartAppAfter == 1\n    ${If} ${FileExists} \"$INSTDIR\\${LEGACY_EXE}\"\n      Exec '\"$INSTDIR\\${LEGACY_EXE}\"'\n    ${ElseIf} ${FileExists} \"$INSTDIR\\${PRODUCT_EXE}\"\n      Exec '\"$INSTDIR\\${PRODUCT_EXE}\"'",
 		// Going back to 0.1.x runs this app's uninstaller with --updated, and the rule stays.
 		"${If} $StartedAsUpdate != 1\n    !insertmacro RemoveFirewallRule\n  ${EndIf}",
+		// The app registers its toast activator in the registry's 64-bit view, where a 32-bit
+		// uninstaller doesn't look unless told to.
+		"SetRegView 64\n    DeleteRegKey HKCU \"Software\\Classes\\CLSID\\$0\"\n    SetRegView 32",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("installer.nsi has no %q", want)

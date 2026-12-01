@@ -355,10 +355,15 @@ Section "Uninstall"
     !insertmacro RemoveFirewallRule
   ${EndIf}
 
-  ; The toast registration names a COM activator pointing at the exe that was just removed.
+  ; The toast registration names a COM activator pointing at the exe that was just removed. The app
+  ; is a 64-bit program and registered the activator in the registry's 64-bit view. This uninstaller
+  ; is a 32-bit one, and under HKCU's classes Windows keeps a CLSID list of its own for those, so
+  ; without the switch of view the delete looked in the wrong list and the activator stayed.
   ReadRegStr $0 HKCU "${TOAST_KEY}" "CustomActivator"
   ${If} $0 != ""
+    SetRegView 64
     DeleteRegKey HKCU "Software\Classes\CLSID\$0"
+    SetRegView 32
   ${EndIf}
   DeleteRegKey HKCU "${TOAST_KEY}"
   ; Wails' notifications service saves its (empty) category list here on every clean quit.
