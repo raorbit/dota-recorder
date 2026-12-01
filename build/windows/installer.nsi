@@ -345,8 +345,11 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\ffmpeg"
   RMDir "$INSTDIR"
 
-  ; Otherwise Windows would keep trying to start an exe that is gone at every sign-in.
+  ; Otherwise Windows would keep trying to start an exe that is gone at every sign-in. Task Manager's
+  ; switch for the entry goes with it: left behind and off, it would keep a later install from
+  ; starting at sign-in with nothing to show why.
   DeleteRegValue HKCU "${RUN_KEY}" "${RUN_VALUE}"
+  DeleteRegValue HKCU "${RUN_APPROVED_KEY}" "${RUN_VALUE}"
 
   ; An installer that replaces this app runs this uninstaller with --updated, as electron-builder's
   ; installers do, 0.1.x's included: someone going back to 0.1.x. The rule is the next version's too

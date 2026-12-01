@@ -1410,6 +1410,8 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 		// The app registers its toast activator in the registry's 64-bit view, where a 32-bit
 		// uninstaller doesn't look unless told to.
 		"SetRegView 64\n    DeleteRegKey HKCU \"Software\\Classes\\CLSID\\$0\"\n    SetRegView 32",
+		// Task Manager's switch for the app's sign-in entry goes with the entry.
+		"DeleteRegValue HKCU \"${RUN_KEY}\" \"${RUN_VALUE}\"\n  DeleteRegValue HKCU \"${RUN_APPROVED_KEY}\" \"${RUN_VALUE}\"",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("installer.nsi has no %q", want)

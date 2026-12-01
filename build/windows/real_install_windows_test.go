@@ -358,6 +358,9 @@ func TestTheInstallerTakesOverInstallsAndIsRemovedAgain(t *testing.T) {
 	if runKey.has(names["RUN_VALUE"]) {
 		t.Error("the sign-in entry is left, starting an exe that is gone")
 	}
+	if approvedKey.has(names["RUN_VALUE"]) {
+		t.Error("Task Manager's switch for the sign-in entry is left, off, for a later install to find")
+	}
 	if toastKey.there() || activatorKey.there() {
 		t.Errorf("the toast registration is left: its key %v, its activator %v", toastKey.there(), activatorKey.there())
 	}
