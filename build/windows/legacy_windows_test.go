@@ -49,16 +49,41 @@ const (
 	legacyUninstallerMachineLinksEnv = "DOTAREC_LEGACY_UNINSTALLER_MACHINE_LINKS"
 	// legacyAppExitsAfterEnv makes the stand-in for the 0.1.x app quit by itself after that long.
 	legacyAppExitsAfterEnv = "DOTAREC_LEGACY_APP_EXITS_AFTER"
+	// legacyUninstallerRealKeyEnv lets a successful run delete a key that is not one of the test's
+	// own: the one it names, when legacyUninstallerKeyEnv names the same. Only the test that runs the
+	// real installer on a build runner sets it.
+	legacyUninstallerRealKeyEnv = "DOTAREC_LEGACY_UNINSTALLER_REAL_KEY"
+	// appStandInLogEnv turns this test binary, under the app's own file name, into the stand-in for
+	// the app the real installer installs and starts: it names the file each start is noted in.
+	appStandInLogEnv = "DOTAREC_APP_STAND_IN_LOG"
+	// appStandInName is that file name, PRODUCT_EXE in installer.nsi.
+	appStandInName = "dotarec.exe"
 )
 
 // TestMain lets this binary stand in for 0.1.x's uninstaller. The probe starts it with the arguments
 // the installer gives the real one, which the test flags would choke on, so that case never reaches
 // the tests.
 func TestMain(m *testing.M) {
+	// Asked before the uninstaller's: the app the installer starts has the same environment.
+	if log := os.Getenv(appStandInLogEnv); log != "" {
+		if self, err := os.Executable(); err == nil && strings.EqualFold(filepath.Base(self), appStandInName) {
+			os.Exit(standInForTheApp(log))
+		}
+	}
 	if log := os.Getenv(legacyUninstallerLogEnv); log != "" {
 		os.Exit(standInForTheLegacyUninstaller(log))
 	}
 	os.Exit(m.Run())
+}
+
+// standInForTheApp notes that the app was started, and with what, and quits.
+func standInForTheApp(log string) int {
+	line := windows.UTF16PtrToString(windows.GetCommandLine())
+	previous, _ := os.ReadFile(log)
+	if err := os.WriteFile(log, append(previous, []byte("started: "+line+"\n")...), 0o644); err != nil {
+		return 90
+	}
+	return 0
 }
 
 // standInForTheLegacyUninstaller does what electron-builder's uninstaller does with `--updated /S
@@ -140,7 +165,7 @@ func standInForTheLegacyUninstaller(log string) int {
 		}
 	}
 	// The key goes last, as in the real one: the installer takes that for "done".
-	if key := os.Getenv(keyEnv); strings.HasPrefix(key, probeKeyRoot) {
+	if key := os.Getenv(keyEnv); strings.HasPrefix(key, probeKeyRoot) || (key != "" && key == os.Getenv(legacyUninstallerRealKeyEnv)) {
 		_ = registry.DeleteKey(registry.CURRENT_USER, key)
 	}
 	return 0
@@ -1389,10 +1414,11 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 	}
 }
 
-// The package workflow builds the installer only for a tag, so nothing else would show a script that
-// no longer compiles until a release was being cut. This compiles it, in a copy of the build tree
-// with a few bytes standing in for the app, OBS and ffmpeg. The installer it makes is never run.
-func TestTheInstallerScriptCompiles(t *testing.T) {
+// compileInstaller compiles installer.nsi in a copy of the build tree in a folder of the test's, with
+// app standing in for the app's exe and a few bytes for OBS, ffmpeg and the WebView2 bootstrapper.
+// It returns the installer it made and what makensis said.
+func compileInstaller(t *testing.T, app []byte) (installer, output string) {
+	t.Helper()
 	makensis := findMakensis(t)
 	root := t.TempDir()
 	scripts := filepath.Join(root, "build", "windows")
@@ -1403,37 +1429,35 @@ func TestTheInstallerScriptCompiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	put := func(path string, content []byte) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
 	copyFile := func(from, to string) {
 		t.Helper()
 		content, err := os.ReadFile(from)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(to, content, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		put(to, content)
 	}
 	for _, name := range names {
 		copyFile(name, filepath.Join(scripts, name))
 	}
 	copyFile(filepath.Join("..", "icon.ico"), filepath.Join(root, "build", "icon.ico"))
+	put(filepath.Join(root, `bin\dotarec.exe`), app)
 	for _, payload := range []string{
-		`bin\dotarec.exe`,
 		`build\windows\MicrosoftEdgeWebview2Setup.exe`,
 		`build\obs\obs-portable\bin\64bit\obs64.exe`,
 		`build\ffmpeg\ffmpeg.exe`,
 		`build\ffmpeg\LICENSE`,
 	} {
-		path := filepath.Join(root, payload)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte("stand-in"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		put(filepath.Join(root, payload), []byte("stand-in"))
 	}
 
 	cmd := exec.Command(makensis, "-V2", "-DVERSION=0.0.1", "installer.nsi")
@@ -1442,11 +1466,22 @@ func TestTheInstallerScriptCompiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("installer.nsi doesn't compile: %v\n%s", err, out)
 	}
-	if strings.Contains(strings.ToLower(string(out)), "warning") {
-		t.Errorf("installer.nsi compiles with warnings:\n%s", out)
+	installer = filepath.Join(root, "bin", "Dota-2-Recorder-Setup-0.0.1.exe")
+	if !exists(installer) {
+		t.Fatalf("makensis wrote no installer:\n%s", out)
 	}
-	if !exists(filepath.Join(root, "bin", "Dota-2-Recorder-Setup-0.0.1.exe")) {
-		t.Errorf("makensis wrote no installer:\n%s", out)
+	return installer, string(out)
+}
+
+// The package workflow builds the installer only for a tag, so nothing else would show a script that
+// no longer compiles until a release was being cut. This compiles it, with a few bytes standing in
+// for the app. The installer it makes is not run here: real_install_windows_test.go runs one, on a
+// build runner only.
+func TestTheInstallerScriptCompiles(t *testing.T) {
+	_, out := compileInstaller(t, []byte("stand-in"))
+
+	if strings.Contains(strings.ToLower(out), "warning") {
+		t.Errorf("installer.nsi compiles with warnings:\n%s", out)
 	}
 }
 
