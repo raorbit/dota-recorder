@@ -1,4 +1,4 @@
-import type { DriveUsage } from '../../../api/client';
+import type { DriveUsage, StorageUsage } from '../../../api/client';
 
 // Save-lifecycle union shared by the container (which owns the state) and the
 // sections that reset it to 'idle' on edit — one declaration so the prop
@@ -105,6 +105,50 @@ export function fmtSize(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined) return '—';
   const gb = bytes / 1024 ** 3;
   return gb >= 1024 ? `${(gb / 1024).toFixed(1)} TB` : `${Math.round(gb)} GB`;
+}
+
+// The space the caps allow recordings in all: the recording drive's cap plus every archive drive's,
+// as last saved. A cap larger than its drive counts as the drive's size, since that is all it can
+// hold (a huge cap typed to mean "unlimited" would otherwise swamp the sum). Null when no drive has
+// a cap to report, so the caller can leave the figure out.
+export function allowedBytes(drives: readonly DriveUsage[]): number | null {
+  let total = 0;
+  for (const drive of drives) {
+    if (!Number.isFinite(drive.capBytes) || drive.capBytes <= 0) continue;
+    total +=
+      drive.totalBytes !== null && drive.totalBytes > 0
+        ? Math.min(drive.capBytes, drive.totalBytes)
+        : drive.capBytes;
+  }
+  return total > 0 ? total : null;
+}
+
+// Past this many GB a size reads better in TB.
+const GB_READABLE_BELOW = 10_000;
+
+// Two sizes meant to be read side by side (space used and space allowed), in ONE unit: whole GB, the
+// unit the caps are typed in, with thousands separators ("518 GB" beside "1,200 GB"), or TB to one
+// decimal once the larger passes 10,000 GB. fmtSize on each would print them in different units.
+export function fmtSizesTogether(a: number, b: number): [string, string] {
+  const gb = (bytes: number): number => bytes / 1024 ** 3;
+  if (Math.max(gb(a), gb(b)) >= GB_READABLE_BELOW) {
+    const tb = (bytes: number): string => `${(gb(bytes) / 1024).toFixed(1)} TB`;
+    return [tb(a), tb(b)];
+  }
+  const whole = (bytes: number): string => `${Math.round(gb(bytes)).toLocaleString('en-US')} GB`;
+  return [whole(a), whole(b)];
+}
+
+// The Storage card's summary line: how much the library holds, out of how much the caps allow, and
+// how much of it is starred. Without a cap to compare with it says only what is stored.
+export function storageSummary(usage: StorageUsage): string {
+  const starred = `${fmtSize(usage.starredBytes)} starred (never auto-deleted).`;
+  const allowed = allowedBytes(usage.drives);
+  if (allowed === null) {
+    return `Storing ${fmtSize(usage.totalBytes)} of recordings across all drives — ${starred}`;
+  }
+  const [used, max] = fmtSizesTogether(usage.totalBytes, allowed);
+  return `Storing ${used} of recordings out of the ${max} allowed across all drives — ${starred}`;
 }
 
 // True when a configured cap can't be reached because the drive is too small: the cap
