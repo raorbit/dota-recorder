@@ -163,6 +163,8 @@ func TestTheInstallerTakesOverInstallsAndIsRemovedAgain(t *testing.T) {
 	toastKey := userKey(names["TOAST_KEY"])
 	const activator = "{5f2c1d0e-9a47-4c56-8a51-0d6a3f1b7e42}"
 	activatorKey := userKey(`Software\Classes\CLSID\` + activator)
+	// The app's registration names the exe to start in a key of its own under the activator's.
+	activatorServer := userKey(string(activatorKey) + `\LocalServer32`)
 
 	// A runner has none of this. A machine that has is somebody's, and is left alone.
 	for what, there := range map[string]bool{
@@ -186,7 +188,7 @@ func TestTheInstallerTakesOverInstallsAndIsRemovedAgain(t *testing.T) {
 	desktopLink := filepath.Join(desktop, names["LEGACY_SHORTCUT"]+".lnk")
 	startLink := filepath.Join(startMenu, names["LEGACY_SHORTCUT"]+".lnk")
 	t.Cleanup(func() {
-		for _, key := range []userKey{uninstallKey, legacyKey, legacyNotify, ownNotify, toastKey, activatorKey} {
+		for _, key := range []userKey{uninstallKey, legacyKey, legacyNotify, ownNotify, toastKey, activatorServer, activatorKey} {
 			key.drop()
 		}
 		for _, name := range []string{names["LEGACY_RUN_VALUE"], names["RUN_VALUE"]} {
@@ -341,6 +343,9 @@ func TestTheInstallerTakesOverInstallsAndIsRemovedAgain(t *testing.T) {
 	})
 	toastKey.set(t, func(key registry.Key) error { return key.SetStringValue("CustomActivator", activator) })
 	activatorKey.set(t, func(key registry.Key) error { return key.SetStringValue("", "the app's toast activator") })
+	activatorServer.set(t, func(key registry.Key) error {
+		return key.SetStringValue("", `"`+filepath.Join(installDir, appStandInName)+`"`)
+	})
 
 	// An NSIS uninstaller copies itself out of its folder and returns at once, so the end of its
 	// work is waited for: the key in Installed apps goes last.
