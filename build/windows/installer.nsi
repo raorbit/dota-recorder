@@ -297,6 +297,7 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
+  !insertmacro ReadUpdateArgs
   !insertmacro StopRunningApp
 
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
@@ -311,7 +312,12 @@ Section "Uninstall"
   ; Otherwise Windows would keep trying to start an exe that is gone at every sign-in.
   DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT_NAME}"
 
-  !insertmacro RemoveFirewallRule
+  ; An installer that replaces this app runs this uninstaller with --updated, as electron-builder's
+  ; installers do, 0.1.x's included: someone going back to 0.1.x. The rule is the next version's too
+  ; (same name, same port), so it stays, and the prompt for administrator rights with it.
+  ${If} $StartedAsUpdate != 1
+    !insertmacro RemoveFirewallRule
+  ${EndIf}
 
   ; The toast registration names a COM activator pointing at the exe that was just removed.
   ReadRegStr $0 HKCU "${TOAST_KEY}" "CustomActivator"
