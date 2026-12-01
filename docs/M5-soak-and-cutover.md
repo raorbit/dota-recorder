@@ -534,7 +534,12 @@ fails.
    - **It removes 0.1.x's sign-in entry**, which that uninstaller leaves: `dev.dotarec.recorder`,
      and `electron.app.Dota 2 Recorder` from versions before 0.1.20, under `Run` and under
      `Explorer\StartupApproved\Run`. This app's own entry has another name, and the app writes
-     it from the preference it took over (step 5).
+     it from the preference it took over (step 5). An entry that was switched off in Task Manager
+     stays off: that switch is carried to the new name before the old one goes.
+   - **It moves what the user set for 0.1.x's notifications** in Windows' settings to this app,
+     from `Notifications\Settings\dev.dotarec.recorder` to `Notifications\Settings\Dota 2
+     Recorder`, so notifications someone turned off stay off. This has only been run against keys
+     of a test's own: that Windows reads the moved settings for the new name has not been seen.
    - **It removes the coexisting build's cfg**, `gamestate_integration_dotarec_go.cfg`, from
      Dota's folder: under Steam's folder, from the registry, and under every library Steam's
      `libraryfolders.vdf` names. It doesn't read Dota's manifest for a folder name other than
