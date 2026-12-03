@@ -102,6 +102,11 @@ func (s *session) drainPauses(finalizeWall int64) []pauseSpan {
 // observe snapshots the match facts from a frame. Frames without the blocks leave the last good
 // values alone: a reconnect drops the player block, and copying those zeros would let a dropout
 // followed by silence store 0/0/0 over the real score.
+//
+// The score is only read from a frame that names its map. Between games Dota sits in the menu, whose
+// frames have no map block and a player block with no score in it. Those zeros would overwrite the
+// score of a game left without a POST_GAME: a demo closed by the next match being accepted keeps no
+// other record of it, since nothing enriches a row with no match id.
 func (s *session) observe(frame *gsi.Frame) {
 	if frame.MatchID != 0 {
 		s.matchID = frame.MatchID
@@ -113,7 +118,7 @@ func (s *session) observe(frame *gsi.Frame) {
 	if frame.HeroPresent && frame.Hero != "" {
 		s.hero = frame.Hero
 	}
-	if frame.PlayerPresent {
+	if frame.PlayerPresent && frame.MapName != "" {
 		s.kills = frame.Kills
 		s.deaths = frame.Deaths
 		s.assists = frame.Assists

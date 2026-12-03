@@ -360,6 +360,51 @@ func TestNextMatchLoadingWhileRecordingASeasonalDemoEndsTheDemoWithoutThatMatchs
 	}
 }
 
+// A match is accepted while the demo runs, and the demo closes to the menu before the match loads. A
+// menu frame has no map block, and its player block has no score in it, which reads as 0/0/0.
+func TestMenuFramesBetweenADemoAndTheNextMatchLeaveTheDemosScoreAlone(t *testing.T) {
+	f := newFixture(t)
+	f.enableDemoRecording()
+	f.machine.OnFrame(frame().heroDemo().state(inProgress).activity("playing").
+		hero("npc_dota_hero_life_stealer").build())
+	f.machine.OnFrame(frame().heroDemo().state(inProgress).activity("playing").
+		hero("npc_dota_hero_life_stealer").kills(1).build())
+
+	for range 3 {
+		f.machine.OnFrame(frame().mapName("").state(gsi.UnknownState).noHero().activity("menu").build())
+	}
+	f.wantState(StateRecording)
+	f.machine.OnFrame(frame().matchID(222).state(loadingState).noHero().activity("").build())
+
+	f.wantStops(1)
+	rows := f.matches()
+	if len(rows) != 1 || rows[0].DotaMatchID != nil {
+		t.Fatalf("rows = %+v, want the demo finalized with no match id", rows)
+	}
+	if rows[0].Hero != "npc_dota_hero_life_stealer" || *rows[0].Kills != 1 {
+		t.Fatalf("row = %+v, want the demo's own score, not the menu's zeros", rows[0])
+	}
+	if markers := f.markers(rows[0].ID); len(markers) != 1 || markers[0].Type != "kill" {
+		t.Fatalf("markers = %+v, want the demo's one kill", markers)
+	}
+}
+
+// The same menu frames after a real match is left without a POST_GAME: the row is enriched later,
+// but until then it shows what was recorded.
+func TestMenuFramesAfterLeavingAMatchLeaveItsScoreAlone(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(frame().matchID(111).state(inProgress).activity("playing").
+		kills(4).deaths(2).assists(9).build())
+
+	f.machine.OnFrame(frame().mapName("").state(gsi.UnknownState).noHero().activity("menu").build())
+	f.machine.ForceFinalize()
+
+	rows := f.matches()
+	if len(rows) != 1 || *rows[0].Kills != 4 || *rows[0].Deaths != 2 || *rows[0].Assists != 9 {
+		t.Fatalf("rows = %+v, want 4/2/9", rows)
+	}
+}
+
 // A local lobby: not a demo map, match id 0 throughout. It is left without a POST_GAME, then a real
 // match loads. Nothing but the id tells the two apart before HERO_SELECTION.
 func TestMatchIDAppearingAfterAnIDlessGameWasInProgressRollsInsteadOfBeingAdopted(t *testing.T) {
