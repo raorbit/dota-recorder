@@ -53,6 +53,34 @@ func TestStoppedClearsRecordingAndCapturesThePath(t *testing.T) {
 	}
 }
 
+func TestStoppedHandsTheClosedFileToTheHook(t *testing.T) {
+	events, _, _ := newTestEvents()
+	var closed []string
+	events.OnStopped(func(path string) { closed = append(closed, path) })
+	events.HandleRecordState(OutputStarted, "")
+
+	events.HandleRecordState(OutputStopped, `C:\videos\match.mkv`)
+
+	if len(closed) != 1 || closed[0] != `C:\videos\match.mkv` {
+		t.Fatalf("closed = %q", closed)
+	}
+}
+
+// Older versions of obs-websocket sent no path with the event, and a blank one names no file.
+func TestStoppedWithABlankPathRunsNoHook(t *testing.T) {
+	events, _, _ := newTestEvents()
+	calls := 0
+	events.OnStopped(func(string) { calls++ })
+
+	events.HandleRecordState(OutputStopped, "")
+	events.HandleRecordState(OutputStopped, "   ")
+	events.HandleRecordState(OutputStarted, `C:\videos\match.mkv`)
+
+	if calls != 0 {
+		t.Fatalf("calls = %d", calls)
+	}
+}
+
 // The reset runs before the corrective stop of the previous recording, so that stop's STOPPED lands
 // after it. The new STARTED must disown the old file's path.
 func TestStartedDropsTheStoppedPathOfTheRecordingBeforeIt(t *testing.T) {

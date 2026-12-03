@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -723,6 +724,60 @@ func TestFinalizePersistsTheRealVideoFileSizeForRetention(t *testing.T) {
 	if row.VideoPath != video || *row.FileSizeBytes != info.Size() {
 		t.Fatalf("row = %+v", row)
 	}
+}
+
+// OBS answers the stop and then writes on for a moment, so the size finalize read is short.
+func TestTheFileOBSClosesAfterFinalizeCorrectsTheStoredSize(t *testing.T) {
+	f := newFixture(t)
+	video := filepath.Join(f.dir, "still-closing.mp4")
+	if err := os.WriteFile(video, []byte("what obs had written when it answered the stop"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.obs.savedPath = video
+	f.machine.OnFrame(playingFrame())
+	f.machine.OnFrame(postGameFrame())
+	early := *f.matches()[0].FileSizeBytes
+
+	file, err := os.OpenFile(video, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(", then the rest of its buffer and the index"); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.machine.RecordingFileClosed(video)
+
+	info, _ := os.Stat(video)
+	if got := *f.matches()[0].FileSizeBytes; got != info.Size() || got <= early {
+		t.Fatalf("size = %d, want the closed file's %d, more than the early %d", got, info.Size(), early)
+	}
+}
+
+func TestAClosedFileThatIsNoRowsVideoChangesNothing(t *testing.T) {
+	f := newFixture(t)
+	video := filepath.Join(f.dir, "sized-video.mp4")
+	if err := os.WriteFile(video, []byte("a recording"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.obs.savedPath = video
+	f.machine.OnFrame(playingFrame())
+	f.machine.OnFrame(postGameFrame())
+	before := f.matches()
+
+	stray := filepath.Join(f.dir, "obs-stopped-this-one-itself.mp4")
+	if err := os.WriteFile(stray, []byte("an output no row points at yet"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.machine.RecordingFileClosed(stray)
+	f.machine.RecordingFileClosed(filepath.Join(f.dir, "gone-before-it-was-read.mp4"))
+
+	if after := f.matches(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("rows = %+v, want %+v", after, before)
+	}
+	f.wantState(StateIdle)
 }
 
 func TestThumbnailFailureDoesNotLoseTheRecording(t *testing.T) {

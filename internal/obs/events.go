@@ -27,6 +27,8 @@ type Events struct {
 
 	// onStarted arms the black-frame check. It has to return at once.
 	onStarted func()
+	// onStopped hears of each file OBS has finished closing. It has to return at once too.
+	onStopped func(path string)
 
 	mu           sync.Mutex
 	hasConfirmed bool
@@ -65,7 +67,7 @@ const (
 
 // NewEvents returns Events with nothing recorded.
 func NewEvents(health *Health, clk clock.Source, logger *slog.Logger) *Events {
-	return &Events{health: health, clock: clk, log: logger, onStarted: func() {}}
+	return &Events{health: health, clock: clk, log: logger, onStarted: func() {}, onStopped: func(string) {}}
 }
 
 // OnStarted sets what runs on every confirmed start.
@@ -73,6 +75,14 @@ func (e *Events) OnStarted(hook func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.onStarted = hook
+}
+
+// OnStopped sets what runs each time OBS reports a recording stopped and names its file. By then the
+// file is closed: OBS answers a StopRecord at once and goes on writing for about half a second.
+func (e *Events) OnStopped(hook func(path string)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onStopped = hook
 }
 
 // HandleRecordState takes one RecordStateChanged event.
@@ -83,8 +93,11 @@ func (e *Events) HandleRecordState(outputState, outputPath string) {
 		e.log.Info("obs: recording confirmed started (OUTPUT_STARTED)")
 		hook()
 	case OutputStopped:
-		e.markStopped(outputPath)
+		hook := e.markStopped(outputPath)
 		e.log.Info("obs: recording stopped", "path", outputPath)
+		if strings.TrimSpace(outputPath) != "" {
+			hook(outputPath)
+		}
 	default:
 		e.log.Debug("obs: record state", "state", outputState)
 	}
@@ -113,7 +126,8 @@ func (e *Events) markStarted(outputPath string) func() {
 	return e.onStarted
 }
 
-func (e *Events) markStopped(outputPath string) {
+// markStopped records a stop and returns the hook to run for it.
+func (e *Events) markStopped(outputPath string) func(string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if strings.TrimSpace(outputPath) != "" {
@@ -130,6 +144,7 @@ func (e *Events) markStopped(outputPath string) {
 			close(e.stopped)
 		}
 	}
+	return e.onStopped
 }
 
 // RecordConfirmedWallMillis is when the current or latest recording was confirmed.
