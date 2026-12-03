@@ -641,12 +641,13 @@ export interface Clip {
   readonly starred: boolean;
 }
 
-// GET /buckets/counts — one count per library bucket. Always all seven keys.
+// GET /buckets/counts — one count per library bucket. Always all eight keys.
 export interface BucketCounts {
   readonly ranked: number;
   readonly unranked: number;
   readonly turbo: number;
   readonly abilityDraft: number;
+  readonly event: number;
   readonly manual: number;
   readonly clips: number;
   readonly unsorted: number;

@@ -57,6 +57,7 @@ const COUNTS: BucketCounts = {
   unranked: 0,
   turbo: 0,
   abilityDraft: 0,
+  event: 0,
   manual: 0,
   clips: 0,
   unsorted: 0,

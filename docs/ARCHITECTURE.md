@@ -122,7 +122,7 @@ renderer's client code is unchanged apart from the port.
 | `GET /matches`, `/matches/{id}`, `/markers`, `/pauses` | M2    | filters: `bucket`, `result`, `q`, `from`, `to`                     |
 | `PATCH`, `DELETE /matches/{id}`                        | M2    | star; delete under the lock, files before rows, or 202 queued      |
 | `GET /matches/{id}/video/stream`                       | M2    | HTTP Range, capped at 4 MB a response                              |
-| `GET /buckets/counts`                                  | M2    | always all seven keys                                              |
+| `GET /buckets/counts`                                  | M2    | always all eight keys                                              |
 | `GET /clips`, `/matches/{id}/clips`, `PATCH`, `DELETE` | M2    | `clip.deleted` goes to every open view                             |
 | `GET /clips/{id}/video/stream`, `/clips/{id}/thumb`    | M2    | same containment check as the match stream                         |
 | `POST /matches/{id}/clips`                             | M3    | queues a cut and answers 202 with the pending row                  |

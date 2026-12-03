@@ -22,9 +22,12 @@ interface BucketDef {
   // 'accent' badges sit on the red pill (the primary bucket); 'gold' on the gold
   // pill (Clips); 'plain' on the muted dark pill. Mirrors the mockup.
   readonly badge: 'accent' | 'gold' | 'plain';
+  // Shown only once the backend reports a non-zero count, so a library with none doesn't advertise
+  // an empty section (mirroring the Unsorted bucket).
+  readonly optional?: boolean;
 }
 
-// The two prominent buckets (Ranked active style + Unranked) and the four compact
+// The two prominent buckets (Ranked active style + Unranked) and the compact
 // rows below them, in the mockup's order. Labels come from BUCKET_LABELS (the same map
 // bucketLabelOf uses for the MODE column + search) so a rename lands in one place.
 const PRIMARY_BUCKETS: readonly BucketDef[] = [
@@ -35,17 +38,14 @@ const PRIMARY_BUCKETS: readonly BucketDef[] = [
 const SECONDARY_BUCKETS: readonly BucketDef[] = [
   { key: 'turbo', label: BUCKET_LABELS.turbo, badge: 'plain' },
   { key: 'abilityDraft', label: BUCKET_LABELS.abilityDraft, badge: 'plain' },
+  // Event games only exist while a seasonal event runs, so the tab appears with the first one.
+  { key: 'event', label: BUCKET_LABELS.event, badge: 'plain', optional: true },
   // Clips is a permanent tab: always shown (even at 0 clips) so saved clips always have a
   // visible home. Populated from the clips table (count = ClipRepository total); opening it
   // lists every saved clip (see MatchTable's ClipTable). Gold badge, like the mockup.
   { key: 'clips', label: BUCKET_LABELS.clips, badge: 'gold' },
-];
-
-// Optional buckets shown only once the backend reports a non-zero count (so an empty
-// library doesn't advertise empty sections, mirroring the Unsorted bucket). Manual has
-// no creation UI yet, so it stays gated until a manual recording exists.
-const OPTIONAL_BUCKETS: readonly BucketDef[] = [
-  { key: 'manual', label: BUCKET_LABELS.manual, badge: 'plain' },
+  // Manual has no creation UI yet, so it stays gated until a manual recording exists.
+  { key: 'manual', label: BUCKET_LABELS.manual, badge: 'plain', optional: true },
 ];
 
 function countFor(counts: BucketCounts, key: Bucket): number {
@@ -219,8 +219,9 @@ export function Sidebar({
       </div>
 
       <div className="sb-secondary">
-        {SECONDARY_BUCKETS.map(renderBucket)}
-        {OPTIONAL_BUCKETS.filter((def) => countFor(counts, def.key) > 0).map(renderBucket)}
+        {SECONDARY_BUCKETS.filter(
+          (def) => def.optional !== true || countFor(counts, def.key) > 0,
+        ).map(renderBucket)}
       </div>
 
       <div className="sb-group-label sb-group-label-settings">SETTINGS</div>
