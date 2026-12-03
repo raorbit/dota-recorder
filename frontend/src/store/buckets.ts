@@ -1,15 +1,16 @@
 import type { MatchSummary } from '../api/client';
 
-// The seven library buckets the sidebar lists. `unsorted` is the holding pen for
+// The eight library buckets the sidebar lists. `unsorted` is the holding pen for
 // recorded-but-not-yet-enriched matches: a row never defaults into `ranked`.
 export type Bucket =
-  'ranked' | 'unranked' | 'turbo' | 'abilityDraft' | 'manual' | 'clips' | 'unsorted';
+  'ranked' | 'unranked' | 'turbo' | 'abilityDraft' | 'event' | 'manual' | 'clips' | 'unsorted';
 
 export const BUCKET_LABELS: Record<Bucket, string> = {
   ranked: 'Ranked',
   unranked: 'Unranked',
   turbo: 'Turbo',
   abilityDraft: 'Ability Draft',
+  event: 'Event',
   manual: 'Manual',
   clips: 'Clips',
   unsorted: 'Unsorted',
@@ -26,8 +27,10 @@ function isUnranked(match: MatchSummary): boolean {
     match.enrichmentState === 'enriched' &&
     match.recordKind === 'match' &&
     match.lobbyType !== 7 &&
+    match.lobbyType !== 12 &&
     match.gameMode !== 23 &&
-    match.gameMode !== 18
+    match.gameMode !== 18 &&
+    match.gameMode !== 19
   );
 }
 
@@ -37,6 +40,12 @@ function isTurbo(match: MatchSummary): boolean {
 
 function isAbilityDraft(match: MatchSummary): boolean {
   return match.gameMode === 18;
+}
+
+// A seasonal event game. OpenDota marks one with the event lobby (12), the event game mode (19),
+// or both, so either is enough.
+function isEvent(match: MatchSummary): boolean {
+  return match.lobbyType === 12 || match.gameMode === 19;
 }
 
 function isManual(match: MatchSummary): boolean {
@@ -63,6 +72,7 @@ export function bucketOf(match: MatchSummary): Bucket {
   if (isUnranked(match)) return 'unranked';
   if (isTurbo(match)) return 'turbo';
   if (isAbilityDraft(match)) return 'abilityDraft';
+  if (isEvent(match)) return 'event';
   if (isManual(match)) return 'manual';
   if (isClips(match)) return 'clips';
   if (isUnsorted(match)) return 'unsorted';
@@ -78,6 +88,7 @@ const BUCKET_PREDICATES: Record<Bucket, (match: MatchSummary) => boolean> = {
   unranked: isUnranked,
   turbo: isTurbo,
   abilityDraft: isAbilityDraft,
+  event: isEvent,
   manual: isManual,
   clips: isClips,
   unsorted: isUnsorted,

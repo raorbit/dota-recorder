@@ -88,12 +88,13 @@ type pauseJSON struct {
 	EndWall   *int64 `json:"endWall"`
 }
 
-// bucketCounts always carries all seven keys, so the sidebar needs no null checks.
+// bucketCounts always carries all eight keys, so the sidebar needs no null checks.
 type bucketCounts struct {
 	Ranked       int `json:"ranked"`
 	Unranked     int `json:"unranked"`
 	Turbo        int `json:"turbo"`
 	AbilityDraft int `json:"abilityDraft"`
+	Event        int `json:"event"`
 	Manual       int `json:"manual"`
 	Clips        int `json:"clips"`
 	Unsorted     int `json:"unsorted"`
@@ -391,6 +392,7 @@ func (s *Server) getBucketCounts(w http.ResponseWriter, r *http.Request) error {
 		Unranked:     counts["Unranked"],
 		Turbo:        counts["Turbo"],
 		AbilityDraft: counts["AbilityDraft"],
+		Event:        counts["Event"],
 		Manual:       counts["Manual"],
 		Clips:        clips,
 		Unsorted:     counts["Unsorted"],

@@ -16,6 +16,8 @@ type bucketFixture struct {
 	store *Store
 
 	ranked, unranked, turbo, abilityDraft, manual, clip, pending, failed, gsiOnly int64
+
+	event, eventLobbyOnly, eventModeOnly int64
 }
 
 func newBucketFixture(t *testing.T) *bucketFixture {
@@ -49,6 +51,10 @@ func newBucketFixture(t *testing.T) *bucketFixture {
 		pending:      insert(seed{"match", "pending", intPtr(0), intPtr(22)}),
 		failed:       insert(seed{"match", "failed", intPtr(7), intPtr(22)}),
 		gsiOnly:      insert(seed{"match", "gsi_only", intPtr(0), intPtr(22)}),
+
+		event:          insert(seed{"match", "enriched", intPtr(12), intPtr(19)}),
+		eventLobbyOnly: insert(seed{"match", "enriched", intPtr(12), intPtr(22)}),
+		eventModeOnly:  insert(seed{"match", "enriched", intPtr(0), intPtr(19)}),
 	}
 }
 
@@ -74,10 +80,12 @@ func TestEachBucketHoldsExactlyItsMatches(t *testing.T) {
 	}{
 		{"Ranked", []int64{f.ranked}},
 		// The crux: a Turbo game whose lobby isn't 7 must not leak into Unranked, and neither must
-		// a match that hasn't been enriched.
+		// an event game or a match that hasn't been enriched.
 		{"Unranked", []int64{f.unranked}},
 		{"Turbo", []int64{f.turbo}},
 		{"AbilityDraft", []int64{f.abilityDraft}},
+		// The event lobby or the event game mode alone is enough.
+		{"Event", []int64{f.event, f.eventLobbyOnly, f.eventModeOnly}},
 		{"Manual", []int64{f.manual}},
 		{"Clips", []int64{f.clip}},
 		{"Unsorted", []int64{f.pending, f.failed, f.gsiOnly}},

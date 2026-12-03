@@ -14,14 +14,17 @@ type bucket struct {
 }
 
 // buckets are not a partition. A match that hasn't been enriched only ever shows under Unsorted and
-// never defaults into Unranked, and Turbo and Ability Draft are carved out of Unranked.
+// never defaults into Unranked, and Turbo, Ability Draft and Event are carved out of Unranked.
 var buckets = []bucket{
 	{"Ranked", `enrichment_state = 'enriched' AND lobby_type = 7`},
 	{"Unranked", `enrichment_state = 'enriched' AND record_kind = 'match'
-		AND (lobby_type IS NULL OR lobby_type <> 7)
-		AND (game_mode IS NULL OR game_mode NOT IN (23, 18))`},
+		AND (lobby_type IS NULL OR lobby_type NOT IN (7, 12))
+		AND (game_mode IS NULL OR game_mode NOT IN (23, 18, 19))`},
 	{"Turbo", `game_mode = 23`},
 	{"AbilityDraft", `game_mode = 18`},
+	// A seasonal event game. OpenDota marks one with the event lobby (12), the event game mode (19),
+	// or both, so either is enough.
+	{"Event", `lobby_type = 12 OR game_mode = 19`},
 	{"Manual", `record_kind = 'manual'`},
 	{"Clips", `record_kind = 'clip'`},
 	{"Unsorted", `record_kind = 'match' AND enrichment_state IN ('pending', 'failed', 'gsi_only')`},
