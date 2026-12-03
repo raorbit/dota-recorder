@@ -178,6 +178,17 @@ func (s *Store) UpdateVideoPath(ctx context.Context, id int64, videoPath, thumbP
 	return result.RowsAffected()
 }
 
+// SetVideoFileSize stores size on the match whose video is the file at videoPath and returns the rows
+// changed. A row that already holds that size isn't one of them.
+func (s *Store) SetVideoFileSize(ctx context.Context, videoPath string, size int64) (int64, error) {
+	result, err := s.writer.ExecContext(ctx, `UPDATE matches SET file_size_bytes = ?
+		WHERE video_path = ? AND (file_size_bytes IS NULL OR file_size_bytes <> ?)`, size, videoPath, size)
+	if err != nil {
+		return 0, fmt.Errorf("set the file size of the video %s: %w", videoPath, err)
+	}
+	return result.RowsAffected()
+}
+
 // SetMatchStarred sets a match's star and returns the rows changed. A starred recording is exempt from
 // the retention sweep.
 func (s *Store) SetMatchStarred(ctx context.Context, id int64, starred bool) (int64, error) {

@@ -397,6 +397,7 @@ type liveOBS struct {
 	writer     *obs.ConfigWriter
 	job        *procs.Job
 	health     *obs.Health
+	events     *obs.Events
 	controller *obs.Controller
 	thumbnails *obs.Thumbnails
 	healer     *obs.Healer
@@ -437,6 +438,7 @@ func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, hub *bri
 		}),
 		job:        job,
 		health:     health,
+		events:     events,
 		controller: controller,
 		thumbnails: obs.NewThumbnails(controller, config, logger),
 		healer:     obs.NewHealer(layout, clk, logger),
@@ -446,6 +448,9 @@ func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, hub *bri
 
 // attach finishes the parts that read the machine, which itself needs the controller.
 func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
+	// The size a recording is stored with is read while OBS is still closing its file. The correction
+	// waits for the machine's lock, and the event arrives on the socket's reader, which can't wait.
+	l.events.OnStopped(func(path string) { go machine.RecordingFileClosed(path) })
 	l.demand = obs.NewDemand(heartbeat, l.health, machine, l.clock, l.log)
 	l.scheduler = obs.NewScheduler(l.controller, l.health, l.demand, l.hub, l.log)
 	options := obs.ManagerOptions{

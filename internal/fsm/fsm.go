@@ -919,6 +919,33 @@ func dotaMatchID(s *session) *int64 {
 	return &id
 }
 
+// RecordingFileClosed stores the final size of the recording at path, once OBS has closed the file.
+// Finalize reads the size as soon as OBS answers the stop, and OBS writes on for about half a second
+// after that: what it still had buffered, then the file's index. So the size finalize stored is a
+// little short, by megabytes on a long match.
+//
+// It must not run on the OBS socket's reader: it waits for the lock. Finalize holds that from before
+// it asks OBS to stop until the row is in, so by the time this has the lock the row for a file that
+// finalize just stopped is there to correct. A file that isn't a row's video changes nothing: OBS
+// ended that output on its own, and finalize will read the closed file's size itself.
+func (m *Machine) RecordingFileClosed(path string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, err := os.Stat(path)
+	if err != nil {
+		m.log.Debug("fsm: could not stat the recording OBS closed", "path", path, "err", err)
+		return
+	}
+	updated, err := m.store.SetVideoFileSize(background, path, info.Size())
+	if err != nil {
+		m.log.Warn("fsm: could not store the final size of the recording OBS closed", "path", path, "err", err)
+		return
+	}
+	if updated > 0 {
+		m.log.Info("fsm: stored the recording's final size", "path", path, "bytes", info.Size())
+	}
+}
+
 func fileSizeOrNil(path string, log *slog.Logger) *int64 {
 	if path == "" {
 		return nil

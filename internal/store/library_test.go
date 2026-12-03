@@ -255,6 +255,44 @@ func TestNullingAVideoKeepsTheRowAndClearsItsFiles(t *testing.T) {
 	}
 }
 
+func TestSettingAVideosFileSizeChangesOnlyTheRowOfThatFile(t *testing.T) {
+	s := openMigratedForTest(t)
+	early, other := int64(90), int64(7)
+	id, err := s.InsertMatch(ctx, NewMatch{Hero: "puck", VideoPath: "C:/a.mp4", FileSizeBytes: &early, CreatedAt: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsized, err := s.InsertMatch(ctx, NewMatch{Hero: "lina", VideoPath: "C:/b.mp4", CreatedAt: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bystander, err := s.InsertMatch(ctx, NewMatch{Hero: "zeus", VideoPath: "C:/c.mp4", FileSizeBytes: &other, CreatedAt: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		path string
+		size int64
+		want int64
+	}{
+		{"C:/a.mp4", 99, 1},
+		{"C:/a.mp4", 99, 0}, // already that size
+		{"C:/b.mp4", 5, 1},  // a row with no size yet
+		{"C:/nowhere.mp4", 1, 0},
+	} {
+		if updated, err := s.SetVideoFileSize(ctx, tc.path, tc.size); err != nil || updated != tc.want {
+			t.Fatalf("%s to %d: updated = %d, err = %v, want %d", tc.path, tc.size, updated, err, tc.want)
+		}
+	}
+	for row, want := range map[int64]int64{id: 99, unsized: 5, bystander: 7} {
+		match, err := s.FindMatch(ctx, row)
+		if err != nil || match.FileSizeBytes == nil || *match.FileSizeBytes != want {
+			t.Fatalf("match %d = %+v, err = %v, want %d bytes", row, match, err, want)
+		}
+	}
+}
+
 func insertClip(t *testing.T, s *Store, c NewClip) int64 {
 	t.Helper()
 	if c.Kind == "" {
