@@ -605,8 +605,11 @@ type onDemandFixture struct {
 	reading   demandReading
 	running   bool
 	launching bool
+	connected bool
 	canLaunch bool
 	shutting  bool
+	refuse    bool
+	restarts  int
 	launches  int
 	stops     int
 	resets    int
@@ -618,7 +621,7 @@ type onDemandFixture struct {
 }
 
 func newOnDemandFixture() *onDemandFixture {
-	f := &onDemandFixture{canLaunch: true, clock: time.Second}
+	f := &onDemandFixture{canLaunch: true, connected: true, clock: time.Second}
 	f.d = newDemandController(demandDeps{
 		readStatus: func() demandReading {
 			if f.onRead != nil {
@@ -628,6 +631,7 @@ func newOnDemandFixture() *onDemandFixture {
 		},
 		isRunning:   func() bool { return f.running },
 		isLaunching: func() bool { return f.launching },
+		isConnected: func() bool { return f.connected },
 		canLaunch:   func() bool { return f.canLaunch },
 		launch: func() {
 			f.launches++
@@ -638,6 +642,10 @@ func newOnDemandFixture() *onDemandFixture {
 		stop: func() {
 			f.stops++
 			f.running = false
+		},
+		restart: func(string) bool {
+			f.restarts++
+			return !f.refuse
 		},
 		resetBudget: func() {
 			f.resets++
@@ -741,6 +749,102 @@ func TestARenewedNeedInsideTheIdleWindowKeepsOBSUp(t *testing.T) {
 	if f.stops != 0 {
 		t.Fatalf("stops = %d", f.stops)
 	}
+}
+
+// A crashed OBS once left its process behind for eight hours, and since only an exit relaunches OBS,
+// every match in them went unrecorded.
+func TestReplacesARunningOBSThatCannotBeReached(t *testing.T) {
+	f := newOnDemandFixture()
+	f.reading = wanted
+	f.running = true
+	f.connected = false
+
+	f.d.Tick()
+	f.clock += obsUnreachable - time.Second
+	f.d.Tick()
+	if f.restarts != 0 {
+		t.Fatal("a blip must not restart OBS")
+	}
+
+	f.clock += time.Second
+	f.d.Tick()
+	if f.restarts != 1 {
+		t.Fatalf("restarts = %d, want 1", f.restarts)
+	}
+	f.clock += obsDemandPoll
+	f.d.Tick()
+	if f.restarts != 1 {
+		t.Fatalf("restarts = %d, want a fresh wait after one", f.restarts)
+	}
+}
+
+func TestARefusedRestartOfAnUnreachableOBSIsAskedForAgain(t *testing.T) {
+	f := newOnDemandFixture()
+	f.reading = wanted
+	f.running = true
+	f.connected = false
+	f.refuse = true
+
+	f.d.Tick()
+	f.clock += obsUnreachable
+	f.d.Tick()
+	f.clock += obsDemandPoll
+	f.d.Tick()
+
+	if f.restarts != 2 {
+		t.Fatalf("restarts = %d, want 2", f.restarts)
+	}
+}
+
+// Connecting, launching and not being wanted each start the wait over.
+func TestTheUnreachableWaitStartsOver(t *testing.T) {
+	for name, interrupt := range map[string]func(f *onDemandFixture, on bool){
+		"connected": func(f *onDemandFixture, on bool) { f.connected = on },
+		"launching": func(f *onDemandFixture, on bool) { f.launching = on },
+		"unwanted":  func(f *onDemandFixture, on bool) { f.reading = demandReading{wanted: !on} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newOnDemandFixture()
+			f.reading = wanted
+			f.running = true
+			f.connected = false
+			f.d.Tick()
+
+			f.clock += obsUnreachable - time.Second
+			interrupt(f, true)
+			f.d.Tick()
+			interrupt(f, false)
+			f.clock += time.Second
+			f.d.Tick()
+
+			if f.restarts != 0 {
+				t.Fatalf("restarts = %d", f.restarts)
+			}
+		})
+	}
+}
+
+// The whole chain: the process is ended, its exit is seen as a crash, and OBS comes back.
+func TestTheManagerBringsBackAnOBSThatStoppedAnswering(t *testing.T) {
+	f := newManagerFixture(t)
+	var clock atomic.Int64
+	f.manager.demand.deps.now = func() time.Duration { return time.Duration(clock.Load()) }
+	f.manager.demand.deps.restart = func(string) bool {
+		f.spawner.child(0).exit(1)
+		return true
+	}
+	f.game.Store(true)
+	f.manager.demand.Tick()
+	waitFor(t, "the launch", func() bool { return f.spawner.count() == 1 })
+	waitFor(t, "the launch to finish", func() bool { return !f.manager.relauncher.IsLaunching() })
+
+	f.health.SetConnected(false)
+	f.manager.demand.Tick()
+	clock.Add(int64(obsUnreachable))
+	f.manager.demand.Tick()
+
+	waitFor(t, "the relaunch", func() bool { return f.spawner.count() == 2 })
+	f.health.SetConnected(true)
 }
 
 func TestDoesNotStopAnOBSThatIsStillLaunching(t *testing.T) {

@@ -28,6 +28,11 @@ const (
 	obsLaunchRetry = 30 * time.Second
 
 	obsDemandPoll = 3 * time.Second
+
+	// obsUnreachable is how long a running OBS that is wanted may stay disconnected before it's ended and
+	// launched again. A launch has its own wait and doesn't count, and the scheduler retries the
+	// connection every 5 seconds, so this is many failed tries rather than a blip.
+	obsUnreachable = time.Minute
 )
 
 // relaunchDeps is what the relauncher needs.
@@ -181,9 +186,11 @@ type demandDeps struct {
 	readStatus     func() demandReading
 	isRunning      func() bool
 	isLaunching    func() bool
+	isConnected    func() bool
 	canLaunch      func() bool
 	launch         func()
 	stop           func()
+	restart        func(reason string) bool
 	resetBudget    func()
 	isShuttingDown func() bool
 	log            func(string)
@@ -197,6 +204,8 @@ type demandController struct {
 	lastLaunchAt *time.Duration
 	ticking      atomic.Bool
 	loggedGaveUp bool
+	// unreachableSince is when a running, wanted OBS was first seen disconnected, nil while it isn't.
+	unreachableSince *time.Duration
 }
 
 func newDemandController(deps demandDeps) *demandController {
@@ -223,6 +232,7 @@ func (d *demandController) Tick() {
 		d.ensureRunning(now)
 		return
 	}
+	d.unreachableSince = nil // nobody connects to an OBS that isn't wanted
 	if now-d.lastNeededAt < obsIdleStop {
 		return
 	}
@@ -236,9 +246,15 @@ func (d *demandController) Tick() {
 }
 
 func (d *demandController) ensureRunning(now time.Duration) {
-	if d.deps.isRunning() || d.deps.isLaunching() {
+	if d.deps.isLaunching() {
+		d.unreachableSince = nil
 		return
 	}
+	if d.deps.isRunning() {
+		d.replaceUnreachable(now)
+		return
+	}
+	d.unreachableSince = nil
 	if !d.deps.canLaunch() {
 		if !d.loggedGaveUp {
 			d.loggedGaveUp = true
@@ -254,6 +270,24 @@ func (d *demandController) ensureRunning(now time.Duration) {
 	d.deps.launch()
 }
 
+// replaceUnreachable ends a running OBS the app can't connect to. Only an exit relaunches OBS, and one
+// that crashed can leave a process behind that answers nothing and never ends, which would keep every
+// later match from recording. The exit is then handled like any crash. A refused restart is asked for
+// again on the next poll: the healer is what spaces them out.
+func (d *demandController) replaceUnreachable(now time.Duration) {
+	if d.deps.isConnected() {
+		d.unreachableSince = nil
+		return
+	}
+	if d.unreachableSince == nil {
+		d.unreachableSince = &now
+		return
+	}
+	if now-*d.unreachableSince >= obsUnreachable && d.deps.restart("it is running but can't be reached") {
+		d.unreachableSince = nil
+	}
+}
+
 // ManagerOptions wires a Manager.
 type ManagerOptions struct {
 	Layout   Layout
@@ -266,6 +300,8 @@ type ManagerOptions struct {
 	Log      func(string)
 	// OnUnexpectedExit runs when OBS exits without a stop request, before it's relaunched. Optional.
 	OnUnexpectedExit func()
+	// Restart ends an OBS that runs but can't be reached, and reports whether it did. Optional.
+	Restart func(reason string) bool
 
 	spawn spawnFunc
 	now   func() time.Duration
@@ -287,6 +323,9 @@ func NewManager(opts ManagerOptions) *Manager {
 	if opts.Log == nil {
 		opts.Log = func(string) {}
 	}
+	if opts.Restart == nil {
+		opts.Restart = func(string) bool { return false }
+	}
 	if opts.now == nil {
 		start := time.Now()
 		opts.now = func() time.Duration { return time.Since(start) }
@@ -302,9 +341,11 @@ func NewManager(opts ManagerOptions) *Manager {
 		readStatus:     m.readStatus,
 		isRunning:      m.isRunning,
 		isLaunching:    m.relauncher.IsLaunching,
+		isConnected:    opts.Health.IsConnected,
 		canLaunch:      func() bool { return !m.relauncher.HasGivenUp() },
 		launch:         func() { go m.relauncher.Launch() },
 		stop:           m.stopSupervisor,
+		restart:        opts.Restart,
 		resetBudget:    m.relauncher.ResetBudget,
 		isShuttingDown: m.shutdown.Load,
 		log:            opts.Log,
