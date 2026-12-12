@@ -206,6 +206,16 @@ func TestWritesASimpleOutputProfileWithTheProbedEncoder(t *testing.T) {
 	}
 }
 
+// With the default monitoring device, removing the desktop capture could crash OBS (noMonitoringDevice).
+func TestTheProfileNamesAMonitoringDeviceNoCaptureCanMatch(t *testing.T) {
+	f := newConfigFixture(t)
+
+	f.configure(t)
+
+	wantContains(t, readFile(t, f.layout.ProfileIni()),
+		"MonitoringDeviceId=dotarec-no-monitoring", "MonitoringDeviceName=dotarec-no-monitoring")
+}
+
 func TestWritesTheUsersVideoControlsIntoTheProfile(t *testing.T) {
 	f := newConfigFixture(t)
 	f.update(t, func(s *settings.Settings) {
