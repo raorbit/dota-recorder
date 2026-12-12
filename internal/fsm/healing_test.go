@@ -386,12 +386,72 @@ func TestDiscardNeverDeletesAFileWithBytesInIt(t *testing.T) {
 	}
 }
 
-func TestAFlatOutputWithAWorkingRendererIsLeftAlone(t *testing.T) {
+// OBS whose audio thread crashed keeps its process, renders and answers, but never writes. A 19 minute
+// match was once recorded that way into an empty file.
+func TestAnOutputThatNeverWritesIsRestartedEvenThoughOBSStillRenders(t *testing.T) {
 	f := newFixture(t)
 	f.machine.OnFrame(f.playing())
-	f.advanceSeconds(60)
-	f.obs.recordStatus = status(true, 60_000, 0)
+	f.obs.recordStatus = status(true, 0, 0)
+	f.advanceSeconds(outputDeadMS/1000 - 1)
+	f.machine.SuperviseRecording()
+	f.wantState(StateRecording) // a slow start still gets its chance
+	if got := f.restarter.count(); got != 0 {
+		t.Fatalf("restarts = %d", got)
+	}
 
+	f.advanceSeconds(1)
+	f.machine.SuperviseRecording()
+
+	f.wantState(StateIdle)
+	if rows := f.matches(); len(rows) != 0 {
+		t.Fatalf("rows = %d, want none for an empty recording", len(rows))
+	}
+	if got := f.restarter.count(); got != 1 {
+		t.Fatalf("restarts = %d", got)
+	}
+
+	f.obsRestarted()
+	f.machine.OnFrame(f.playing())
+	f.wantState(StateRecording)
+}
+
+func TestAnOutputThatGoesDeadMidMatchIsKeptAndOBSRestartedEvenThoughItStillRenders(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(f.playing())
+	f.advanceSeconds(20)
+	f.obs.recordStatus = status(true, 20_000, 30_000_000)
+	f.machine.SuperviseRecording()
+
+	f.advanceSeconds(outputDeadMS/1000 - 1)
+	f.machine.SuperviseRecording()
+	f.wantState(StateRecording)
+
+	f.advanceSeconds(1)
+	f.machine.SuperviseRecording()
+
+	f.wantState(StateIdle)
+	if rows := f.matches(); len(rows) != 1 {
+		t.Fatalf("rows = %d, want the partial recording kept", len(rows))
+	}
+	if got := f.restarter.count(); got != 1 {
+		t.Fatalf("restarts = %d", got)
+	}
+}
+
+func TestAPausedRecordingIsLeftAloneAndGetsAFreshStallWindowWhenItResumes(t *testing.T) {
+	f := newFixture(t)
+	f.machine.OnFrame(f.playing())
+	f.advanceSeconds(20)
+	f.obs.recordStatus = status(true, 20_000, 30_000_000)
+	f.machine.SuperviseRecording()
+
+	f.obs.recordStatus.Paused = true
+	f.advanceSeconds(600)
+	f.machine.SuperviseRecording()
+	f.wantState(StateRecording)
+
+	f.obs.recordStatus.Paused = false
+	f.advanceSeconds(5)
 	f.machine.SuperviseRecording()
 
 	f.wantState(StateRecording)

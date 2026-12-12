@@ -509,6 +509,7 @@ func (s *session) GetRecordStatus(timeout time.Duration) (recordStatus, error) {
 	}
 	return recordStatus{
 		Active:     resp.OutputActive,
+		Paused:     resp.OutputPaused,
 		DurationMs: int64(resp.OutputDuration),
 		Bytes:      int64(resp.OutputBytes),
 	}, nil
