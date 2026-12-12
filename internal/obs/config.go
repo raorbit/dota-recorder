@@ -403,6 +403,15 @@ func (w *ConfigWriter) markFirstRunDone() {
 	}
 }
 
+// noMonitoringDevice is the audio monitoring device the profile names: one that doesn't exist. The app
+// never monitors audio, and the default device crashes OBS. While an Audio Output Capture records the
+// device OBS monitors on, OBS's mixer keeps a bare pointer to that capture, and it clears the pointer
+// on the audio thread some time after the capture is removed. The app removes its desktop capture after
+// every match, and an audio tick that landed in between read freed memory. A device nothing matches
+// means the pointer is never set. Present in OBS 32.1.2 and 33.0.3; the fix upstream is
+// obsproject/obs-studio#14309. It can't be blank, because OBS then keeps the default.
+const noMonitoringDevice = "dotarec-no-monitoring"
+
 // utf8BOM is the byte-order mark OBS writes at the top of its config files.
 const utf8BOM = "\xEF\xBB\xBF"
 
@@ -488,6 +497,7 @@ func (w *ConfigWriter) writeProfile() error {
 		"FPS":         strconv.Itoa(fps),
 		"REC_QUALITY": quality,
 		"REC_FORMAT":  format,
+		"MONITOR_ID":  noMonitoringDevice,
 	})
 	if err := writeAtomically(w.layout.ProfileIni(), ini); err != nil {
 		return fmt.Errorf("write the OBS profile: %w", err)
