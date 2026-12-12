@@ -55,6 +55,11 @@ const (
 	// outputStallMS is how long OBS's byte count may stand still before a recording counts as stalled.
 	outputStallMS = 15_000
 
+	// outputDeadMS is how long OBS may write nothing before a recording counts as dead even though OBS
+	// still renders. OBS counts every encoded packet, sound included, so only a recording that is paused
+	// or dead stands still this long. It's longer than outputStallMS because nothing else confirms it.
+	outputDeadMS = 30_000
+
 	// renderProbeIntervalMS spaces the probes of whether OBS can render. Starts are retried on every
 	// frame while a match waits to record, and a screenshot per frame is pointless.
 	renderProbeIntervalMS = 5_000
@@ -117,6 +122,7 @@ var ErrOBSExitedDuringStart = errors.New("the OBS that accepted StartRecord exit
 // OBS omitted them.
 type RecordOutputStatus struct {
 	Active      bool
+	Paused      bool
 	DurationMs  *int64
 	OutputBytes *int64
 }
@@ -387,11 +393,14 @@ func (m *Machine) ForceFinalize() {
 
 // SuperviseRecording heals a recording OBS has stopped writing. A recording counts as broken when
 // OBS's written-bytes count stands still (zero after the warm-up, or flat for the stall window) and
-// OBS also refuses to render: the signature of a lost graphics device. A flat count alone never acts.
+// OBS also refuses to render: the signature of a lost graphics device. A count that stands still for
+// longer, outputDeadMS, is enough by itself. When one of OBS's threads crashes, OBS puts up a message
+// box and waits for a click, and until then the rest of it runs on: it renders, answers, and accepts a
+// recording that it never writes a byte of. A paused recording stands still too and is left alone.
 // An empty recording is discarded and a partial one kept, and either way OBS is restarted and the next
 // in-match frame records the rest.
 //
-// An output OBS ended on its own counts as broken under the same two signals, because with a hardware
+// An output OBS ended on its own counts as broken when OBS can't render either, because with a hardware
 // encoder a mid-match GPU reset makes OBS stop the output with an encode error rather than leave it
 // flat. An output that stopped while OBS still renders is left for POST_GAME: the user did that, or
 // the disk filled, and a restart can't fix either.
@@ -446,15 +455,25 @@ func (m *Machine) SuperviseRecording() {
 		return
 	}
 	bytes := *status.OutputBytes
+	if status.Paused {
+		// The time spent paused mustn't count as a stall once the recording resumes.
+		s.outputGrewAtNanos = now
+		return
+	}
 	stalledMs := s.observeOutputBytes(bytes, now)
-	if (bytes > 0 && stalledMs < outputStallMS) || !m.recorder.IsRenderBroken() {
+	if bytes == 0 {
+		stalledMs = ageMs // it has written nothing since it started, not since the first look
+	} else if stalledMs < outputStallMS {
+		return
+	}
+	if stalledMs < outputDeadMS && !m.recorder.IsRenderBroken() {
 		return
 	}
 	if bytes == 0 {
-		m.log.Warn("fsm: OBS has written nothing and can't render; discarding the recording and restarting OBS", "seconds", ageMs/1000)
+		m.log.Warn("fsm: OBS has written nothing; discarding the recording and restarting OBS", "seconds", ageMs/1000)
 		m.discardRecording()
 	} else {
-		m.log.Warn("fsm: OBS stopped writing and can't render; keeping what it recorded and restarting OBS", "bytes", bytes)
+		m.log.Warn("fsm: OBS stopped writing; keeping what it recorded and restarting OBS", "bytes", bytes, "stalled_ms", stalledMs)
 		m.finalizeRecording()
 	}
 	m.restartOBS("it stopped writing the recording")

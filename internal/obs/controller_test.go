@@ -1248,11 +1248,11 @@ func TestProbeRecordStatusAnswersNilWhenItCannotAsk(t *testing.T) {
 
 func TestProbeRecordStatusReportsOBSsAnswer(t *testing.T) {
 	f := newControllerFixture(t, nil)
-	f.client.status = recordStatus{Active: true, DurationMs: 1234, Bytes: 5678}
+	f.client.status = recordStatus{Active: true, Paused: true, DurationMs: 1234, Bytes: 5678}
 
 	status := f.controller.ProbeRecordStatus()
 
-	if status == nil || !status.Active || *status.DurationMs != 1234 || *status.OutputBytes != 5678 {
+	if status == nil || !status.Active || !status.Paused || *status.DurationMs != 1234 || *status.OutputBytes != 5678 {
 		t.Fatalf("status = %+v", status)
 	}
 	if got := f.client.budgetsOf("GetRecordStatus"); len(got) != 1 || got[0] != readinessTimeout {

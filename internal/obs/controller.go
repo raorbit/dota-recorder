@@ -609,7 +609,7 @@ func (c *Controller) ProbeRecordStatus() *fsm.RecordOutputStatus {
 		return nil
 	}
 	duration, bytes := status.DurationMs, status.Bytes
-	return &fsm.RecordOutputStatus{Active: status.Active, DurationMs: &duration, OutputBytes: &bytes}
+	return &fsm.RecordOutputStatus{Active: status.Active, Paused: status.Paused, DurationMs: &duration, OutputBytes: &bytes}
 }
 
 func (c *Controller) requireClient() (client, error) {

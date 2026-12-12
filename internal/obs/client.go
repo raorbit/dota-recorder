@@ -50,6 +50,7 @@ type propertyItem struct {
 // recordStatus is one GetRecordStatus answer.
 type recordStatus struct {
 	Active     bool
+	Paused     bool
 	DurationMs int64
 	Bytes      int64
 }
