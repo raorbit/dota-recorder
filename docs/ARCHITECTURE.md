@@ -343,7 +343,9 @@ code (the milestone that owns it in brackets). The 0.1.x document explains each 
   minutes, `--multi` so no click is needed. [M1] New in the remake: when OBS crashes mid-match the
   part already written is kept on the match's row, named by the path `OUTPUT_STARTED` reported, and
   the next in-match frame starts recording on the relaunched OBS; the recording flag clears when the
-  OBS process exits, so a dead OBS no longer counts as busy and its relaunch budget can refill.
+  OBS process exits, so a dead OBS no longer counts as busy and its relaunch budget can refill. A
+  crashed OBS can also keep its process, behind its crash message box: a recording that writes nothing
+  for 30 s restarts OBS even if it still renders, and so does a wanted OBS unreachable for a minute.
 - Durability: the recording journal, crash recovery with the mtime quiescence rule, finalize as one
   transaction on the writer handle, `BEGIN IMMEDIATE` so `busy_timeout` engages. [M1]
 - Forward-only migrations keyed on `PRAGMA user_version`, each preceded by a WAL checkpoint and a

@@ -463,6 +463,7 @@ func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
 		Log:      func(line string) { l.log.Info("obs-process: " + line) },
 		// A start waiting on an OBS that crashed hears of it at once, and doesn't heal the relaunch.
 		OnUnexpectedExit: l.controller.NoteOBSExited,
+		Restart:          l.healer.RestartOBS,
 	}
 	if l.job != nil {
 		options.Job = l.job
