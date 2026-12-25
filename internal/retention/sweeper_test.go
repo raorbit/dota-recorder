@@ -69,6 +69,36 @@ func TestTheOldestUnstarredRecordingIsSweptUntilUnderTheCap(t *testing.T) {
 	}
 }
 
+func TestAnUnstarredEventRecordingIsSweptBeforeAnOlderOne(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(2)
+	older := f.seed("ranked.mp4", "ranked.jpg", gib, 1_000, false)
+	insertEvent := func(name string, starred bool, playedAt int64) int64 {
+		t.Helper()
+		sparseFile(t, f.at(name), gib)
+		size, lobbyType, gameMode := gib, 12, 19
+		id, err := f.db.InsertMatch(ctx, store.NewMatch{
+			RecordKind: "match", EnrichmentState: "enriched", LobbyType: &lobbyType, GameMode: &gameMode,
+			PlayedAt: &playedAt, VideoPath: f.at(name), FileSizeBytes: &size, Starred: starred, CreatedAt: playedAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	insertEvent("starred.mp4", true, 2_000)
+	event := insertEvent("event.mp4", false, 3_000)
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{event}) {
+		t.Fatalf("deleted = %v, want only the unstarred event game %d", result.DeletedIDs, event)
+	}
+	if !exists(f.at("ranked.mp4")) || f.match(older).VideoPath == "" || !exists(f.at("starred.mp4")) {
+		t.Fatal("the older recording and the starred event game should be kept")
+	}
+}
+
 func TestClipsAreSweptAfterRecordingsAndAStarredClipIsKept(t *testing.T) {
 	f := newSweepFixture(t)
 	f.setCapGB(1)

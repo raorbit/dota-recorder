@@ -2,6 +2,7 @@ package store
 
 import (
 	"math"
+	"slices"
 	"testing"
 )
 
@@ -217,6 +218,44 @@ func TestMatchSweepCandidatesAreUnstarredWithAVideoOldestFirst(t *testing.T) {
 	}
 	if len(candidates) != 2 || candidates[0].ID != older || candidates[1].ID != newer {
 		t.Fatalf("candidates = %+v", candidates)
+	}
+}
+
+func TestMatchSweepCandidatesPutEventGamesThenLossesThenTheOldestFirst(t *testing.T) {
+	s := openMigratedForTest(t)
+	insert := func(lobbyType, gameMode *int, result string, starred bool, playedAt int64) int64 {
+		t.Helper()
+		id, err := s.InsertMatch(ctx, NewMatch{
+			RecordKind: "match", EnrichmentState: "enriched", LobbyType: lobbyType, GameMode: gameMode,
+			Result: result, PlayedAt: &playedAt, VideoPath: `C:\vods\a.mp4`, Starred: starred, CreatedAt: playedAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	n := func(v int) *int { return &v }
+	// A NULL mode, lobby or result must not split a group: only its age orders a row within one.
+	win := insert(n(7), n(22), "win", false, 2_000)
+	unenriched := insert(nil, nil, "", false, 1_000)
+	newLoss := insert(n(7), n(22), "loss", false, 9_000)
+	oldLoss := insert(n(7), n(22), "loss", false, 8_000)
+	eventWin := insert(n(12), nil, "win", false, 4_000)
+	eventUnknown := insert(n(12), n(19), "", false, 3_000)
+	eventNewLoss := insert(n(12), n(19), "loss", false, 7_000)
+	eventOldLoss := insert(nil, n(19), "loss", false, 6_000)
+	insert(n(12), n(19), "loss", true, 500)
+
+	candidates, err := s.FindMatchSweepCandidates(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, m := range candidates {
+		got = append(got, m.ID)
+	}
+	if want := []int64{eventOldLoss, eventNewLoss, eventUnknown, eventWin, oldLoss, newLoss, unenriched, win}; !slices.Equal(got, want) {
+		t.Fatalf("candidates = %v, want %v", got, want)
 	}
 }
 

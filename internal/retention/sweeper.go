@@ -1,8 +1,9 @@
-// Package retention keeps recordings inside the user's disk budgets. The sweeper deletes the oldest
+// Package retention keeps recordings inside the user's disk budgets. The sweeper deletes
 // unstarred recordings, then clips, while stored video is over the sum of every drive's cap, and warns
-// when the video drive runs low. The archiver moves the oldest recordings off the active drive onto
-// the archive drives when the active drive alone is over its cap. Both run under the storage
-// maintenance lock shared with everything else that moves or deletes recordings.
+// when the video drive runs low. Event games go first, then losses, then the oldest. The archiver
+// moves the oldest recordings off the active drive onto the archive drives when the active drive alone
+// is over its cap. Both run under the storage maintenance lock shared with everything else that moves
+// or deletes recordings.
 package retention
 
 import (
@@ -86,7 +87,7 @@ type SweeperOptions struct {
 	AdoptedRowsHeldBefore func() int64
 }
 
-// Sweeper enforces the global disk budget. Eviction is by age across every drive, never per drive:
+// Sweeper enforces the global disk budget. Eviction order spans every drive, never per drive:
 // the per-drive caps only decide where the archiver puts files.
 type Sweeper struct {
 	store     Store
@@ -193,10 +194,11 @@ func (s *Sweeper) Sweep(ctx context.Context) (SweepResult, error) {
 // SweepProtecting runs one retention pass that never evicts match protectedID, even when it's the
 // oldest. Zero protects nothing. Nor does it evict a row boot recovery holds (AdoptedRowsHeldBefore).
 //
-// While stored video is over the budget it deletes the oldest unstarred recording's files and nulls
-// its paths, keeping the row, then deletes the oldest unstarred clips, files and rows. A file gone
-// from a reachable drive counts as zero bytes from its first miss, but its row waits for a later,
-// aged miss. When any reachable file can't be measured the pass evicts nothing.
+// While stored video is over the budget it deletes unstarred recordings' files and nulls their
+// paths, keeping the rows, in FindMatchSweepCandidates' order: event games before the rest, losses
+// first in each, oldest first within that. Then it deletes the oldest unstarred clips, files and rows.
+// A file gone from a reachable drive counts as zero bytes from its first miss, but its row waits for a
+// later, aged miss. When any reachable file can't be measured the pass evicts nothing.
 func (s *Sweeper) SweepProtecting(ctx context.Context, protectedID int64) (SweepResult, error) {
 	// The archiver mutates the same files and rows from its own goroutine.
 	s.lock.Lock()
