@@ -85,8 +85,8 @@ export function StorageSection({
             Max storage
           </label>
           <p className="rec-desc">
-            Disk budget for the recording drive. Oldest unstarred recordings are removed first
-            (across all drives).
+            Disk budget for the recording drive. Unstarred recordings are removed across all drives:
+            event games first, then losses, then the oldest.
           </p>
         </div>
         <div className="rec-control rec-capfield">

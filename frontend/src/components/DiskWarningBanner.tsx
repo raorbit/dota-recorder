@@ -28,7 +28,7 @@ export function DiskWarningBanner(): React.JSX.Element | null {
         <strong className="dwb-label">Low disk space</strong>
         {' — '}
         <span className="dwb-free">{formatBytes(warning.freeBytes)} free</span>
-        {'. Recording continues; the oldest unstarred recordings are pruned to make room.'}
+        {'. Recording continues; unstarred recordings are pruned to make room.'}
       </p>
       <button
         type="button"

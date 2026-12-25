@@ -13,6 +13,11 @@ type bucket struct {
 	predicate string
 }
 
+// eventPredicate picks out a seasonal event game, such as Midway. OpenDota marks one with the event
+// lobby (12), the event game mode (19), or both, so either is enough. The retention sweep evicts these
+// first. It is NULL, so not true, for a match that hasn't been enriched.
+const eventPredicate = `lobby_type = 12 OR game_mode = 19`
+
 // buckets are not a partition. A match that hasn't been enriched only ever shows under Unsorted and
 // never defaults into Unranked, and Turbo, Ability Draft and Event are carved out of Unranked.
 var buckets = []bucket{
@@ -22,9 +27,7 @@ var buckets = []bucket{
 		AND (game_mode IS NULL OR game_mode NOT IN (23, 18, 19))`},
 	{"Turbo", `game_mode = 23`},
 	{"AbilityDraft", `game_mode = 18`},
-	// A seasonal event game. OpenDota marks one with the event lobby (12), the event game mode (19),
-	// or both, so either is enough.
-	{"Event", `lobby_type = 12 OR game_mode = 19`},
+	{"Event", eventPredicate},
 	{"Manual", `record_kind = 'manual'`},
 	{"Clips", `record_kind = 'clip'`},
 	{"Unsorted", `record_kind = 'match' AND enrichment_state IN ('pending', 'failed', 'gsi_only')`},
