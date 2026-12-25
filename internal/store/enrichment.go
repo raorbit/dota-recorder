@@ -146,6 +146,28 @@ func (s *Store) ApplyEnrichment(ctx context.Context, id int64, u EnrichmentUpdat
 	return result.RowsAffected()
 }
 
+// FindFailedWithoutType returns the newest failed rows, at most limit and none created before sinceMs,
+// that have a Dota match id but neither a lobby nor a mode.
+func (s *Store) FindFailedWithoutType(ctx context.Context, sinceMs int64, limit int) ([]PendingEnrichment, error) {
+	rows, err := s.reader.QueryContext(ctx, `SELECT id, dota_match_id, enrich_attempts FROM matches
+		WHERE enrichment_state = 'failed' AND dota_match_id IS NOT NULL
+		AND lobby_type IS NULL AND game_mode IS NULL AND created_at >= ?
+		ORDER BY id DESC LIMIT ?`, sinceMs, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query failed matches without a type: %w", err)
+	}
+	defer rows.Close()
+	var out []PendingEnrichment
+	for rows.Next() {
+		var p PendingEnrichment
+		if err := rows.Scan(&p.ID, &p.DotaMatchID, &p.Attempts); err != nil {
+			return nil, fmt.Errorf("read a failed match without a type: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // SetMatchType records which lobby and mode a match was, and nothing else. It's for a match OpenDota
 // has but the player can't be found in; an enriched row already has both and is left alone.
 func (s *Store) SetMatchType(ctx context.Context, id int64, lobbyType, gameMode *int) error {
