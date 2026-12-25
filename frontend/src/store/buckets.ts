@@ -10,7 +10,7 @@ export const BUCKET_LABELS: Record<Bucket, string> = {
   unranked: 'Unranked',
   turbo: 'Turbo',
   abilityDraft: 'Ability Draft',
-  event: 'Event',
+  event: 'Midway',
   manual: 'Manual',
   clips: 'Clips',
   unsorted: 'Unsorted',
@@ -42,8 +42,8 @@ function isAbilityDraft(match: MatchSummary): boolean {
   return match.gameMode === 18;
 }
 
-// A seasonal event game. OpenDota marks one with the event lobby (12), the event game mode (19),
-// or both, so either is enough.
+// A seasonal event game, shown as Midway after the event it was added for. OpenDota marks one with
+// the event lobby (12), the event game mode (19), or both, so either is enough.
 function isEvent(match: MatchSummary): boolean {
   return match.lobbyType === 12 || match.gameMode === 19;
 }
