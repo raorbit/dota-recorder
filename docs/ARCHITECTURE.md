@@ -154,7 +154,7 @@ Each of these is a loop the core starts and cancels; none of them is on the path
 | Clips    | on request, plus a sweep every minute   | one ffmpeg cut at a time; a cut interrupted by a quit is redone at boot   |
 | Enricher | at once, every minute, and after a save | asks OpenDota for pending matches, two at a time                          |
 | Archiver | 30 s after start, then every 2 minutes  | moves the oldest recordings off a full recording folder to archive drives |
-| Sweeper  | 1 minute after start, then hourly       | deletes unstarred recordings over budget (event games, then losses, then the oldest); checks free space |
+| Sweeper  | 1 minute after start, then hourly       | deletes unstarred recordings over budget (event games, then losses, then the oldest, the last 7 days after all of them); checks free space |
 
 Enrichment retries in two lanes. The fast lane is 0.1.x's ten attempts over about three hours. A
 match that runs out of those is no longer failed: it is tried every six hours until a week after it

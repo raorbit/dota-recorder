@@ -7,13 +7,20 @@ import (
 
 // FindMatchSweepCandidates returns the unstarred matches that still have a recording, in the order
 // the retention sweep evicts them: event games before the rest, in each of those losses before the
-// rest, and oldest first within that. A match with no known result isn't taken for a loss.
-func (s *Store) FindMatchSweepCandidates(ctx context.Context) ([]Match, error) {
+// rest, and oldest first within that. A match with no known result isn't taken for a loss. Matches
+// played at or after recentSinceMs come last of all, oldest first whatever they are, so a game just
+// played is never evicted while an older one could be.
+func (s *Store) FindMatchSweepCandidates(ctx context.Context, recentSinceMs int64) ([]Match, error) {
 	rows, err := s.reader.QueryContext(ctx, `SELECT `+matchColumns+` FROM matches
 		WHERE starred = 0 AND video_path IS NOT NULL
-		ORDER BY CASE WHEN `+eventPredicate+` THEN 0 ELSE 1 END,
-			CASE WHEN result = 'loss' THEN 0 ELSE 1 END,
-			COALESCE(played_at, created_at) ASC, id ASC`)
+		ORDER BY CASE
+				WHEN COALESCE(played_at, created_at) >= ? THEN 4
+				WHEN (`+eventPredicate+`) AND result = 'loss' THEN 0
+				WHEN `+eventPredicate+` THEN 1
+				WHEN result = 'loss' THEN 2
+				ELSE 3
+			END,
+			COALESCE(played_at, created_at) ASC, id ASC`, recentSinceMs)
 	if err != nil {
 		return nil, fmt.Errorf("query sweep candidates: %w", err)
 	}

@@ -339,8 +339,8 @@ func (h *hookedStore) PruneSweptMatch(ctx context.Context, id int64, videoPath s
 	return h.Store.PruneSweptMatch(ctx, id, videoPath)
 }
 
-func (h *hookedStore) FindMatchSweepCandidates(ctx context.Context) ([]store.Match, error) {
-	out, err := h.Store.FindMatchSweepCandidates(ctx)
+func (h *hookedStore) FindMatchSweepCandidates(ctx context.Context, recentSinceMs int64) ([]store.Match, error) {
+	out, err := h.Store.FindMatchSweepCandidates(ctx, recentSinceMs)
 	if h.afterMatchCandidates != nil {
 		h.afterMatchCandidates()
 	}
