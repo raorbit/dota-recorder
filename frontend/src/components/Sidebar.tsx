@@ -38,7 +38,7 @@ const PRIMARY_BUCKETS: readonly BucketDef[] = [
 const SECONDARY_BUCKETS: readonly BucketDef[] = [
   { key: 'turbo', label: BUCKET_LABELS.turbo, badge: 'plain' },
   { key: 'abilityDraft', label: BUCKET_LABELS.abilityDraft, badge: 'plain' },
-  // Event games only exist while a seasonal event runs, so the tab appears with the first one.
+  // Midway games only exist while a seasonal event runs, so the tab appears with the first one.
   { key: 'event', label: BUCKET_LABELS.event, badge: 'plain', optional: true },
   // Clips is a permanent tab: always shown (even at 0 clips) so saved clips always have a
   // visible home. Populated from the clips table (count = ClipRepository total); opening it

@@ -50,12 +50,12 @@ function bucketsOf(match: MatchSummary): Bucket[] {
   return ALL.filter((bucket) => matchesBucket(match, bucket));
 }
 
-describe('the Event bucket', () => {
+describe('the Midway bucket', () => {
   it('holds a game played in the event lobby and the event game mode', () => {
     const match = mkMatch({ lobbyType: 12, gameMode: 19 });
     expect(bucketsOf(match)).toEqual(['event']);
     expect(bucketOf(match)).toBe('event');
-    expect(bucketLabelOf(match)).toBe('Event');
+    expect(bucketLabelOf(match)).toBe('Midway');
   });
 
   it('needs only one of the event lobby and the event game mode', () => {
