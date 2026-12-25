@@ -36,6 +36,13 @@ const (
 	// SlowLaneWindow is how long after the match was created a row keeps being tried.
 	SlowLaneWindow = 7 * 24 * time.Hour
 
+	// sortWindow, sortLimit and sortPause bound SortFailed. A match OpenDota doesn't have is asked for
+	// again on every start, so the window is what ends that, and the pause keeps the pass and the poll
+	// together inside OpenDota's limit.
+	sortWindow = 90 * 24 * time.Hour
+	sortLimit  = 100
+	sortPause  = 2 * time.Second
+
 	backoffBase = time.Minute
 	backoffCap  = 30 * time.Minute
 
@@ -93,6 +100,9 @@ type Enricher struct {
 	// dispatch handles one claimed row. Tests replace it to see what a poll claims.
 	dispatch func(ctx context.Context, rowID, dotaMatchID int64)
 
+	// sortPause is the constant, except in tests.
+	sortPause time.Duration
+
 	kick       chan struct{}
 	processing sync.Mutex
 
@@ -113,6 +123,7 @@ func New(opts Options) *Enricher {
 		log:       opts.Logger,
 		source:    newOpenDotaClient(opts.BaseURL, opts.HTTPClient, opts.Settings, opts.Logger),
 		heroes:    loadHeroMap(),
+		sortPause: sortPause,
 		kick:      make(chan struct{}, 1),
 	}
 	e.dispatch = e.enrich
@@ -178,6 +189,47 @@ func (e *Enricher) ProcessDue(ctx context.Context) int {
 	close(jobs)
 	wg.Wait()
 	return len(claimed)
+}
+
+// SortFailed gives event games that failed before their type was kept a category: it asks OpenDota for
+// each recent failed match without a lobby or mode and records them if it was an event game. The row
+// stays failed. It runs once per start and returns when done or when ctx ends.
+func (e *Enricher) SortFailed(ctx context.Context) {
+	since := e.clock.WallMillis() - sortWindow.Milliseconds()
+	rows, err := e.store.FindFailedWithoutType(ctx, since, sortLimit)
+	if err != nil {
+		if ctx.Err() == nil {
+			e.log.Warn("enrich: could not read the failed matches without a type", "err", err)
+		}
+		return
+	}
+	sorted := 0
+	for i, row := range rows {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(e.sortPause):
+			}
+		}
+		result := e.source.fetch(ctx, row.DotaMatchID)
+		if ctx.Err() != nil {
+			return
+		}
+		if result.kind != fetchReady || !result.match.isEventGame() {
+			continue
+		}
+		if err := e.store.SetMatchType(ctx, row.ID, result.match.LobbyType, result.match.GameMode); err != nil {
+			e.log.Warn("enrich: could not record a failed match's type", "match_row", row.ID, "err", err)
+			continue
+		}
+		sorted++
+		// The row is still failed. This is what makes the library reload.
+		e.publisher.Publish("match.enrichFailed", map[string]any{"id": row.ID})
+	}
+	if sorted > 0 {
+		e.log.Info("enrich: sorted failed event games into their category", "count", sorted)
+	}
 }
 
 // Requeue puts one row back to pending with a fresh fast lane, due now, and kicks the poll. It returns

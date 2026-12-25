@@ -551,3 +551,58 @@ func TestADeletedRowIsSkipped(t *testing.T) {
 	}
 	h.expectEvents()
 }
+
+func TestSortFailedRecordsTheTypeOfOldFailedEventGames(t *testing.T) {
+	h := newHarness(t)
+	h.enricher.sortPause = 0
+	failed := func(dotaMatchID, createdAt int64) int64 {
+		return h.insert(store.NewMatch{DotaMatchID: ptr(dotaMatchID), EnrichmentState: "failed", CreatedAt: createdAt})
+	}
+	first, second := failed(1, h.now()), failed(2, h.now())
+	tooOld := failed(3, h.now()-sortWindow.Milliseconds()-1)
+	pending := h.insertPending(4)
+	noID := h.insert(store.NewMatch{EnrichmentState: "failed"})
+	watched := matchWith(ptr(true), ptr(int64(1000)), player(stranger, 0))
+	watched.LobbyType, watched.GameMode = ptr(12), ptr(19)
+	source := h.answering(ready(watched))
+
+	h.enricher.SortFailed(ctx)
+
+	for _, id := range []int64{first, second} {
+		row := h.row(id)
+		if row.EnrichmentState != "failed" || row.GameMode == nil || *row.GameMode != 19 {
+			t.Errorf("row %d: state %q, mode %v", id, row.EnrichmentState, row.GameMode)
+		}
+	}
+	for _, id := range []int64{tooOld, pending, noID} {
+		if h.row(id).GameMode != nil {
+			t.Errorf("row %d was given a type", id)
+		}
+	}
+	h.expectEvents("match.enrichFailed", "match.enrichFailed")
+
+	h.enricher.SortFailed(ctx)
+	if got := source.fetches.Load(); got != 2 {
+		t.Errorf("fetches = %d, want 2: a sorted match is not asked for again", got)
+	}
+}
+
+func TestSortFailedLeavesOtherMatchesUnsorted(t *testing.T) {
+	for name, result := range map[string]fetchResult{
+		"ranked":  ready(matchWith(ptr(true), ptr(int64(1000)), player(stranger, 0))),
+		"missing": {kind: fetchMissing},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			id := h.insert(store.NewMatch{DotaMatchID: ptr(int64(5)), EnrichmentState: "failed"})
+			h.answering(result)
+
+			h.enricher.SortFailed(ctx)
+
+			if row := h.row(id); row.LobbyType != nil || row.GameMode != nil {
+				t.Errorf("lobby %v, mode %v, want neither", row.LobbyType, row.GameMode)
+			}
+			h.expectEvents()
+		})
+	}
+}

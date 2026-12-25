@@ -173,6 +173,7 @@ func Start(opts Options) (*Core, error) {
 		BaseURL:   opts.OpenDotaURL,
 	})
 	c.loops.Go(func() { enricher.Run(ctx) })
+	c.loops.Go(func() { enricher.SortFailed(ctx) })
 
 	machineOptions := fsm.Options{
 		Store:       db,
