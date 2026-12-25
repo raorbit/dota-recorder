@@ -74,6 +74,12 @@ type openDotaMatch struct {
 	Players    []*openDotaPlayer `json:"players"`
 }
 
+// isEventGame reports whether this is a seasonal event game, by the same rule as the library's Event
+// category.
+func (m *openDotaMatch) isEventGame() bool {
+	return (m.LobbyType != nil && *m.LobbyType == 12) || (m.GameMode != nil && *m.GameMode == 19)
+}
+
 // openDotaPlayer is one scoreboard row.
 type openDotaPlayer struct {
 	AccountID  *int64 `json:"account_id"`

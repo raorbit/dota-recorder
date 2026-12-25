@@ -17,7 +17,7 @@ type bucketFixture struct {
 
 	ranked, unranked, turbo, abilityDraft, manual, clip, pending, failed, gsiOnly int64
 
-	event, eventLobbyOnly, eventModeOnly int64
+	event, eventLobbyOnly, eventModeOnly, eventFailed int64
 }
 
 func newBucketFixture(t *testing.T) *bucketFixture {
@@ -55,6 +55,7 @@ func newBucketFixture(t *testing.T) *bucketFixture {
 		event:          insert(seed{"match", "enriched", intPtr(12), intPtr(19)}),
 		eventLobbyOnly: insert(seed{"match", "enriched", intPtr(12), intPtr(22)}),
 		eventModeOnly:  insert(seed{"match", "enriched", intPtr(0), intPtr(19)}),
+		eventFailed:    insert(seed{"match", "failed", intPtr(12), intPtr(19)}),
 	}
 }
 
@@ -84,8 +85,8 @@ func TestEachBucketHoldsExactlyItsMatches(t *testing.T) {
 		{"Unranked", []int64{f.unranked}},
 		{"Turbo", []int64{f.turbo}},
 		{"AbilityDraft", []int64{f.abilityDraft}},
-		// The event lobby or the event game mode alone is enough.
-		{"Event", []int64{f.event, f.eventLobbyOnly, f.eventModeOnly}},
+		// The event lobby or the event game mode alone is enough, and so is a failed enrichment.
+		{"Event", []int64{f.event, f.eventLobbyOnly, f.eventModeOnly, f.eventFailed}},
 		{"Manual", []int64{f.manual}},
 		{"Clips", []int64{f.clip}},
 		{"Unsorted", []int64{f.pending, f.failed, f.gsiOnly}},

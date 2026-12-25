@@ -149,6 +149,25 @@ func TestAPlayerFoundByNeitherAccountNorHeroFailsForGood(t *testing.T) {
 	h.expectEvents("match.enrichFailed")
 }
 
+func TestAnEventGameWithoutThePlayerFailsButKeepsItsType(t *testing.T) {
+	h := newHarness(t)
+	id := h.insertPending(906)
+	watched := matchWith(ptr(true), ptr(int64(1000)), player(stranger, 0))
+	watched.LobbyType, watched.GameMode = ptr(12), ptr(19)
+	h.answering(ready(watched))
+
+	h.enrich(id, 906)
+
+	row := h.row(id)
+	if row.EnrichmentState != "failed" || row.LobbyType == nil || *row.LobbyType != 12 || row.GameMode == nil || *row.GameMode != 19 {
+		t.Fatalf("state %q, lobby %v, mode %v", row.EnrichmentState, row.LobbyType, row.GameMode)
+	}
+	if row.Result != "" || row.Gpm != nil {
+		t.Fatalf("result %q, gpm %v: a stranger's stats were stored", row.Result, row.Gpm)
+	}
+	h.expectEvents("match.enrichFailed")
+}
+
 func TestAPrivateProfileIsAttributedByTheRecordedHero(t *testing.T) {
 	h := newHarness(t)
 	id := h.insertPending(913)
