@@ -1,12 +1,12 @@
 {
   "fixed": {
-    "file_version": "0.2.4",
-    "product_version": "0.2.4"
+    "file_version": "0.2.5",
+    "product_version": "0.2.5"
   },
   "info": {
     "0409": {
-      "FileVersion": "0.2.4",
-      "ProductVersion": "0.2.4",
+      "FileVersion": "0.2.5",
+      "ProductVersion": "0.2.5",
       "CompanyName": "raorbit",
       "FileDescription": "Dota 2 Recorder",
       "LegalCopyright": "Copyright 2026 raorbit",
