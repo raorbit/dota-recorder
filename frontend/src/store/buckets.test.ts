@@ -64,6 +64,12 @@ describe('the Midway bucket', () => {
     expect(bucketsOf(mkMatch({ lobbyType: null, gameMode: 19 }))).toEqual(['event']);
   });
 
+  it('keeps an event game whose enrichment failed out of Unsorted', () => {
+    const watched = mkMatch({ enrichmentState: 'failed', lobbyType: 12, gameMode: 19 });
+    expect(bucketsOf(watched)).toEqual(['event']);
+    expect(bucketLabelOf(watched)).toBe('Midway');
+  });
+
   it('keeps an event game out of Unranked', () => {
     expect(matchesBucket(mkMatch({ lobbyType: 12, gameMode: 19 }), 'unranked')).toBe(false);
   });

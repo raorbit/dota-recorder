@@ -57,8 +57,10 @@ function isClips(match: MatchSummary): boolean {
 }
 
 function isUnsorted(match: MatchSummary): boolean {
+  // An event game keeps its category even when the player couldn't be found in it.
   return (
     match.recordKind === 'match' &&
+    !isEvent(match) &&
     (match.enrichmentState === 'pending' ||
       match.enrichmentState === 'failed' ||
       match.enrichmentState === 'gsi_only')

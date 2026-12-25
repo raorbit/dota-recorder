@@ -146,6 +146,17 @@ func (s *Store) ApplyEnrichment(ctx context.Context, id int64, u EnrichmentUpdat
 	return result.RowsAffected()
 }
 
+// SetMatchType records which lobby and mode a match was, and nothing else. It's for a match OpenDota
+// has but the player can't be found in; an enriched row already has both and is left alone.
+func (s *Store) SetMatchType(ctx context.Context, id int64, lobbyType, gameMode *int) error {
+	if _, err := s.writer.ExecContext(ctx, `UPDATE matches SET lobby_type = ?, game_mode = ?
+		WHERE id = ? AND enrichment_state <> 'enriched'`,
+		nullableInt(lobbyType), nullableInt(gameMode), id); err != nil {
+		return fmt.Errorf("record the lobby and mode of match %d: %w", id, err)
+	}
+	return nil
+}
+
 // ApplyEnrichmentRetry writes only the retry bookkeeping, never a recorder column, and returns the
 // rows changed. The attempt count moves by attemptsDelta in SQL so two racing dispatches can't lose a
 // bump, and an enriched row is left alone so a late straggler can't send it back. A nil nextAfterMs

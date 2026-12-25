@@ -27,7 +27,11 @@ var buckets = []bucket{
 	{"Event", `lobby_type = 12 OR game_mode = 19`},
 	{"Manual", `record_kind = 'manual'`},
 	{"Clips", `record_kind = 'clip'`},
-	{"Unsorted", `record_kind = 'match' AND enrichment_state IN ('pending', 'failed', 'gsi_only')`},
+	// An event game keeps its category even when the player couldn't be found in it, as in one that was
+	// only watched, so it isn't unsorted.
+	{"Unsorted", `record_kind = 'match' AND enrichment_state IN ('pending', 'failed', 'gsi_only')
+		AND (lobby_type IS NULL OR lobby_type <> 12)
+		AND (game_mode IS NULL OR game_mode <> 19)`},
 }
 
 func findBucket(key string) (bucket, bool) {

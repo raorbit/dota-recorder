@@ -260,6 +260,12 @@ func (e *Enricher) fullEnrich(ctx context.Context, row store.Match, dotaMatchID 
 
 	me := e.ourPlayer(match, *accountID, row.Hero)
 	if me == nil {
+		if match.isEventGame() {
+			// Watched rather than played, most likely. The category needs only the lobby and mode.
+			if err := e.store.SetMatchType(ctx, row.ID, match.LobbyType, match.GameMode); err != nil {
+				return err
+			}
+		}
 		recordedSlug := heroSlug(row.Hero)
 		if recordedSlug != "" && !e.heroes.knownSlugs[recordedSlug] {
 			// The hero we recorded is newer than the bundled table, so our anonymized row hides behind an
