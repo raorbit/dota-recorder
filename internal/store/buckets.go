@@ -15,7 +15,8 @@ type bucket struct {
 
 // eventPredicate picks out a seasonal event game, such as Midway. OpenDota marks one with the event
 // lobby (12), the event game mode (19), or both, so either is enough. The retention sweep evicts these
-// first. It is NULL, so not true, for a match that hasn't been enriched.
+// first. It is NULL, so not true, for a match whose lobby and mode aren't known yet; an event game whose
+// enrichment failed has them, so it counts.
 const eventPredicate = `lobby_type = 12 OR game_mode = 19`
 
 // buckets are not a partition. A match that hasn't been enriched only ever shows under Unsorted and
