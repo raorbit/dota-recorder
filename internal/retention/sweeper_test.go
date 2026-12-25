@@ -88,6 +88,7 @@ func TestAnUnstarredEventRecordingIsSweptBeforeAnOlderOne(t *testing.T) {
 	}
 	insertEvent("starred.mp4", true, 2_000)
 	event := insertEvent("event.mp4", false, 3_000)
+	f.now.Store(3_000 + recentMatchMS + 1) // the event game is just over a week old
 
 	result := f.sweep(f.sweeper())
 
@@ -96,6 +97,28 @@ func TestAnUnstarredEventRecordingIsSweptBeforeAnOlderOne(t *testing.T) {
 	}
 	if !exists(f.at("ranked.mp4")) || f.match(older).VideoPath == "" || !exists(f.at("starred.mp4")) {
 		t.Fatal("the older recording and the starred event game should be kept")
+	}
+}
+
+func TestALossFromTheLastWeekOutlivesAnOlderWin(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	win := f.seed("win.mp4", "win.jpg", gib, 1_000, false)
+	sparseFile(t, f.at("loss.mp4"), gib)
+	size, playedAt := gib, int64(2_000)
+	loss, err := f.db.InsertMatch(ctx, store.NewMatch{
+		RecordKind: "match", EnrichmentState: "enriched", Result: "loss",
+		PlayedAt: &playedAt, VideoPath: f.at("loss.mp4"), FileSizeBytes: &size, CreatedAt: playedAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.now.Store(playedAt + recentMatchMS) // exactly a week old, so still recent, and the win isn't
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{win}) || f.match(loss).VideoPath == "" || !exists(f.at("loss.mp4")) {
+		t.Fatalf("deleted = %v, want only the older win %d", result.DeletedIDs, win)
 	}
 }
 

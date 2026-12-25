@@ -212,7 +212,7 @@ func TestMatchSweepCandidatesAreUnstarredWithAVideoOldestFirst(t *testing.T) {
 	insertSweepMatch(t, s, `C:\vods\star.mp4`, "", nil, true, 500)
 	insertSweepMatch(t, s, "", "", nil, false, 100)
 
-	candidates, err := s.FindMatchSweepCandidates(ctx)
+	candidates, err := s.FindMatchSweepCandidates(ctx, math.MaxInt64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,7 +246,7 @@ func TestMatchSweepCandidatesPutEventGamesThenLossesThenTheOldestFirst(t *testin
 	eventOldLoss := insert(nil, n(19), "loss", false, 6_000)
 	insert(n(12), n(19), "loss", true, 500)
 
-	candidates, err := s.FindMatchSweepCandidates(ctx)
+	candidates, err := s.FindMatchSweepCandidates(ctx, math.MaxInt64)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,6 +255,38 @@ func TestMatchSweepCandidatesPutEventGamesThenLossesThenTheOldestFirst(t *testin
 		got = append(got, m.ID)
 	}
 	if want := []int64{eventOldLoss, eventNewLoss, eventUnknown, eventWin, oldLoss, newLoss, unenriched, win}; !slices.Equal(got, want) {
+		t.Fatalf("candidates = %v, want %v", got, want)
+	}
+}
+
+func TestMatchSweepCandidatesPutRecentMatchesLastOldestFirst(t *testing.T) {
+	s := openMigratedForTest(t)
+	insert := func(lobbyType int, result string, playedAt int64) int64 {
+		t.Helper()
+		id, err := s.InsertMatch(ctx, NewMatch{
+			RecordKind: "match", EnrichmentState: "enriched", LobbyType: &lobbyType, Result: result,
+			PlayedAt: &playedAt, VideoPath: `C:\vods\a.mp4`, CreatedAt: playedAt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	recentEventLoss := insert(12, "loss", 7_000)
+	recentLoss := insert(7, "loss", 6_000)
+	recentWin := insert(7, "win", 5_000) // at the cutoff
+	oldWin := insert(7, "win", 4_999)
+	oldLoss := insert(7, "loss", 4_000)
+
+	candidates, err := s.FindMatchSweepCandidates(ctx, 5_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, m := range candidates {
+		got = append(got, m.ID)
+	}
+	if want := []int64{oldLoss, oldWin, recentWin, recentLoss, recentEventLoss}; !slices.Equal(got, want) {
 		t.Fatalf("candidates = %v, want %v", got, want)
 	}
 }

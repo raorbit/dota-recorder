@@ -86,7 +86,8 @@ export function StorageSection({
           </label>
           <p className="rec-desc">
             Disk budget for the recording drive. Unstarred recordings are removed across all drives:
-            event games first, then losses, then the oldest.
+            event games first, then losses, then the oldest. The last 7 days go only when nothing
+            older is left.
           </p>
         </div>
         <div className="rec-control rec-capfield">

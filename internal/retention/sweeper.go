@@ -1,6 +1,7 @@
 // Package retention keeps recordings inside the user's disk budgets. The sweeper deletes
 // unstarred recordings, then clips, while stored video is over the sum of every drive's cap, and warns
-// when the video drive runs low. Event games go first, then losses, then the oldest. The archiver
+// when the video drive runs low. Event games go first, then losses, then the oldest, and the last
+// week's recordings only after all of those. The archiver
 // moves the oldest recordings off the active drive onto the archive drives when the active drive alone
 // is over its cap. Both run under the storage maintenance lock shared with everything else that moves
 // or deletes recordings.
@@ -39,6 +40,10 @@ const (
 	// a sweep, which is mid-way through a starred recording being cut and pasted to a slow USB drive.
 	missConfirmationMinAgeMS = 30 * 60 * 1000
 
+	// recentMatchMS is how long a recording is kept out of the event and loss order: until it's this
+	// old it is evicted only once every older unstarred recording is gone.
+	recentMatchMS = 7 * 24 * 60 * 60 * 1000
+
 	sweepInitialDelay = time.Minute
 	sweepInterval     = time.Hour
 )
@@ -47,7 +52,7 @@ const (
 type Store interface {
 	FindAllMatches(ctx context.Context) ([]store.Match, error)
 	FindAllClips(ctx context.Context) ([]store.Clip, error)
-	FindMatchSweepCandidates(ctx context.Context) ([]store.Match, error)
+	FindMatchSweepCandidates(ctx context.Context, recentSinceMs int64) ([]store.Match, error)
 	FindClipSweepCandidates(ctx context.Context) ([]store.Clip, error)
 	ClaimMatchForSweep(ctx context.Context, id int64, videoPath string) (bool, error)
 	PruneSweptMatch(ctx context.Context, id int64, videoPath string) (bool, error)
@@ -196,7 +201,7 @@ func (s *Sweeper) Sweep(ctx context.Context) (SweepResult, error) {
 //
 // While stored video is over the budget it deletes unstarred recordings' files and nulls their
 // paths, keeping the rows, in FindMatchSweepCandidates' order: event games before the rest, losses
-// first in each, oldest first within that. Then it deletes the oldest unstarred clips, files and rows.
+// first in each, oldest first within that, and the last week's after all of them. Then it deletes the oldest unstarred clips, files and rows.
 // A file gone from a reachable drive counts as zero bytes from its first miss, but its row waits for a
 // later, aged miss. When any reachable file can't be measured the pass evicts nothing.
 func (s *Sweeper) SweepProtecting(ctx context.Context, protectedID int64) (SweepResult, error) {
@@ -224,7 +229,7 @@ func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResu
 		return emptyResult(total, capBytes), nil
 	}
 
-	candidates, err := s.store.FindMatchSweepCandidates(ctx)
+	candidates, err := s.store.FindMatchSweepCandidates(ctx, s.clock.WallMillis()-recentMatchMS)
 	if err != nil {
 		return SweepResult{}, err
 	}

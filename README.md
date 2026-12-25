@@ -145,8 +145,8 @@ app itself plus the Steam CDN, so even a bug can't exfiltrate to an arbitrary ho
 
 That's it. Start a match and it records. VODs land in `Videos\Dota2Rec` at roughly 2 GB
 per match on the default Stream/30 fps quality, and a 50 GB disk cap reclaims space from
-unstarred VODs: event games first, then losses, then the oldest. A swept match keeps its
-metadata and markers. Folder, quality, and cap are all adjustable in Settings.
+unstarred VODs: event games first, then losses, then the oldest, with the last 7 days kept
+until nothing older is left. A swept match keeps its metadata and markers. Folder, quality, and cap are all adjustable in Settings.
 
 Uninstalling removes the app but never your data: recordings stay in `Videos\Dota2Rec`
 and the match database stays in `%APPDATA%\dota-recorder`.
