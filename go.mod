@@ -1,16 +1,16 @@
 module github.com/raorbit/dota-recorder-go
 
-go 1.26.0
+go 1.26.12
 
 require (
 	github.com/andreykaipov/goobs v1.11.1
-	github.com/coder/websocket v1.8.14
+	github.com/coder/websocket v1.8.16
 	github.com/gorilla/websocket v1.5.3
 	github.com/wailsapp/wails/v3 v3.1.0
 	github.com/yusufpapurcu/wmi v1.2.4
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.51.0
 	gopkg.in/natefinch/lumberjack.v2 v2.2.1
-	modernc.org/sqlite v1.62.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
