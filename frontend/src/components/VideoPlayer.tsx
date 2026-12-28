@@ -590,7 +590,9 @@ export function VideoPlayer({
       const created = await createClip(matchId, { startOffsetS, endOffsetS });
       // Bump so an in-flight clip fetch can't resolve afterward and drop the just-created row.
       clipFetchTokenRef.current++;
-      setClips((prev) => [...prev, created]);
+      // The core announces the clip before it answers, so a clip.created refresh may have listed it
+      // already. Keep that row: it is at least as fresh as this one.
+      setClips((prev) => (prev.some((c) => c.id === created.id) ? prev : [...prev, created]));
       setClipRange(null);
     } catch {
       /* leave clip mode armed so the user can retry */
