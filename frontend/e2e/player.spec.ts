@@ -239,6 +239,31 @@ test.describe('clips', () => {
     await expect(library.tabCount('Clips')).toHaveText('1');
   });
 
+  // The core announces a new clip before it answers the cut, so the strip can already list the clip
+  // when the answer brings it again.
+  test('a new clip shows once when its announcement beats the answer', async ({
+    core,
+    library,
+    player,
+  }) => {
+    core.matches = [rankedMatch(1, { hero: 'npc_dota_hero_axe' })];
+    await library.open();
+    await library.row('Axe').click();
+    await player.waitUntilLoaded();
+    await player.jumpTo(20);
+    await player.scissors.click();
+
+    const answer = core.holdClipAnswer();
+    await player.confirmClip.click();
+    await expect(player.clipStrip).toHaveCount(1);
+    await expect(player.clipHandles).toHaveCount(2);
+
+    // The handles go away once the answer is in.
+    answer();
+    await expect(player.clipHandles).toHaveCount(0);
+    await expect(player.clipStrip).toHaveCount(1);
+  });
+
   test('dragging a handle changes where the clip ends', async ({ page, core, library, player }) => {
     core.matches = [rankedMatch(1, { hero: 'npc_dota_hero_axe' })];
     await library.open();

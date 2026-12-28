@@ -59,6 +59,7 @@ export class FakeCore {
   private readonly sockets = new Set<WebSocketRoute>();
   private readonly answers = new Map<string, Answer>();
   private reachable = true;
+  private clipAnswerHeld: Promise<void> = Promise.resolve();
 
   async start(page: Page): Promise<void> {
     // What the desktop shell gives the window. In a plain browser there is no shell, so the app's own
@@ -85,6 +86,16 @@ export class FakeCore {
   // Answer the next matching call differently: core.answerNext('DELETE /matches/1', 'queue').
   answerNext(call: string, answer: Answer): void {
     this.answers.set(call, answer);
+  }
+
+  // Make the core slow to answer a cut, until the returned function is called. Meanwhile the new clip
+  // is already announced and listed.
+  holdClipAnswer(): () => void {
+    let release = (): void => {};
+    this.clipAnswerHeld = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return release;
   }
 
   // Push a live message to the window, as the core does when something happens.
@@ -226,10 +237,11 @@ export class FakeCore {
       case 'POST enrich':
         return json(route, 200, this.updateMatch(id, { enrichmentState: 'pending' }));
       case 'POST clips': {
+        // The core announces the clip before it answers (internal/clip/service.go).
         const created = this.addPendingClip(id, body);
-        await json(route, 202, created);
         this.send('clip.created', created);
-        return;
+        await this.clipAnswerHeld;
+        return json(route, 202, created);
       }
       default:
         return fail(route, 404, `The fake core has no ${method} ${rest} for a match`);
