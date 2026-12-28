@@ -12,7 +12,14 @@ import globals from 'globals';
 export default js.config(
   {
     // Build output, dependencies, declaration files and the Wails-generated bindings never lint.
-    ignores: ['dist/**', 'node_modules/**', 'bindings/**', '**/*.d.ts'],
+    ignores: [
+      'dist/**',
+      'playwright-report/**',
+      'test-results/**',
+      'node_modules/**',
+      'bindings/**',
+      '**/*.d.ts',
+    ],
   },
   // Base recommended set for every TS/TSX file. no-explicit-any stays a warning (the wire
   // types in client.ts narrow JSON with a few casts); unused args prefixed `_` are allowed.
@@ -54,6 +61,17 @@ export default js.config(
     rules: {
       '@typescript-eslint/no-non-null-assertion': 'off',
       '@typescript-eslint/no-explicit-any': 'off',
+    },
+  },
+  // Browser tests: a box or row the test has just waited for is known to be there.
+  {
+    files: ['e2e/**/*.ts'],
+    rules: {
+      '@typescript-eslint/no-non-null-assertion': 'off',
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_', varsIgnorePattern: '^_' },
+      ],
     },
   },
   // Must be LAST: turns off every rule that would collide with Prettier's formatting.
