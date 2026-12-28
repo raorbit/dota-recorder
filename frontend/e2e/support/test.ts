@@ -14,7 +14,9 @@ export const test = base.extend<{
     page.on('pageerror', (error) => crashes.push(error.message));
     await core.start(page);
     await use(core);
-    // A call still on its way when a test ends is not a failure.
+    // Leave the app before taking the stand-in away, or a late call could go to a real recorder on
+    // this PC. A call still on its way at that point is not a failure.
+    await page.goto('about:blank');
     await page.unrouteAll({ behavior: 'ignoreErrors' });
     // True of every test: the app never crashed, and never called the core without its token.
     expect(crashes, 'errors thrown by the app').toEqual([]);

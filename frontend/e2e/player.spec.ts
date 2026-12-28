@@ -87,8 +87,11 @@ test.describe('playing a recording', () => {
   test('clicking the bar goes to that moment', async ({ player }) => {
     // Two thirds along, where no marker is in the way.
     const { width, height } = (await player.scrubBar.boundingBox())!;
-    await player.scrubBar.click({ position: { x: (width * 2) / 3, y: height / 2 } });
-    await player.expectTime((VOD_SECONDS * 2) / 3);
+    const target = await player.jumpTargetOf(() =>
+      player.scrubBar.click({ position: { x: (width * 2) / 3, y: height / 2 } }),
+    );
+    // To the nearest half second: a pixel of the bar is a little under a tenth of one.
+    expect(target).toBeCloseTo((VOD_SECONDS * 2) / 3, 0);
   });
 
   test('mutes and unmutes', async ({ player }) => {
@@ -115,21 +118,20 @@ test.describe('playing a recording', () => {
     for (const [title, kind, seconds] of kinds) {
       await expect(player.marker(title)).toHaveAttribute('data-kind', kind);
       const box = (await player.marker(title).boundingBox())!;
-      // Placed by the video's 60 s, not OpenDota's 40 s. The marker is a few pixels wide.
-      expect((box.x - bar.x) / bar.width).toBeCloseTo(seconds / VOD_SECONDS, 1);
+      // Placed by the video's 60 s, not OpenDota's 40 s, to within a third of a second.
+      expect((box.x - bar.x) / bar.width).toBeCloseTo(seconds / VOD_SECONDS, 2);
     }
   });
 
   test('clicking a death plays from five seconds before it', async ({ player }) => {
-    await player.marker('death · 0:20').click();
-    await player.expectTime(25);
-    expect(await player.isPaused()).toBe(false);
+    expect(await player.jumpTargetOf(() => player.marker('death · 0:20').click())).toBe(25);
+    await expect(player.pauseButton).toBeVisible();
   });
 
   test('a marker in the first seconds plays from the start', async ({ player }) => {
-    await player.marker('death · -0:07').click();
-    await player.expectTime(0);
-    expect(await player.isPaused()).toBe(false);
+    await player.jumpTo(20);
+    expect(await player.jumpTargetOf(() => player.marker('death · -0:07').click())).toBe(0);
+    await expect(player.pauseButton).toBeVisible();
   });
 });
 

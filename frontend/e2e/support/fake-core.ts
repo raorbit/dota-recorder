@@ -15,7 +15,6 @@ import type {
   PauseSpan,
   StatusSnapshot,
 } from '../../src/api/client';
-import { matchesBucket, type Bucket } from '../../src/store/buckets';
 
 const CORE_URL = 'http://127.0.0.1:3224';
 const TEST_VOD = readFileSync(new URL('../media/test-vod.webm', import.meta.url));
@@ -30,7 +29,7 @@ export interface RecordedRequest {
 }
 
 // What the core should answer instead of doing as it was asked: refuse with an error, or take a
-// delete and do it later.
+// recording's delete and do it later.
 type Answer = { readonly status: number; readonly message: string } | 'queue';
 
 export class FakeCore {
@@ -101,7 +100,9 @@ export class FakeCore {
   // Finish a delete that was queued, and tell the window.
   finishDelete(matchId: number): void {
     const outcome = this.removeRecording(matchId);
+    this.status = { ...this.status, deletes: { matchIds: [], clipIds: [] } };
     this.send('match.deleted', { id: matchId, outcome });
+    this.send('status', this.status);
   }
 
   // The core stops answering and drops its connections, until comeBack().
@@ -157,7 +158,12 @@ export class FakeCore {
 
     const answer = this.answers.get(call);
     this.answers.delete(call);
-    if (answer === 'queue') return json(route, 202, { outcome: 'queued' });
+    if (answer === 'queue') {
+      // The core lists the deletes it still has to do in its status.
+      const matchId = Number(url.pathname.split('/')[2]);
+      this.setStatus({ deletes: { matchIds: [matchId], clipIds: [] } });
+      return json(route, 202, { outcome: 'queued' });
+    }
     if (answer !== undefined) return fail(route, answer.status, answer.message);
 
     switch (call) {
@@ -183,7 +189,7 @@ export class FakeCore {
     return fail(route, 404, `The fake core has no ${call}`);
   }
 
-  private handleMatch(
+  private async handleMatch(
     route: Route,
     method: string,
     id: number,
@@ -211,14 +217,20 @@ export class FakeCore {
         return json(
           route,
           200,
-          this.clips.filter((c) => c.parentMatchId === id),
+          this.clips
+            .filter((c) => c.parentMatchId === id)
+            .sort((a, b) => a.startOffsetS - b.startOffsetS || a.id - b.id),
         );
       case 'GET video/stream':
         return match.videoPath === null ? fail(route, 404, 'No video') : video(route);
       case 'POST enrich':
         return json(route, 200, this.updateMatch(id, { enrichmentState: 'pending' }));
-      case 'POST clips':
-        return json(route, 202, this.addPendingClip(id, body));
+      case 'POST clips': {
+        const created = this.addPendingClip(id, body);
+        await json(route, 202, created);
+        this.send('clip.created', created);
+        return;
+      }
       default:
         return fail(route, 404, `The fake core has no ${method} ${rest} for a match`);
     }
@@ -292,18 +304,29 @@ export class FakeCore {
     return created;
   }
 
+  // The core's own rules, copied by hand from internal/store/buckets.go. Using the app's version here
+  // would hide a mistake in it: the badge and the list would be wrong together.
   private counts(): BucketCounts {
-    const count = (bucket: Bucket): number =>
-      this.matches.filter((m) => matchesBucket(m, bucket)).length;
+    const count = (rule: (m: MatchSummary) => boolean): number => this.matches.filter(rule).length;
+    const isEvent = (m: MatchSummary): boolean => m.lobbyType === 12 || m.gameMode === 19;
+    const isEnriched = (m: MatchSummary): boolean => m.enrichmentState === 'enriched';
     return {
-      ranked: count('ranked'),
-      unranked: count('unranked'),
-      turbo: count('turbo'),
-      abilityDraft: count('abilityDraft'),
-      event: count('event'),
-      manual: count('manual'),
+      ranked: count((m) => isEnriched(m) && m.lobbyType === 7),
+      unranked: count(
+        (m) =>
+          isEnriched(m) &&
+          m.recordKind === 'match' &&
+          m.lobbyType !== 7 &&
+          !isEvent(m) &&
+          m.gameMode !== 23 &&
+          m.gameMode !== 18,
+      ),
+      turbo: count((m) => m.gameMode === 23),
+      abilityDraft: count((m) => m.gameMode === 18),
+      event: count(isEvent),
+      manual: count((m) => m.recordKind === 'manual'),
       clips: this.clips.length,
-      unsorted: count('unsorted'),
+      unsorted: count((m) => m.recordKind === 'match' && !isEnriched(m) && !isEvent(m)),
     };
   }
 }

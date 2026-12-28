@@ -168,13 +168,24 @@ export class PlayerScreen {
     await this.expectTime(seconds);
   }
 
-  // The playhead is at `seconds`, or up to two seconds past it when the video is playing on.
+  // Where a paused video stands.
   async expectTime(seconds: number): Promise<void> {
     await expect
-      .poll(async () => {
-        const now = await this.currentTime();
-        return now >= seconds - 0.1 && now <= seconds + 2;
-      }, `playhead at ${seconds} s`)
-      .toBe(true);
+      .poll(() => this.currentTime(), 'playhead of the paused video')
+      .toBeCloseTo(seconds, 1);
+  }
+
+  // Does `action` and returns where it sent the playhead. Reading the time afterwards wouldn't do for
+  // an action that also starts playback: by then the video has moved on.
+  async jumpTargetOf(action: () => Promise<void>): Promise<number> {
+    await this.video.evaluate((v: HTMLVideoElement) => {
+      delete v.dataset.jumpedTo;
+      v.addEventListener('seeking', () => (v.dataset.jumpedTo = String(v.currentTime)), {
+        once: true,
+      });
+    });
+    await action();
+    await expect(this.video).toHaveAttribute('data-jumped-to');
+    return Number(await this.video.getAttribute('data-jumped-to'));
   }
 }
