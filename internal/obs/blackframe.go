@@ -14,6 +14,11 @@ const (
 	// blackCheckDelay lets the game-capture hook and the encoder settle.
 	blackCheckDelay = 8 * time.Second
 
+	// A loading screen or a fade can be black for a moment, so one dark sample proves
+	// nothing. Only this many in a row, this far apart, do.
+	blackSamples    = 3
+	blackRetryDelay = 5 * time.Second
+
 	// blackLumaThreshold is the mean luminance (0 to 255) below which the capture counts as black. It's
 	// deliberately low: an unhooked capture is uniform zero, while a live Dota frame, even at night,
 	// keeps a bright HUD and minimap.
@@ -40,6 +45,8 @@ type BlackFrameGuard struct {
 
 	mu      sync.Mutex
 	pending *time.Timer
+	// dark counts the samples in a row that came back black since the check was armed.
+	dark int
 }
 
 // NewBlackFrameGuard returns a guard that samples through the controller. A nil publisher is allowed.
@@ -58,6 +65,7 @@ func (g *BlackFrameGuard) ArmCheck() {
 	if g.pending != nil {
 		g.pending.Stop()
 	}
+	g.dark = 0
 	g.pending = time.AfterFunc(blackCheckDelay, g.runCheck)
 }
 
@@ -82,6 +90,9 @@ func (g *BlackFrameGuard) runCheck() {
 		return
 	}
 	if luma < blackLumaThreshold {
+		if g.sampleAgain() {
+			return
+		}
 		g.health.SetCaptureBlack(true)
 		g.log.Warn("obs: capture appears black: the Dota window is not being captured, so this recording will be a black screen",
 			"mean_luma", fmt.Sprintf("%.2f", luma), "threshold", blackLumaThreshold)
@@ -92,6 +103,19 @@ func (g *BlackFrameGuard) runCheck() {
 	}
 	g.health.SetCaptureBlack(false)
 	g.log.Debug("obs: black-frame check ok", "mean_luma", fmt.Sprintf("%.2f", luma))
+}
+
+// sampleAgain counts a dark sample and schedules the next one, or reports false once there have been
+// enough of them.
+func (g *BlackFrameGuard) sampleAgain() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.dark++
+	if g.dark >= blackSamples {
+		return false
+	}
+	g.pending = time.AfterFunc(blackRetryDelay, g.runCheck)
+	return true
 }
 
 // sampleProgramSceneLuma measures the scene rather than the Game Capture source, because an unhooked

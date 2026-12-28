@@ -578,7 +578,16 @@ func TestRunCheckFlagsAndPublishesWhenBlackWhileRecording(t *testing.T) {
 	health.SetRecording(true)
 	publisher := &countingPublisher{}
 
-	newGuard(health, publisher, 0.4, true).runCheck()
+	guard := newGuard(health, publisher, 0.4, true)
+	defer guard.Stop()
+
+	for range blackSamples - 1 { // a fade to black looks the same, so it takes several
+		guard.runCheck()
+		if health.IsCaptureBlack() {
+			t.Fatal("flagged too soon")
+		}
+	}
+	guard.runCheck()
 
 	if !health.IsCaptureBlack() || publisher.calls.Load() != 1 {
 		t.Fatalf("black = %v, published = %d", health.IsCaptureBlack(), publisher.calls.Load())
