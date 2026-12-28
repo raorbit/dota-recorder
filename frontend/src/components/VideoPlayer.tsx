@@ -19,6 +19,7 @@ import { markerSeekTarget, shouldShowVodOverlay } from '../lib/marker-overlay';
 import { SPACE_OWNING_TARGETS, shouldSpaceTogglePlayback } from '../lib/playback-hotkeys';
 import {
   shouldShowNoVideoPlaceholder,
+  noVideoPlaceholder,
   libraryEventRemovesVideo,
   afterStripClipDelete,
   releaseVideo,
@@ -457,9 +458,9 @@ export function VideoPlayer({
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  const caption = match
-    ? `${heroDisplayName(match.hero)} · ${bucketLabelOf(match)}`
-    : 'Storm Spirit · Mid · 38:12';
+  // Null with nothing selected: there is no match to name.
+  const caption = match ? `${heroDisplayName(match.hero)} · ${bucketLabelOf(match)}` : null;
+  const placeholder = noVideoPlaceholder(caption);
 
   // Seek the <video> to a marker's video offset. Harmless no-op on an empty /
   // seeded video element (no src, no duration) thanks to the try/catch + finite
@@ -807,8 +808,8 @@ export function VideoPlayer({
           is playing a clip still has video on screen, so the placeholder must not paint over it. */}
       {shouldShowNoVideoPlaceholder(hasVideo, activeClipId) && (
         <div className="vp-placeholder">
-          <div className="vp-placeholder-tag">[ no video · recording removed ]</div>
-          <div className="vp-placeholder-sub">{caption}</div>
+          <div className="vp-placeholder-tag">{placeholder.tag}</div>
+          <div className="vp-placeholder-sub">{placeholder.sub}</div>
         </div>
       )}
 
