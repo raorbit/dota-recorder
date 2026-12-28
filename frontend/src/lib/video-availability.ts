@@ -2,9 +2,9 @@
 // from its strip still changes once it finishes. Kept React/DOM-free so it unit-tests in plain Node
 // (see video-availability.test.ts); VideoPlayer.tsx is a thin consumer.
 
-// Whether to render the "no video · recording removed" placeholder. Show it ONLY when there is neither
-// a playable full VOD nor a clip currently playing: a swept/pruned match (no VOD) that is playing a
-// CLIP still has something on screen, so the placeholder must not paint over it.
+// Whether to render the player's placeholder (its words are noVideoPlaceholder's). Show it ONLY when
+// there is neither a playable full VOD nor a clip currently playing: a swept/pruned match (no VOD)
+// that is playing a CLIP still has something on screen, so the placeholder must not paint over it.
 //   hasVod       — the full-VOD stream is available (videoUrl !== null)
 //   activeClipId — the clip the media element is playing, or null when over the full VOD
 export function shouldShowNoVideoPlaceholder(
@@ -12,6 +12,22 @@ export function shouldShowNoVideoPlaceholder(
   activeClipId: number | null,
 ): boolean {
   return !hasVod && activeClipId === null;
+}
+
+// What that placeholder says. Every start of the app opens with nothing selected, and that is not a
+// recording whose video is gone: it gets its own words, never "removed" and never a match's name.
+//   caption — the open match's caption, or null when no match is selected
+export function noVideoPlaceholder(caption: string | null): {
+  readonly tag: string;
+  readonly sub: string;
+} {
+  if (caption === null) {
+    return {
+      tag: '[ no recording selected ]',
+      sub: 'Select a recording below to play it',
+    };
+  }
+  return { tag: '[ no video · recording removed ]', sub: caption };
 }
 
 // Whether a retention.swept frame's payload pruned the given match's VOD — i.e. its `deletedIds` array
