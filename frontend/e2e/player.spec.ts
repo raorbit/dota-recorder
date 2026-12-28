@@ -264,6 +264,47 @@ test.describe('clips', () => {
     await expect(player.clipStrip).toHaveCount(1);
   });
 
+  test('a clip stays with its match when another is opened before the answer', async ({
+    page,
+    core,
+    library,
+    player,
+  }) => {
+    core.matches = [
+      rankedMatch(1, { hero: 'npc_dota_hero_axe' }),
+      rankedMatch(2, { hero: 'npc_dota_hero_lina' }),
+    ];
+    core.clips = [clip(1, 2, { label: 'Lina clip' })];
+    await library.open();
+    await library.row('Axe').click();
+    await player.waitUntilLoaded();
+    await player.jumpTo(20);
+    await player.scissors.click();
+
+    const answer = core.holdClipAnswer();
+    const answered = page.waitForResponse((r) => r.request().method() === 'POST');
+    await player.confirmClip.click();
+    await library.row('Lina').click();
+    await expect(player.title).toHaveText('Lina · Ranked');
+    await player.waitUntilLoaded();
+    await expect(player.clipStrip).toHaveCount(1);
+    await player.scissors.click();
+    await expect(player.clipHandles).toHaveCount(2);
+
+    // Nothing on the page should change, so give the app a moment to get it wrong.
+    answer();
+    await (await answered).finished();
+    await page.evaluate(() => new Promise((done) => setTimeout(done, 200)));
+    await expect(player.clipStrip).toHaveCount(1);
+    await expect(player.clipStrip).toContainText('Lina clip');
+    await expect(player.clipHandles).toHaveCount(2);
+
+    await library.row('Axe').click();
+    await expect(player.title).toHaveText('Axe · Ranked');
+    await expect(player.clipStrip).toHaveCount(1);
+    await expect(player.clipStrip).toContainText('10s');
+  });
+
   test('dragging a handle changes where the clip ends', async ({ page, core, library, player }) => {
     core.matches = [rankedMatch(1, { hero: 'npc_dota_hero_axe' })];
     await library.open();
