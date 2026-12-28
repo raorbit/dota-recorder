@@ -191,7 +191,7 @@ export function VideoPlayer({
   const matchIdRef = useRef<number | null>(matchId);
   // Counts every change of the open match, so onDeleteClip can tell the match it was asked from
   // apart from the same match left and opened again while the delete waited (see
-  // afterStripClipDelete).
+  // afterStripClipDelete), and onConfirmClip can tell that its match is no longer the open one.
   const selectionRef = useRef(0);
 
   // Self-contained per-selection fetch: markers + detail (for durationS + video
@@ -585,9 +585,13 @@ export function VideoPlayer({
     const startOffsetS = Math.min(clipRange.inS, clipRange.outS);
     const endOffsetS = Math.max(clipRange.inS, clipRange.outS);
     if (endOffsetS - startOffsetS <= 0) return; // degenerate window — nothing to cut
+    const askedIn = selectionRef.current;
     setCreatingClip(true);
     try {
       const created = await createClip(matchId, { startOffsetS, endOffsetS });
+      // Another match was opened before the core answered. The clip is saved under its own match, so
+      // leave this one's strip, its clip fetch and its scissors alone.
+      if (selectionRef.current !== askedIn) return;
       // Bump so an in-flight clip fetch can't resolve afterward and drop the just-created row.
       clipFetchTokenRef.current++;
       // The core announces the clip before it answers, so a clip.created refresh may have listed it
@@ -597,7 +601,7 @@ export function VideoPlayer({
     } catch {
       /* leave clip mode armed so the user can retry */
     } finally {
-      setCreatingClip(false);
+      if (selectionRef.current === askedIn) setCreatingClip(false);
     }
   }
 
