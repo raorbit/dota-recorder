@@ -84,6 +84,9 @@ func gameCaptureSettings() map[string]any {
 		"capture_mode": captureModeWindow,
 		"window":       gameCaptureWindowMatch,
 		"priority":     windowPriorityExe,
+		// The hook copies inside the game, by default every frame it draws. This keeps it to what the
+		// recording needs, so a game at 240 fps isn't made to do eight times the work.
+		"limit_framerate": true,
 	}
 }
 
