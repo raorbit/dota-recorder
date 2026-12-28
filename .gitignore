@@ -12,6 +12,10 @@ coverage/
 # Frontend build output
 frontend/dist/
 
+# Browser test output
+frontend/playwright-report/
+frontend/test-results/
+
 # Environment / secrets
 .env
 .env.*
