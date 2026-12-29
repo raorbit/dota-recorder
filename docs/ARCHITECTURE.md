@@ -118,7 +118,7 @@ renderer's client code is unchanged apart from the port.
 | ------------------------------------------------------ | ----- | ------------------------------------------------------------------ |
 | `GET /health`                                          | M0    | version, schema version                                            |
 | `GET /status`, `GET /ws`                               | M2    | one snapshot source for both; a status frame every 5 s             |
-| `POST /recording/stop`                                 | M2    | force-finalize, and stop an output the machine lost track of       |
+| `POST /recording/stop`                                 | M2    | finalize, skip the rest of the match, stop an output it lost track of |
 | `GET /matches`, `/matches/{id}`, `/markers`, `/pauses` | M2    | filters: `bucket`, `result`, `q`, `from`, `to`                     |
 | `PATCH`, `DELETE /matches/{id}`                        | M2    | star; delete under the lock, files before rows, or 202 queued      |
 | `GET /matches/{id}/video/stream`                       | M2    | HTTP Range, capped at 4 MB a response                              |

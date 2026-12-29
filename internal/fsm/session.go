@@ -41,6 +41,10 @@ type session struct {
 	heroDemo        bool
 	mapIdentitySeen bool
 
+	// menuSinceNanos is when Dota was first seen in its menu, valid while inMenu.
+	inMenu         bool
+	menuSinceNanos int64
+
 	outputBytesSeen   bool
 	outputBytes       int64
 	outputGrewAtNanos int64
@@ -66,6 +70,23 @@ func (s *session) observeOutputBytes(bytes, nowNanos int64) int64 {
 		return 0
 	}
 	return (nowNanos - s.outputGrewAtNanos) / 1_000_000
+}
+
+// menuMillis is how long Dota has been in its menu as of frame, 0 while it isn't. Only a frame that
+// names its map ends the stay: a heartbeat, with no map and no player, says nothing either way.
+func (s *session) menuMillis(frame *gsi.Frame) int64 {
+	if frame.MapName != "" {
+		s.inMenu = false
+		return 0
+	}
+	if isMenu(frame) && !s.inMenu {
+		s.inMenu = true
+		s.menuSinceNanos = frame.MonotonicNanos
+	}
+	if !s.inMenu {
+		return 0
+	}
+	return (frame.MonotonicNanos - s.menuSinceNanos) / 1_000_000
 }
 
 func (s *session) hasOpenPause() bool {

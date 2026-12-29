@@ -202,7 +202,8 @@ func (s *Server) patchMatch(w http.ResponseWriter, r *http.Request) error {
 //
 // A recording that came with an imported library is refused with a 409 and nothing changes (see
 // refuseImportedMatch). It is refused here, before the queue, so that a selection of them is answered
-// at once and the window can say how many were left; the delete under the lock asks again.
+// at once and the window can say how many were left; the delete under the lock asks again. So is one
+// whose video can't be unlinked (see deleteVideo).
 func (s *Server) deleteMatch(w http.ResponseWriter, r *http.Request) error {
 	id, err := pathID(r)
 	if err != nil {
@@ -251,8 +252,11 @@ func (s *Server) deleteMatchUnderLock(ctx context.Context, id, createdAt int64) 
 	if err := s.refuseImportedMatch(ctx, match); err != nil {
 		return "", err
 	}
-	s.deleteFileQuietly(match.VideoPath, "match")
-	s.deleteFileQuietly(match.ThumbPath, "match")
+	if err := s.deleteVideo(match.VideoPath, "match"); err != nil {
+		return "", err
+	}
+	// Only logged when it fails: a stray thumbnail isn't worth keeping a row whose video is gone.
+	_ = s.deleteFile(match.ThumbPath, "match")
 	// Every other delete of a row holds the lock too, so the id still names this recording below.
 
 	clips, err := s.store.FindClipsByMatch(ctx, id)
@@ -272,27 +276,44 @@ func (s *Server) deleteMatchUnderLock(ctx context.Context, id, createdAt int64) 
 	return outcome, nil
 }
 
-// deleteFileQuietly unlinks a recording's file. A missing or locked file is logged and never blocks
-// the delete, and a path outside the storage roots, from a tampered row, is left alone: a delete must
-// not be able to remove an arbitrary file.
-func (s *Server) deleteFileQuietly(path, owner string) {
+// undeletableMessage follows "The recording was not deleted: " or "3 of 5 clips were not deleted: " in
+// the window's banner, so it reads for one and for many.
+const undeletableMessage = "Windows couldn't remove the video file. Another program may have it open; close it there and try again."
+
+// deleteVideo unlinks a recording's or a clip's video, and fails when the file is still there, in use
+// by another program most likely. The delete then stops with the row as it was. Without its row, a
+// recording left on disk would come back as a new match at the next launch, and a clip would stay
+// there for good with nothing pointing at it.
+func (s *Server) deleteVideo(path, owner string) error {
+	if err := s.deleteFile(path, owner); err != nil {
+		return &apiError{status: http.StatusConflict, message: undeletableMessage}
+	}
+	return nil
+}
+
+// deleteFile unlinks a file and returns, once logged, the error of one that couldn't be. A missing
+// file is no error. Nor is a path outside the storage roots, from a tampered row, which is left alone:
+// a delete must not be able to remove an arbitrary file.
+func (s *Server) deleteFile(path, owner string) error {
 	if strings.TrimSpace(path) == "" {
-		return
+		return nil
 	}
 	current := s.settings.Get()
 	if !settings.IsUnder(path, current.Roots()) {
 		s.log.Warn("bridge: not deleting a file outside the storage roots", "file", path, "owner", owner)
-		return
+		return nil
 	}
 	if current.IsReadOnly(path) {
 		// The delete of a row with such a file is refused before it gets here. This is the last
 		// guard, for a folder made read-only between that check and this line.
 		s.log.Warn("bridge: not deleting a file in a read-only folder", "file", path, "owner", owner)
-		return
+		return nil
 	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		s.log.Warn("bridge: could not delete a file", "file", path, "owner", owner, "err", err)
+		return err
 	}
+	return nil
 }
 
 func (s *Server) listMarkers(w http.ResponseWriter, r *http.Request) error {

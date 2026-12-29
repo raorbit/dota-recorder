@@ -74,7 +74,8 @@ window lifecycle, and the behaviors carried over from 0.1.x.
 ## Features
 
 - **Automatic recording** — detects match start from GSI and records in the background;
-  there's a stop button in the status card if you want to cut a recording short.
+  there's a stop button in the status card if you want to cut a recording short; the rest of
+  that match isn't recorded. A match you leave early is saved after two minutes in the menu.
 - **Death/kill markers** — diffs your own kills and deaths into timeline markers, so a
   click seeks the video to the right frame.
 - **Browse & review** — filter your match library, multi-select with shift/ctrl-click for

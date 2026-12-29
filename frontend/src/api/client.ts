@@ -455,7 +455,8 @@ export interface StopRecordingResult {
 // never sent POST_GAME (bot/custom/abandoned), where the recorder would otherwise stay
 // stuck in RECORDING. Also stops an OBS output the recorder lost track of (a finalize
 // whose StopRecord failed while OBS kept writing) — that too reports wasRecording=true.
-// Idempotent server-side: a no-op when nothing is recording.
+// The rest of the stopped match isn't recorded. Idempotent server-side: a no-op when nothing is
+// recording.
 export function stopRecording(): Promise<StopRecordingResult> {
   return postJson<StopRecordingResult>('/recording/stop');
 }
