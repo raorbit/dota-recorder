@@ -218,8 +218,10 @@ func (s *Server) deleteClipUnderLock(ctx context.Context, id, createdAt, parentM
 	if err := s.refuseImportedClip(ctx, clip); err != nil {
 		return err
 	}
-	s.deleteFileQuietly(clip.VideoPath, "clip")
-	s.deleteFileQuietly(clip.ThumbPath, "clip")
+	if err := s.deleteVideo(clip.VideoPath, "clip"); err != nil {
+		return err
+	}
+	_ = s.deleteFile(clip.ThumbPath, "clip")
 	// Every other delete of a row holds the lock too, so the id still names this clip here.
 	return s.store.DeleteClip(ctx, id)
 }

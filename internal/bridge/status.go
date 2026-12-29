@@ -134,7 +134,7 @@ func (s *Server) getStatus(w http.ResponseWriter, _ *http.Request) error {
 // Recorder is the part of the state machine the manual stop drives.
 type Recorder interface {
 	StateReader
-	ForceFinalize()
+	StopByUser()
 	StopOrphanedRecording() bool
 	// AutoEncoderFallbackFrom names the hardware encoder Auto swapped for x264 in this process, blank
 	// for none, and DropAutoEncoderFallback undoes that swap: the settings page shows the one and an
@@ -143,15 +143,15 @@ type Recorder interface {
 	DropAutoEncoderFallback()
 }
 
-// stopRecording is the user's way out of a match that never sends POST_GAME: a bot game or custom
-// lobby keeps posting menu frames, so the silence watchdog never trips. It also stops an output the
-// machine has lost track of, whose status card still says Recording and whose button has to work.
+// stopRecording cuts a recording short, and the rest of that match isn't recorded. It's also the way
+// out of a match that never sends POST_GAME, ahead of the state machine's own menu timeout. It stops an output the
+// machine has lost track of too, whose status card still says Recording and whose button has to work.
 func (s *Server) stopRecording(w http.ResponseWriter, _ *http.Request) error {
 	wasRecording := s.recorder.State() == fsm.StateRecording
 	if wasRecording {
 		s.log.Info("bridge: manual stop requested, finalizing the recording")
 	}
-	s.recorder.ForceFinalize()
+	s.recorder.StopByUser()
 	stoppedOrphan := s.recorder.StopOrphanedRecording()
 	// Without this the card keeps saying Recording until the next five-second tick.
 	s.hub.PublishStatus()

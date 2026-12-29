@@ -3,9 +3,9 @@
 //
 // Recording arms early, at hero selection or pre-game, so OBS's start latency can't clip the opening
 // of the match. GAME_IN_PROGRESS is also a valid entry, for launching mid-match, gated on the player
-// actually playing. POST_GAME, or a forced finalize from the watchdog, cuts the recording: thumbnail
-// before stop, then the match row and its markers and pauses in one transaction. Unknown game states
-// hold still, so the machine survives Dota client changes.
+// actually playing. POST_GAME, a while in the menu, the user's stop, or a forced finalize from the
+// watchdog cuts the recording: thumbnail before stop, then the match row and its markers and pauses in
+// one transaction. Unknown game states hold still, so the machine survives Dota client changes.
 package fsm
 
 import (
@@ -63,6 +63,12 @@ const (
 	// renderProbeIntervalMS spaces the probes of whether OBS can render. Starts are retried on every
 	// frame while a match waits to record, and a screenshot per frame is pointless.
 	renderProbeIntervalMS = 5_000
+
+	// menuLeaveMS is how long Dota may sit in its menu before the match it left counts as over. A
+	// match left early sends no POST_GAME, and the menu keeps posting frames, so the silence watchdog
+	// never trips. It leaves time to reconnect after a drop without splitting the recording. A later
+	// rejoin records the rest as a part of its own.
+	menuLeaveMS = 120_000
 
 	// logEvery spaces repeated lines out at the 10 Hz feed: one a minute, after the first.
 	logEvery = 600
@@ -269,6 +275,11 @@ type Machine struct {
 	state   atomic.Int32
 	session *session
 
+	// stopped is what identifies the match whose recording the user stopped, nil when none. Its frames
+	// keep coming, and any of them would start the recording again. It's in memory only: after a
+	// restart of the app a match still running is recorded.
+	stopped *session
+
 	// orphaned retains ownership of an output whose stop failed. It's set when finalize gives up with
 	// OBS still writing, and only ever written under mu. It's in memory only: an app quit loses it and
 	// the next boot's orphan scan adopts the file instead.
@@ -355,8 +366,10 @@ func (m *Machine) onFrame(frame gsi.Frame) {
 
 	switch m.State() {
 	case StateIdle:
-		// Checked for every idle frame so the log latch resets on the first non-demo one.
-		if m.demoBlocked(&frame) {
+		// Both checked for every idle frame: the log latch resets on the first non-demo one, and the
+		// user's stop ends with the first one of another match.
+		stoppedByUser := m.stoppedByUser(&frame)
+		if m.demoBlocked(&frame) || stoppedByUser {
 			return
 		}
 		if isArmState(gs) || (gs == stateGameInProgress && isPlaying(&frame)) {
@@ -366,13 +379,16 @@ func (m *Machine) onFrame(frame gsi.Frame) {
 		switch {
 		case gs == statePostGame:
 			m.finalizeRecording()
-		case m.shouldRollToNewRecording(&frame):
+		case isNewMatch(m.session, &frame):
 			m.log.Info("fsm: new match while recording, finalizing the current one first",
 				"state", frame.GameState, "match_id", frame.MatchID)
 			m.finalizeRecording()
 			if m.State() == StateIdle {
 				m.onFrame(frame)
 			}
+		case m.session.menuMillis(&frame) >= menuLeaveMS:
+			m.log.Info("fsm: the match was left for the menu, finalizing its recording")
+			m.finalizeRecording()
 		default:
 			m.tagAndObserve(frame)
 		}
@@ -389,6 +405,47 @@ func (m *Machine) ForceFinalize() {
 		m.log.Info("fsm: force-finalizing the recording in flight")
 		m.finalizeRecording()
 	}
+}
+
+// StopByUser finalizes the in-flight recording and leaves the rest of its match unrecorded: without
+// that, the match's next frame would start a new recording. A no-op when not recording.
+func (m *Machine) StopByUser() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.session
+	if m.State() != StateRecording || s == nil {
+		return
+	}
+	m.log.Info("fsm: the user stopped the recording; the rest of this match won't be recorded", "match_id", s.matchID)
+	m.stopped = &session{
+		matchID:               s.matchID,
+		reachedGameInProgress: s.reachedGameInProgress,
+		heroDemo:              s.heroDemo,
+		mapIdentitySeen:       s.mapIdentitySeen,
+	}
+	m.finalizeRecording()
+}
+
+// stoppedByUser reports whether an idle frame is still of the match whose recording the user stopped,
+// and forgets that match once another one begins. Leaving to the menu ends a game with no match id
+// (a Hero Demo, a local lobby), because nothing would tell it from the next one. A match with an id
+// can be rejoined, so it stays stopped.
+func (m *Machine) stoppedByUser(frame *gsi.Frame) bool {
+	s := m.stopped
+	if s == nil {
+		return false
+	}
+	sameID := s.matchID != 0 && frame.MatchID == s.matchID
+	if !sameID && (isNewMatch(s, frame) || (s.matchID == 0 && isMenu(frame))) {
+		m.stopped = nil
+		return false
+	}
+	// Stopped during the draft, the match goes on to get its id and reach GAME_IN_PROGRESS.
+	s.observe(frame)
+	if frame.GameState == stateGameInProgress {
+		s.reachedGameInProgress = true
+	}
+	return true
 }
 
 // SuperviseRecording heals a recording OBS has stopped writing. A recording counts as broken when
@@ -581,6 +638,12 @@ func isPlaying(frame *gsi.Frame) bool {
 	return frame.Activity == "playing"
 }
 
+// isMenu reports a frame from Dota's menu: no map block, and a player who is in the menu. A heartbeat
+// has no map block either, but no player.
+func isMenu(frame *gsi.Frame) bool {
+	return frame.MapName == "" && frame.GameState == gsi.UnknownState && frame.Activity == "menu"
+}
+
 // demoBlocked reports a Hero Demo with demo recording off. The setting is read per frame, so toggling
 // it applies at once. A demo already recording is untouched: this only guards the start.
 func (m *Machine) demoBlocked(frame *gsi.Frame) bool {
@@ -595,8 +658,8 @@ func (m *Machine) demoBlocked(frame *gsi.Frame) bool {
 	return true
 }
 
-func (m *Machine) shouldRollToNewRecording(frame *gsi.Frame) bool {
-	s := m.session
+// isNewMatch reports whether frame belongs to another match than the one s recorded.
+func isNewMatch(s *session, frame *gsi.Frame) bool {
 	if s == nil {
 		return false
 	}
