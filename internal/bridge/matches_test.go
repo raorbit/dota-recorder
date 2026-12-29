@@ -312,6 +312,34 @@ func TestDeletingAMatchWithMissingOrNoFilesStillRemovesTheRow(t *testing.T) {
 	}
 }
 
+// Without its row a recording still on disk would be adopted as a new match at the next launch.
+func TestDeletingAMatchWhoseVideoIsInUseChangesNothing(t *testing.T) {
+	f := newFixture(t)
+	video := f.storedFile("in-use.mp4", 3)
+	thumb := f.storedFile("in-use.jpg", 1)
+	id := f.insertMatch(store.NewMatch{VideoPath: video, ThumbPath: thumb})
+	release := holdOpen(t, video)
+
+	rec := f.do(http.MethodDelete, fmt.Sprintf("/matches/%d", id), nil)
+
+	wantStatus(t, rec, http.StatusConflict)
+	if got := failureMessage(t, rec); got != undeletableMessage {
+		t.Fatalf("message = %q", got)
+	}
+	if row, err := f.db.FindMatch(context.Background(), id); err != nil || row.VideoPath != video {
+		t.Fatalf("row = %+v, err = %v, want it still pointing at its video", row, err)
+	}
+	if !fileExists(video) || !fileExists(thumb) {
+		t.Fatal("a refused delete removed a file")
+	}
+
+	release()
+	deleteMatchRoute(t, f, id)
+	if !matchIsGone(t, f, id) || fileExists(video) || fileExists(thumb) {
+		t.Fatal("the delete didn't go through once the file was free")
+	}
+}
+
 func TestDeletingAMatchUnlinksThePathsReadUnderTheLock(t *testing.T) {
 	lock := &hookedLock{}
 	f := newFixture(t, func(opts *Options) { opts.Maintenance = lock })

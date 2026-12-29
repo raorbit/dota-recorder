@@ -262,6 +262,25 @@ func TestDeletingAClipRemovesItsFilesAndItsRow(t *testing.T) {
 	}
 }
 
+// Nothing would ever find the file of a clip whose row is gone.
+func TestDeletingAClipWhoseVideoIsInUseChangesNothing(t *testing.T) {
+	f := newFixture(t)
+	video := f.storedFile(filepath.Join("clips", "in-use.mp4"), 3)
+	matchID := f.insertMatch(store.NewMatch{})
+	id := f.insertClip(store.NewClip{ParentMatchID: matchID, VideoPath: video})
+	holdOpen(t, video)
+
+	rec := f.do(http.MethodDelete, fmt.Sprintf("/clips/%d", id), nil)
+
+	wantStatus(t, rec, http.StatusConflict)
+	if row, err := f.db.FindClip(context.Background(), id); err != nil || row.VideoPath != video {
+		t.Fatalf("row = %+v, err = %v, want it still pointing at its video", row, err)
+	}
+	if !fileExists(video) {
+		t.Fatal("a refused delete removed the file")
+	}
+}
+
 func TestDeletingAClipTellsEveryWindow(t *testing.T) {
 	// The player's clip strip and the Clips bucket both drop the row on this frame, and neither polls.
 	f := newClipFixture(t)

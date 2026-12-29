@@ -214,6 +214,18 @@ func fileExists(path string) bool {
 	return err == nil
 }
 
+// holdOpen keeps path open as another program would, without letting anyone delete it, until the
+// returned release or the end of the test.
+func holdOpen(t *testing.T, path string) (release func()) {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { file.Close() })
+	return func() { file.Close() }
+}
+
 // hookedLock is a maintenance lock that runs beforeLock once, just before it's first taken, which
 // is the moment the archiver could slip in between a delete's probe and its work.
 type hookedLock struct {
@@ -253,8 +265,8 @@ func (r *fakeRecorder) setState(state fsm.State) {
 	r.state = state
 }
 
-// ForceFinalize finalizes the way the machine does: only a recording in flight, which ends idle.
-func (r *fakeRecorder) ForceFinalize() {
+// StopByUser finalizes the way the machine does: only a recording in flight, which ends idle.
+func (r *fakeRecorder) StopByUser() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.finalizes++
