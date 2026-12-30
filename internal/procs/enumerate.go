@@ -35,15 +35,35 @@ func forEachProcess(visit func(pid uint32, exeName string)) error {
 	return fmt.Errorf("walk the process table: %w", err)
 }
 
-// IsExecutableRunning reports whether any process has this executable name, ignoring case.
+// IsExecutableRunning reports whether any process has this executable name, ignoring case. One that has
+// exited but is still in the process table doesn't count: a game that crashes can stay listed for as
+// long as something, a driver or a capture hook, holds on to it, and nothing about it runs any more.
 func IsExecutableRunning(exeName string) (bool, error) {
-	found := false
-	err := forEachProcess(func(_ uint32, name string) {
+	var candidates []uint32
+	err := forEachProcess(func(pid uint32, name string) {
 		if strings.EqualFold(name, exeName) {
-			found = true
+			candidates = append(candidates, pid)
 		}
 	})
-	return found, err
+	for _, pid := range candidates {
+		if !isExiting(pid) {
+			return true, err
+		}
+	}
+	return false, err
+}
+
+// isExiting reports whether a process has ended or begun to. Windows gives a process its exit code as
+// it starts to go, before its last thread is done. One that can't be asked counts as running.
+func isExiting(pid uint32) bool {
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return errors.Is(err, windows.ERROR_INVALID_PARAMETER) // there is no such process any more
+	}
+	defer windows.CloseHandle(process)
+	const stillActive = 259
+	var code uint32
+	return windows.GetExitCodeProcess(process, &code) == nil && code != stillActive
 }
 
 // KillByExecutable ends every process running this exact file and waits for each to exit, returning
