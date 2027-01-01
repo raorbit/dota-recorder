@@ -19,6 +19,11 @@ func source(id, kind, target string) settings.AudioSource {
 	return settings.AudioSource{ID: id, Kind: kind, Target: target, Label: "label", Volume: 100}
 }
 
+func off(source settings.AudioSource) settings.AudioSource {
+	source.Muted = true
+	return source
+}
+
 func newConfigurer(t *testing.T, sources ...settings.AudioSource) *SceneConfigurer {
 	t.Helper()
 	return NewSceneConfigurer(newTestSettings(t, audioSources(sources...)), quietLog())
@@ -252,6 +257,68 @@ func TestReconcileRemovesAnInputWhoseSourceLostItsTarget(t *testing.T) {
 	configurer.ReconcileAudioInputs(c, true)
 
 	if !c.called("RemoveInput:dotarec:game") || c.count("CreateInput") != 0 {
+		t.Errorf("calls = %v", c.order())
+	}
+}
+
+// A muted input still holds its device open, which Windows shows as the microphone being in use.
+func TestReconcileCreatesNoInputForASourceThatIsSwitchedOff(t *testing.T) {
+	// The settings of a fresh install: Dota on, the microphone and the desktop off.
+	configurer := NewSceneConfigurer(newTestSettings(t, nil), quietLog())
+	c := newFakeClient()
+
+	if err := configurer.ReconcileAudioInputs(c, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if c.count("CreateInput") != 1 || c.count("CreateInput:"+SceneName+":"+ownedPrefix+settings.BuiltinMicrophoneID) != 0 ||
+		c.count("CreateInput:"+SceneName+":"+ownedPrefix+settings.BuiltinDesktopID) != 0 {
+		t.Errorf("calls = %v, want only Dota's capture", c.order())
+	}
+}
+
+func TestReconcileRemovesTheInputOfASourceSwitchedOff(t *testing.T) {
+	mic := off(source("mic", "input", "default"))
+	name := ownedInputName(mic)
+	for _, tc := range []struct {
+		title     string
+		removeErr error
+		muteErr   error
+		wantMute  bool
+		wantErr   bool
+	}{
+		{title: "removed"},
+		{title: "muted when OBS won't remove it", removeErr: errTimeout, wantMute: true},
+		{title: "reported when it may still be heard", removeErr: errTimeout, muteErr: errTimeout, wantMute: true, wantErr: true},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			c := newFakeClient()
+			c.inputs = []inputInfo{{name, kindInput}}
+			c.removeErr, c.muteErr = tc.removeErr, tc.muteErr
+
+			err := newConfigurer(t, mic).ReconcileAudioInputs(c, true)
+
+			if (err != nil) != tc.wantErr {
+				t.Errorf("err = %v", err)
+			}
+			if c.count("RemoveInput:"+name) != 1 || c.called("SetInputMute:"+name+":true") != tc.wantMute {
+				t.Errorf("calls = %v", c.order())
+			}
+			if c.count("CreateInput") != 0 || c.called("SetInputMute:"+name+":false") {
+				t.Errorf("calls = %v, want it never opened", c.order())
+			}
+		})
+	}
+}
+
+func TestReconcileKeepsACaptureWhoseVolumeAndMuteFailed(t *testing.T) {
+	c := newFakeClient()
+	c.volumeErr, c.muteErr = errTimeout, errTimeout
+
+	if err := newConfigurer(t, source("mic", "input", "default")).ReconcileAudioInputs(c, true); err != nil {
+		t.Errorf("the capture is there: %v", err)
+	}
+	if c.count("CreateInput") != 1 || c.count("RemoveInput") != 0 {
 		t.Errorf("calls = %v", c.order())
 	}
 }

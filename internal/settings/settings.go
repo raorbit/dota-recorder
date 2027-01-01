@@ -29,7 +29,7 @@ const (
 
 	// BuiltinMicrophoneID and BuiltinDesktopID are the reserved ids of the two mixer rows that always
 	// exist. A row shows up in the UI whether or not it's capturing, so nothing is ever captured
-	// invisibly, and they start muted so a fresh recording leaks neither the mic nor the desktop mix.
+	// invisibly, and they start off so a fresh recording leaks neither the mic nor the desktop mix.
 	BuiltinMicrophoneID = "builtin-microphone"
 	BuiltinDesktopID    = "builtin-desktop"
 
@@ -40,7 +40,8 @@ const (
 
 // AudioSource is one audio capture in the recording. The JSON shape is frozen: the renderer sends and
 // reads exactly these keys. Kind is one of application, output or input; Target selects the device or
-// process and may be blank; Volume is a 0 to 100 percentage.
+// process and may be blank; Volume is a 0 to 100 percentage. Muted is the mixer's Off: the app
+// creates no OBS input for such a source.
 type AudioSource struct {
 	ID     string `json:"id"`
 	Kind   string `json:"kind"`

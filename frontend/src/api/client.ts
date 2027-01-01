@@ -177,7 +177,8 @@ export function toStatus(snapshot: StatusSnapshot): Status {
 // OBS itemValue selecting the device/process (a WASAPI device_id or the literal
 // "default" for output/input; an encoded window string like "::dota2.exe" for
 // application); null means "use default". `label` is display-only. `volume` is a
-// 0..100 UI percent (the core maps to an OBS linear multiplier). `muted` mutes it.
+// 0..100 UI percent (the core maps to an OBS linear multiplier). `muted` is the
+// mixer's Off: the core creates no OBS input for it.
 export type AudioSourceKind = 'application' | 'output' | 'input';
 
 export interface AudioSource {

@@ -241,11 +241,12 @@ func (s *SceneConfigurer) fitGameCaptureToCanvas(c client) {
 }
 
 // ReconcileAudioInputs brings OBS's dotarec: inputs in line with the user's source list, or with attach
-// false removes them all. Removing rather than muting is what releases the device: a muted WASAPI
-// input still captures, and an idle OBS holding the output device was enough to stutter browser video.
-// Failures are per-source and don't stop the rest, but the ones that leave a wanted capture missing
-// are reported, so the caller tries again rather than wait on audio that never comes: the input list
-// failing, or a capture failing to be created.
+// false removes them all. A source that is switched off has no input either. Removing rather than
+// muting is what releases the device: a muted WASAPI input still captures, and an idle OBS holding the
+// output device was enough to stutter browser video. Failures are per-source and don't stop the rest,
+// but some are reported, so the caller tries again rather than wait on audio that never comes: the
+// input list failing, a capture failing to be created, or one that is switched off and could be neither
+// removed nor muted.
 func (s *SceneConfigurer) ReconcileAudioInputs(c client, attach bool) error {
 	if c == nil {
 		return errors.New("no OBS client")
@@ -264,10 +265,10 @@ func (s *SceneConfigurer) ReconcileAudioInputs(c client, attach bool) error {
 	}
 	existing := ownedInputKinds(inputs)
 
-	var missing error
+	var failed error
 	for _, source := range desired {
 		if err := s.reconcileSource(c, source, existing); err != nil {
-			missing = err
+			failed = err
 		}
 	}
 	for _, orphan := range inputsToRemove(desired, existing) {
@@ -285,19 +286,28 @@ func (s *SceneConfigurer) ReconcileAudioInputs(c client, attach bool) error {
 		}
 	}
 	// OBS's built-in Desktop Audio and Mic/Aux are unmuted out of the box and would leak the whole
-	// desktop mix and the microphone into every recording. Muting is reversible and survives a restart.
+	// desktop mix and the microphone into every recording. A fresh install has neither, because OBS
+	// only makes them on a first run and FirstRun is set before it. An install that began as 0.1.x can
+	// have both. Muting is reversible and survives a restart, but it only keeps them out of the
+	// recording: there, OBS holds both default devices for as long as it runs.
 	for _, foreign := range foreignAudioInputs(inputs) {
 		if err := c.SetInputMute(foreign, true, requestTimeout); err != nil {
 			s.log.Warn("obs: could not mute a non-managed audio input", "input", foreign, "err", err)
 		}
 	}
-	return missing
+	return failed
 }
 
 // reconcileSource brings one source's input in line, and fails only when the input it should have
-// couldn't be created.
+// couldn't be created, or the one it shouldn't have may still be heard.
 func (s *SceneConfigurer) reconcileSource(c client, source settings.AudioSource, existing map[string]string) error {
 	name := ownedInputName(source)
+	if source.Muted {
+		if _, present := existing[name]; present {
+			return s.switchOffInput(c, name)
+		}
+		return nil
+	}
 	kind := kindToOBSKind(source.Kind)
 	if kind == "" {
 		s.log.Warn("obs: audio source has an unknown kind, skipping", "input", name, "kind", source.Kind)
@@ -337,8 +347,24 @@ func (s *SceneConfigurer) reconcileSource(c client, source settings.AudioSource,
 	if err := c.SetInputVolume(name, float64(clampVolume(source.Volume))/100, requestTimeout); err != nil {
 		s.log.Warn("obs: could not set an audio input's volume", "input", name, "err", err)
 	}
-	if err := c.SetInputMute(name, source.Muted, requestTimeout); err != nil {
-		s.log.Warn("obs: could not set an audio input's mute", "input", name, "err", err)
+	// An input can be muted from when its source was last switched off and OBS didn't remove it.
+	if err := c.SetInputMute(name, false, requestTimeout); err != nil {
+		s.log.Warn("obs: could not unmute an audio input", "input", name, "err", err)
+	}
+	return nil
+}
+
+// switchOffInput removes the input of a source that is switched off. One OBS won't remove is muted
+// instead: the device stays open, but nothing of it reaches the recording.
+func (s *SceneConfigurer) switchOffInput(c client, name string) error {
+	err := c.RemoveInput(name, requestTimeout)
+	if err == nil {
+		s.log.Info("obs: removed an audio input that is switched off", "input", name)
+		return nil
+	}
+	s.log.Warn("obs: could not remove an audio input that is switched off, muting it", "input", name, "err", err)
+	if err := c.SetInputMute(name, true, requestTimeout); err != nil {
+		return fmt.Errorf("switch off the audio input %s: %w", name, err)
 	}
 	return nil
 }

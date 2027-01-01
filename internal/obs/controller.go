@@ -384,8 +384,8 @@ func (c *Controller) expectsLiveAudio() bool {
 }
 
 // hasLiveAudio scans every owned input and passes on any live one. GetInputList's order is unspecified,
-// so probing only the first would fail a valid config whenever a muted input sorted ahead of the
-// unmuted one.
+// so probing only the first would fail a valid config whenever a muted input, one that was switched off
+// and OBS didn't remove, sorted ahead of the unmuted one.
 func (c *Controller) hasLiveAudio(cl client) bool {
 	inputs, err := cl.GetInputList(readinessTimeout)
 	if err != nil {
