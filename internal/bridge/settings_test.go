@@ -72,8 +72,8 @@ func TestTheSettingsShowOnlyTheUserFacingFields(t *testing.T) {
 	slices.Sort(got)
 	want := []string{
 		"accountId", "audioSources", "autoClipOnRampage", "autoEncoderFallbackFrom", "clipPaddingSeconds",
-		"encoder", "format", "fps", "quality", "recordDemoMatches", "resolution", "retentionCapGb",
-		"storageLocations", "videoDir",
+		"encoder", "format", "fps", "quality", "recordDemoMatches", "recordWatchedGames", "resolution",
+		"retentionCapGb", "storageLocations", "videoDir",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("fields = %v, want %v", got, want)
@@ -517,6 +517,31 @@ func TestASaveRoundTripsRecordDemoMatches(t *testing.T) {
 		t.Fatal("response did not turn it off")
 	}
 	if f.config.Get().RecordDemoMatches {
+		t.Fatal("still stored as on")
+	}
+}
+
+func TestASaveRoundTripsRecordWatchedGames(t *testing.T) {
+	f := newFixture(t)
+	// Off on a fresh install: a replay is not a match of the user's.
+	rec := f.get("/settings")
+	wantStatus(t, rec, http.StatusOK)
+	if decode[settingsView](t, rec).RecordWatchedGames {
+		t.Fatal("a fresh install records watched games")
+	}
+
+	if view := f.saveSettings(settingsBody{"recordWatchedGames": true}); !view.RecordWatchedGames {
+		t.Fatal("response did not turn it on")
+	}
+	f.saveSettings(settingsBody{"resolution": "1280x720"})
+	if !f.config.Get().RecordWatchedGames {
+		t.Fatal("not stored, or a save without the field turned it off")
+	}
+
+	if view := f.saveSettings(settingsBody{"recordWatchedGames": false}); view.RecordWatchedGames {
+		t.Fatal("response did not turn it off")
+	}
+	if f.config.Get().RecordWatchedGames {
 		t.Fatal("still stored as on")
 	}
 }

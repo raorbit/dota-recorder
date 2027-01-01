@@ -130,6 +130,24 @@ func TestRecordDemoMatchesDefaultsOffAndSurvivesUpdateAndReload(t *testing.T) {
 	}
 }
 
+func TestRecordWatchedGamesDefaultsOffAndSurvivesUpdateAndReload(t *testing.T) {
+	dir := t.TempDir()
+	store := load(t, dir)
+	if store.Get().RecordWatchedGames {
+		t.Fatal("recording watched games must default off")
+	}
+	update(t, store, func(s *Settings) { s.RecordWatchedGames = true })
+	update(t, store, func(s *Settings) { s.Resolution = "1280x720" })
+	if !store.Get().RecordWatchedGames || !load(t, dir).Get().RecordWatchedGames {
+		t.Fatal("the setting was lost")
+	}
+
+	update(t, store, func(s *Settings) { s.RecordWatchedGames = false })
+	if store.Get().RecordWatchedGames || load(t, dir).Get().RecordWatchedGames {
+		t.Fatal("the setting came back on")
+	}
+}
+
 func TestLoadBackfillsVideoControlsFromLegacyJSON(t *testing.T) {
 	dir := t.TempDir()
 	writeSettings(t, dir, `{"resolution":"1920x1080","fps":0,"quality":null}`)
@@ -479,6 +497,11 @@ func TestASavedFileHoldsOnlyKeysThatZeroOneXDeclares(t *testing.T) {
 	// Clearing the read-only folders, as the cut-over does, leaves no key behind either.
 	update(t, store, func(s *Settings) { s.ReadOnlyDirs = []string{`D:\old-library`} })
 	update(t, store, func(s *Settings) { s.ReadOnlyDirs = []string{} })
+	requireOnlyLegacyKeysInFile(t, filepath.Join(dir, fileName))
+
+	// Nor does turning the recording of watched games on and off again.
+	update(t, store, func(s *Settings) { s.RecordWatchedGames = true })
+	update(t, store, func(s *Settings) { s.RecordWatchedGames = false })
 	requireOnlyLegacyKeysInFile(t, filepath.Join(dir, fileName))
 }
 
