@@ -222,6 +222,13 @@ func adoptLegacyShellState(logger *slog.Logger, dataDir, legacyDir string, now t
 // in front of an update.
 func statusReading(status bridge.StatusSnapshot) shell.StatusReading {
 	reading := shell.StatusReading{Recording: status.OBS.Recording, FSMState: status.FSM.State, OBSWanted: status.OBS.Wanted}
+	reading.CaptureBlack = status.OBS.CaptureBlack
+	if problem := status.Problem; problem != nil {
+		reading.Problem = problem.Reason
+		if problem.MatchID != nil {
+			reading.ProblemMatchID = *problem.MatchID
+		}
+	}
 	reading.PendingDeletes = len(status.Deletes.MatchIDs) + len(status.Deletes.ClipIDs)
 	if low := status.Storage.LowDisk; low != nil {
 		reading.LowDisk = &shell.LowDiskReading{FreeBytes: low.FreeBytes, ObservedAtMs: low.ObservedAtMs}

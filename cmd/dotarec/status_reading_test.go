@@ -21,3 +21,22 @@ func TestTheStatusReadingCountsThePendingDeletes(t *testing.T) {
 		t.Fatalf("pending deletes = %d with none listed", got)
 	}
 }
+
+func TestTheStatusReadingCarriesWhatTheToastsReport(t *testing.T) {
+	matchID := int64(111)
+	status := bridge.StatusSnapshot{
+		OBS:     bridge.OBSStatus{CaptureBlack: true},
+		Problem: &bridge.Problem{Reason: "obsNotConnected", MatchID: &matchID},
+	}
+
+	if got := statusReading(status); !got.CaptureBlack || got.Problem != "obsNotConnected" || got.ProblemMatchID != 111 {
+		t.Fatalf("reading = %+v", got)
+	}
+	status.Problem = &bridge.Problem{Reason: bridge.ProblemNoMatchData}
+	if got := statusReading(status); got.Problem != "noMatchData" || got.ProblemMatchID != 0 {
+		t.Fatalf("reading = %+v", got)
+	}
+	if got := statusReading(bridge.StatusSnapshot{}); got.CaptureBlack || got.Problem != "" {
+		t.Fatalf("reading = %+v with nothing wrong", got)
+	}
+}

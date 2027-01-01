@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,13 +13,14 @@ type toast struct {
 
 // notifierHarness feeds a notifier one reading per poll, on a clock the test controls.
 type notifierHarness struct {
+	t        *testing.T
 	notifier *backgroundNotifier
 	now      time.Time
 	toasts   []toast
 }
 
-func newNotifierHarness() *notifierHarness {
-	h := &notifierHarness{now: time.UnixMilli(1_000_000)}
+func newNotifierHarness(t *testing.T) *notifierHarness {
+	h := &notifierHarness{t: t, now: time.UnixMilli(1_000_000)}
 	h.notifier = &backgroundNotifier{notify: func(id, title, body string) {
 		h.toasts = append(h.toasts, toast{id, title, body})
 	}}
@@ -95,7 +97,7 @@ func TestTheOrphanStreakFiresOnceAfterTheDelayAndRearmsWhenItClears(t *testing.T
 }
 
 func TestAnOrphanedRecordingIsToastedOnceAcrossManyPolls(t *testing.T) {
-	h := newNotifierHarness()
+	h := newNotifierHarness(t)
 
 	h.pollFor(orphanNotifyDelay-statusPollEvery, orphanedReading)
 	if len(h.toasts) != 0 {
@@ -113,7 +115,7 @@ func TestAnOrphanedRecordingIsToastedOnceAcrossManyPolls(t *testing.T) {
 }
 
 func TestANormalRecordingNeverToasts(t *testing.T) {
-	h := newNotifierHarness()
+	h := newNotifierHarness(t)
 
 	h.pollFor(time.Hour, liveMatch)
 
@@ -123,7 +125,7 @@ func TestANormalRecordingNeverToasts(t *testing.T) {
 }
 
 func TestTheOrphanStreakRestartsWhenItClearsOrTheRecorderGoesQuiet(t *testing.T) {
-	h := newNotifierHarness()
+	h := newNotifierHarness(t)
 
 	h.pollFor(orphanNotifyDelay-statusPollEvery, orphanedReading)
 	h.pollFor(statusPollEvery, nil)
@@ -144,7 +146,7 @@ func TestTheOrphanStreakRestartsWhenItClearsOrTheRecorderGoesQuiet(t *testing.T)
 }
 
 func TestALowDiskObservationIsToastedOnceHoweverOftenItIsRead(t *testing.T) {
-	h := newNotifierHarness()
+	h := newNotifierHarness(t)
 
 	h.pollFor(30*time.Minute, lowDiskReading(1))
 
@@ -158,7 +160,7 @@ func TestALowDiskObservationIsToastedOnceHoweverOftenItIsRead(t *testing.T) {
 }
 
 func TestANewLowDiskObservationIsRateLimited(t *testing.T) {
-	h := newNotifierHarness()
+	h := newNotifierHarness(t)
 
 	h.pollFor(statusPollEvery, lowDiskReading(1))
 	h.pollFor(statusPollEvery, lowDiskReading(2))
@@ -174,7 +176,7 @@ func TestANewLowDiskObservationIsRateLimited(t *testing.T) {
 }
 
 func TestAHealthyDriveNeverToastsAndALaterLowOneDoes(t *testing.T) {
-	h := newNotifierHarness()
+	h := newNotifierHarness(t)
 
 	h.pollFor(time.Hour, idleReading)
 	if len(h.toasts) != 0 {
@@ -192,7 +194,7 @@ func TestAHealthyDriveNeverToastsAndALaterLowOneDoes(t *testing.T) {
 
 // An observation stamped zero is still an observation, and the first one.
 func TestTheFirstLowDiskObservationCountsWhateverItsTimestamp(t *testing.T) {
-	h := newNotifierHarness()
+	h := newNotifierHarness(t)
 
 	h.pollFor(statusPollEvery, lowDiskReading(0))
 
@@ -212,5 +214,109 @@ func TestTheLowDiskBodyIsWrittenForPeople(t *testing.T) {
 		if got := lowDiskBody(free); !strings.HasPrefix(got, prefix) {
 			t.Errorf("lowDiskBody(%d) = %q, want it to start %q", free, got, prefix)
 		}
+	}
+}
+
+func unrecordedReading(reason string, matchID int64) *StatusReading {
+	return &StatusReading{FSMState: "IDLE", Problem: reason, ProblemMatchID: matchID}
+}
+
+func (h *notifierHarness) wantToasts(ids ...string) {
+	h.t.Helper()
+	got := make([]string, 0, len(h.toasts))
+	for _, toast := range h.toasts {
+		got = append(got, toast.id)
+	}
+	if !slices.Equal(got, ids) {
+		h.t.Fatalf("toasts = %v, want %v", got, ids)
+	}
+}
+
+func TestAnUnrecordedMatchIsToastedOnceHoweverOftenItsProblemComesBack(t *testing.T) {
+	h := newNotifierHarness(t)
+
+	// Its id arrives late, and the reason changes as OBS comes and goes.
+	h.pollFor(time.Minute, unrecordedReading("obsNotConnected", 0))
+	h.pollFor(time.Minute, unrecordedReading("obsStartFailed", 111))
+	h.pollFor(time.Minute, idleReading)
+	h.pollFor(statusPollEvery, nil)
+	h.pollFor(time.Minute, unrecordedReading("obsNotConnected", 111))
+	h.wantToasts(unrecordedToastID)
+
+	h.pollFor(time.Minute, unrecordedReading("obsNotConnected", 222))
+	h.wantToasts(unrecordedToastID, unrecordedToastID)
+}
+
+func TestEachUnrecordedGameWithNoMatchIDIsToasted(t *testing.T) {
+	h := newNotifierHarness(t)
+
+	for range 2 {
+		h.pollFor(time.Minute, unrecordedReading("obsNotReady", 0))
+		h.pollFor(time.Minute, idleReading)
+	}
+
+	h.wantToasts(unrecordedToastID, unrecordedToastID)
+}
+
+// Only the toast is sure to be read while the match can still be saved, so each reason says what to do.
+func TestEveryReasonForAnUnrecordedMatchComesWithAdvice(t *testing.T) {
+	advice := map[string]string{
+		"obsSetupFailed":  "free space",
+		"obsNotConnected": "antivirus",
+		"obsNotReady":     "audio sources",
+		"obsNotRendering": "Restart your PC",
+		"obsStartFailed":  "recordings folder",
+		"some new reason": "start it again",
+	}
+	for reason, want := range advice {
+		if got := unrecordedBody(reason); !strings.Contains(got, want) {
+			t.Errorf("%s: %q does not mention %q", reason, got, want)
+		}
+	}
+}
+
+func TestADotaThatSendsNothingIsToastedOncePerRun(t *testing.T) {
+	h := newNotifierHarness(t)
+	silent := &StatusReading{FSMState: "IDLE", OBSWanted: true, Problem: "noMatchData"}
+
+	h.pollFor(time.Hour, silent)
+	h.wantToasts(noMatchDataToastID)
+	if !strings.Contains(h.toasts[0].body, "setup") {
+		t.Fatalf("toast = %+v", h.toasts[0])
+	}
+
+	h.pollFor(time.Minute, idleReading)
+	h.pollFor(time.Hour, silent)
+	h.wantToasts(noMatchDataToastID, noMatchDataToastID)
+}
+
+func TestABlackCaptureIsToastedOncePerRecording(t *testing.T) {
+	h := newNotifierHarness(t)
+	black := &StatusReading{Recording: true, FSMState: "RECORDING", CaptureBlack: true}
+	blackAfterwards := &StatusReading{FSMState: "IDLE", CaptureBlack: true}
+
+	h.pollFor(time.Minute, liveMatch)
+	h.pollFor(time.Hour, black)
+	h.pollFor(statusPollEvery, nil)
+	h.pollFor(time.Hour, blackAfterwards)
+	h.wantToasts(blackToastID)
+	if !strings.Contains(h.toasts[0].body, "administrator") {
+		t.Fatalf("toast = %+v", h.toasts[0])
+	}
+
+	// The next recording starts with a clean slate.
+	h.pollFor(statusPollEvery, liveMatch)
+	h.pollFor(time.Minute, black)
+	h.wantToasts(blackToastID, blackToastID)
+}
+
+func TestOnlyTheBackgroundToastsBringTheWindowBack(t *testing.T) {
+	for _, id := range []string{orphanToastID, lowDiskToastID, unrecordedToastID, noMatchDataToastID, blackToastID} {
+		if !isBackgroundToast(id) {
+			t.Errorf("a click on %q does nothing", id)
+		}
+	}
+	if isBackgroundToast("tray-hint") {
+		t.Error("a click on the tray hint opened the window")
 	}
 }

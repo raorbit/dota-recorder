@@ -49,8 +49,9 @@ window-control bindings from 0.1.x are gone). Rules:
 - Quit only from the tray menu. Closing the last window never quits
   (`DisableQuitOnLastWindowClosed`), because the app's job is to keep recording from the tray.
 - The toast for "still running in the tray" and the background notifications (orphaned recording,
-  low disk) are owned by the always-alive process, never by the renderer. The shell reads the
-  recorder's status every 3 s for them, in process, and a click on one brings the window back.
+  low disk, a match that isn't being recorded, a black capture, a running Dota that sends no match
+  data) are owned by the always-alive process, never by the renderer. The shell reads the recorder's
+  status every 3 s for them, in process, and a click on one brings the window back.
 - Shortly after a close, and 10 s after startup, the process hands its idle memory back to Windows
   (`procs.ReleaseMemory`). WebView2's client DLLs and the embedded frontend would otherwise stay
   resident for hours with nothing reading them.
