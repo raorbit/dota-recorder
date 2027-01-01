@@ -276,7 +276,7 @@ func TestTheInstallerTakesOverInstallsAndIsRemovedAgain(t *testing.T) {
 	if exists(filepath.Join(installDir, names["LEGACY_EXE"])) || exists(filepath.Join(installDir, "resources")) {
 		t.Error("files of 0.1.x are still in the folder")
 	}
-	for _, file := range []string{appStandInName, "uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`, `ffmpeg\LICENSE`} {
+	for _, file := range []string{appStandInName, "uninstall.exe", `obs\bin\64bit\obs64.exe`, `ffmpeg\ffmpeg.exe`, `ffmpeg\LICENSE`, "LICENSE", "THIRD-PARTY-NOTICES.txt"} {
 		if !exists(filepath.Join(installDir, file)) {
 			t.Errorf("%s is not in %s", file, installDir)
 		}

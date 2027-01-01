@@ -1,5 +1,6 @@
 ; NSIS installer for Dota 2 Recorder. `task package` builds it with VERSION defined on the makensis
-; command line, after building ..\..\bin\dotarec.exe and fetching OBS and ffmpeg.
+; command line, after building ..\..\bin\dotarec.exe, writing the license notices beside it
+; and fetching OBS and ffmpeg.
 ;
 ; The identity here is 0.1.x's own since step 4 of the cut-over (docs/M5-soak-and-cutover.md): its
 ; display name, its uninstall key, its install folder, its firewall rule. That is what lets the
@@ -287,6 +288,9 @@ Section "Install"
 
   SetOutPath "$INSTDIR"
   File "..\..\bin\${PRODUCT_EXE}"
+  ; The app's own license, and those of the code built into it (tools/notices writes them).
+  File "..\..\LICENSE"
+  File "..\..\bin\THIRD-PARTY-NOTICES.txt"
 
   ; The read-only OBS. The app copies it to a folder it can write to on first run, and again when
   ; the bundled version changes. Cleared first so an update can't leave an older OBS's files mixed in.
@@ -340,6 +344,8 @@ Section "Uninstall"
   ; There only where the install took over a 0.1.x that had one.
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   Delete "$INSTDIR\${PRODUCT_EXE}"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD-PARTY-NOTICES.txt"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /r "$INSTDIR\obs"
   RMDir /r "$INSTDIR\ffmpeg"
