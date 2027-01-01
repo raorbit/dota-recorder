@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	defaultVersion  = "2026-07-14"
+	defaultVersion  = "2027-01-01"
 	defaultHeroList = "https://api.opendota.com/api/heroStats"
 	defaultCDNBase  = "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/"
 
