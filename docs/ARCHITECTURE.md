@@ -164,7 +164,9 @@ good. A match that still fails can be retried by hand from its right-click menu.
 The sweeper's budget counts only what it may delete: a recording under one of the app's storage
 folders, on a drive that answers, outside every read-only folder. 0.1.x also counted a row whose
 file lay somewhere else. It could never free those bytes, so it deleted recordings that fit the cap
-to make up for them, every hour.
+to make up for them, every hour. Recordings on an archive drive the user removed are neither counted
+nor swept, because the drive's own cap went with it. Those in a former video folder still are both: the
+main cap covers them.
 
 The archiver and the sweeper do not run in a dry run. A dry run watches matches another app is
 recording and may be shown that app's library, and it must never delete or move a recording on its

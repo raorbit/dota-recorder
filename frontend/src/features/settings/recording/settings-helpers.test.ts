@@ -180,6 +180,7 @@ describe('fmtSizesTogether', () => {
 describe('storageSummary', () => {
   const usage = (drives: DriveUsage[]): StorageUsage => ({
     drives,
+    retired: [],
     totalBytes: 518 * GB,
     starredBytes: 52 * GB,
   });

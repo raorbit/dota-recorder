@@ -935,3 +935,25 @@ func TestArchiverRunReturnsWhenTheContextIsCancelled(t *testing.T) {
 		t.Fatal("Run did not return after its context was cancelled")
 	}
 }
+
+func TestTheArchiverLeavesARemovedArchiveDriveAlone(t *testing.T) {
+	f := newArchiveFixture(t)
+	f.setCapGB(1)
+	removed := f.addArchive("removed", 100)
+	archived := f.seedIn(removed, "1-old.mp4", "1-old.jpg", 5*gib, 500, false)
+	f.removeArchives()
+	target := f.addArchive("archive", 100)
+	active := f.seedIn(f.videoDir, "new.mp4", "new.jpg", 2*gib, 1_000, false)
+
+	result := f.archive(f.archiver(f.sweeper()))
+
+	if !reflect.DeepEqual(result.MovedIDs, []int64{active}) {
+		t.Fatalf("moved = %v, want only the recording in the video folder", result.MovedIDs)
+	}
+	if got := f.match(archived).VideoPath; got != filepath.Join(removed, "1-old.mp4") || !exists(got) {
+		t.Fatalf("the recording on the removed drive is now at %q", got)
+	}
+	if got := f.match(active).VideoPath; filepath.Dir(got) != target {
+		t.Fatalf("the active recording went to %q", got)
+	}
+}

@@ -2,8 +2,10 @@ package bridge
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -85,5 +87,53 @@ func TestAHandEditedHugeCapReportsSaturatedNotNegative(t *testing.T) {
 
 	if len(usage.Drives) != 1 || usage.Drives[0].CapBytes != math.MaxInt64 {
 		t.Fatalf("drives = %+v, want the active cap saturated at MaxInt64", usage.Drives)
+	}
+}
+
+// The sweeper leaves a removed archive drive alone, so the totals do too, and say what it holds apart.
+func TestStorageUsageLeavesARemovedArchiveDriveOutOfTheTotals(t *testing.T) {
+	f := newFixture(t)
+	archive, outside := filepath.Join(t.TempDir(), "archive"), t.TempDir()
+	f.saveSettings(settingsBody{"storageLocations": archiveSettings(archive, 500)})
+	parent := f.insertMatch(store.NewMatch{VideoPath: filepath.Join(f.videoDir, "own.mp4"), FileSizeBytes: ptr(int64(1_000))})
+	f.insertMatch(store.NewMatch{VideoPath: filepath.Join(archive, "1-a.mp4"), FileSizeBytes: ptr(int64(9_000)), Starred: true})
+	f.insertClip(store.NewClip{ParentMatchID: parent, VideoPath: filepath.Join(archive, "clip-1-a.mp4"), FileSizeBytes: ptr(int64(500))})
+	// Nor does it touch a file outside every storage folder.
+	f.insertMatch(store.NewMatch{VideoPath: filepath.Join(outside, "b.mp4"), FileSizeBytes: ptr(int64(70_000))})
+
+	f.saveSettings(settingsBody{"storageLocations": []settings.StorageLocation{}})
+	usage := decode[storageUsage](t, f.get("/storage/usage"))
+
+	if usage.TotalBytes != 1_000 || usage.StarredBytes != 0 {
+		t.Fatalf("usage = %+v, want only the 1000 bytes in the video folder", usage)
+	}
+	if len(usage.Retired) != 1 || usage.Retired[0] != (retiredUsage{Path: archive, UsedBytes: 9_500}) {
+		t.Fatalf("retired = %+v, want the 9500 bytes on the removed drive", usage.Retired)
+	}
+
+	f.saveSettings(settingsBody{"storageLocations": archiveSettings(archive, 500)})
+	usage = decode[storageUsage](t, f.get("/storage/usage"))
+	if usage.TotalBytes != 10_500 || usage.StarredBytes != 9_000 || len(usage.Retired) != 0 {
+		t.Fatalf("usage = %+v, want the drive counted again once it is back", usage)
+	}
+}
+
+// Playing, starring and deleting by hand don't depend on the drive being in use.
+func TestARecordingOnARemovedArchiveDriveStillPlaysStarsAndDeletes(t *testing.T) {
+	f := newFixture(t)
+	archive := filepath.Join(t.TempDir(), "archive")
+	f.saveSettings(settingsBody{"storageLocations": archiveSettings(archive, 500)})
+	video := filepath.Join(archive, "1-a.mp4")
+	if err := os.WriteFile(video, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	id := f.insertMatch(store.NewMatch{VideoPath: video, FileSizeBytes: ptr(int64(5))})
+	f.saveSettings(settingsBody{"storageLocations": []settings.StorageLocation{}})
+
+	wantStatus(t, f.get(fmt.Sprintf("/matches/%d/video/stream", id)), http.StatusOK)
+	wantStatus(t, f.do(http.MethodPatch, fmt.Sprintf("/matches/%d", id), map[string]any{"starred": true}), http.StatusOK)
+	deleteMatchRoute(t, f, id)
+	if !matchIsGone(t, f, id) || fileExists(video) {
+		t.Fatal("the recording was not deleted")
 	}
 }

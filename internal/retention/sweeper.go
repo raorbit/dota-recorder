@@ -213,8 +213,11 @@ func (s *Sweeper) SweepProtecting(ctx context.Context, protectedID int64) (Sweep
 
 func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResult, error) {
 	s.sweepPass++
-	capBytes := s.capBytes()
-	stored, err := s.measureStoredBytes(ctx)
+	// One reading for the whole pass. An archive drive added back in between would otherwise have its
+	// recordings counted against a budget without its cap, and every one over that deleted.
+	current := s.settings.Get()
+	capBytes := s.capBytes(current)
+	stored, err := s.measureStoredBytes(ctx, current)
 	if err != nil {
 		return SweepResult{}, err
 	}
@@ -246,9 +249,10 @@ func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResu
 		if m.AdoptedBefore(heldBefore) {
 			continue // maybe the user's own file, which the release would leave where it is
 		}
-		if s.unmanaged(m.VideoPath) {
+		if s.unmanaged(current, m.VideoPath) {
 			// An unplugged drive, where deleting would see the path as already gone and orphan an
-			// intact recording, or a read-only folder. Either way its bytes are out of the budget.
+			// intact recording, a read-only folder or a removed archive drive. Either way its bytes are
+			// out of the budget.
 			continue
 		}
 		freedBytes, ok, err := s.evictMatch(ctx, m, stored, &total)
@@ -274,7 +278,7 @@ func (s *Sweeper) sweepLocked(ctx context.Context, protectedID int64) (SweepResu
 		if total <= capBytes {
 			break
 		}
-		if s.unmanaged(clip.VideoPath) {
+		if s.unmanaged(current, clip.VideoPath) {
 			continue
 		}
 		freedBytes, ok, err := s.evictClip(ctx, clip, stored, &total)
@@ -437,8 +441,7 @@ func (s *Sweeper) CheckFreeSpace(context.Context) string {
 // to the drive's real size, or a cap bigger than the disk would put the budget out of reach and turn
 // eviction off. The sum saturates, because one that wrapped negative would put every recording over
 // budget.
-func (s *Sweeper) capBytes() int64 {
-	current := s.settings.Get()
+func (s *Sweeper) capBytes(current *settings.Settings) int64 {
 	activeCapGB := current.RetentionCapGB
 	if activeCapGB <= 0 {
 		activeCapGB = defaultCapGB
@@ -490,7 +493,7 @@ type storedBytes struct {
 // measureStoredBytes adds up every reachable recording and clip at its real size, the same measure the
 // eviction loops subtract. A file confirmed gone counts zero. A file on an unplugged drive is left out
 // entirely, as its drive's cap is.
-func (s *Sweeper) measureStoredBytes(ctx context.Context) (storedBytes, error) {
+func (s *Sweeper) measureStoredBytes(ctx context.Context, current *settings.Settings) (storedBytes, error) {
 	out := storedBytes{counted: map[string]int64{}}
 	live := map[string]struct{}{}
 	matches, err := s.store.FindAllMatches(ctx)
@@ -511,8 +514,8 @@ func (s *Sweeper) measureStoredBytes(ctx context.Context) (storedBytes, error) {
 		key := missKey("match", m.ID, m.VideoPath)
 		live[key] = struct{}{}
 		// An offline drive is neither presence nor a miss, so its entry is left alone. Neither is a
-		// read-only folder: a file missing there is another app's business.
-		if s.unmanaged(m.VideoPath) {
+		// read-only folder or a removed archive drive: a file missing there is someone else's business.
+		if s.unmanaged(current, m.VideoPath) {
 			continue
 		}
 		stat := s.statFileBytes(m.VideoPath, m.FileSizeBytes)
@@ -533,7 +536,7 @@ func (s *Sweeper) measureStoredBytes(ctx context.Context) (storedBytes, error) {
 		}
 		key := missKey("clip", clip.ID, clip.VideoPath)
 		live[key] = struct{}{}
-		if s.unmanaged(clip.VideoPath) {
+		if s.unmanaged(current, clip.VideoPath) {
 			continue
 		}
 		stat := s.statFileBytes(clip.VideoPath, clip.FileSizeBytes)
@@ -647,15 +650,11 @@ func (s *Sweeper) statFileBytes(path string, dbSize *int64) fileStat {
 }
 
 // unmanaged reports that a file is outside what a pass may count or touch: its drive isn't answering,
-// it sits in a read-only folder, where it is another app's to keep or delete, or it lies outside
-// every storage root. The last can't be deleted here, so counting it would only make the pass evict
-// everything else it can reach while chasing bytes it is not allowed to free.
-func (s *Sweeper) unmanaged(path string) bool {
-	if !s.drives.reachable(path) {
-		return true
-	}
-	current := s.settings.Get()
-	return current.IsReadOnly(path) || !settings.IsUnder(path, current.Roots())
+// it sits in a read-only folder, where it is another app's to keep or delete, or on an archive drive the
+// user removed, or it lies outside every storage root. Counting one of those would only make the pass
+// evict everything else it can reach while chasing bytes it is not allowed to free.
+func (s *Sweeper) unmanaged(current *settings.Settings, path string) bool {
+	return !current.IsManaged(path) || !s.drives.reachable(path)
 }
 
 // deleteFileQuietly reports whether path is gone afterwards. A blank path counts as gone. A file
@@ -676,6 +675,10 @@ func (s *Sweeper) deleteFileQuietly(path string) bool {
 	}
 	if current.IsReadOnly(path) {
 		s.log.Warn("retention: refusing to delete a file in a read-only folder", "path", path)
+		return false
+	}
+	if !current.IsManaged(path) {
+		s.log.Warn("retention: refusing to delete a file on a removed archive drive", "path", path)
 		return false
 	}
 	if err := os.Remove(path); err != nil {
