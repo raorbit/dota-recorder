@@ -336,3 +336,40 @@
   font-size: 13.5px;
 }
 
+/* The setup steps an empty library shows until Dota has sent its first frame. */
+.mt-setup-steps {
+  display: inline-block;
+  max-width: 480px;
+  margin: 4px 0 0;
+  padding-left: 20px;
+  text-align: left;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  line-height: 1.7;
+}
+
+.mt-setup-code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--code-literal);
+}
+
+.mt-setup-btn {
+  display: block;
+  margin: 14px auto;
+  padding: 9px 18px;
+  background: linear-gradient(135deg, var(--accent), var(--accent-dark));
+  border: none;
+  border-radius: var(--radius-panel);
+  color: #fff;
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+}
+
+.mt-setup-btn:hover {
+  filter: brightness(1.08);
+}
+

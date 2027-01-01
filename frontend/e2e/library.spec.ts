@@ -69,6 +69,29 @@ test.describe('browsing', () => {
     await expect(library.body).toContainText('No recordings here yet');
     await expect(library.body).toContainText('Recordings appear automatically');
   });
+
+  test('an empty library that never heard from Dota shows the setup steps', async ({
+    page,
+    core,
+    library,
+  }) => {
+    core.status = {
+      ...core.status,
+      gsi: { connected: false, lastFrameAgoMs: null, everReceived: false },
+    };
+    await library.open();
+    await expect(library.body).toContainText('Set up automatically');
+    await expect(library.body).toContainText('-gamestateintegration');
+
+    await library.body.getByRole('button', { name: 'Open Game State Integration' }).click();
+    await expect(page.getByRole('heading', { name: 'Game State Integration' })).toBeVisible();
+
+    // Dota has been restarted with the option, and its first frame came in.
+    await library.tab('Ranked').click();
+    core.setStatus({ gsi: { connected: true, lastFrameAgoMs: 100, everReceived: true } });
+    await expect(library.body).toContainText('Recordings appear automatically');
+    await expect(library.body).not.toContainText('Set up automatically');
+  });
 });
 
 test.describe('finding a recording', () => {
