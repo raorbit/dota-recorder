@@ -212,5 +212,8 @@ func TestTheLowDiskBodyIsWrittenForPeople(t *testing.T) {
 		if got := lowDiskBody(free); !strings.HasPrefix(got, prefix) {
 			t.Errorf("lowDiskBody(%d) = %q, want it to start %q", free, got, prefix)
 		}
+		if !strings.Contains(lowDiskBody(free), "Recording stops when the drive is full") {
+			t.Errorf("lowDiskBody(%d) = %q, want it to say that recording stops", free, lowDiskBody(free))
+		}
 	}
 }

@@ -1281,6 +1281,10 @@ func TestALowDriveWarnsAndPublishesADiskErrorFrame(t *testing.T) {
 	if !strings.Contains(warning, "Low disk space") || !strings.Contains(warning, strconv.FormatInt(gib, 10)) {
 		t.Fatalf("warning = %q", warning)
 	}
+	// Nothing is deleted to make room, so the warning mustn't promise it.
+	if !strings.Contains(warning, "Recording stops when the drive is full") || strings.Contains(warning, "pruned") {
+		t.Fatalf("warning = %q, want it to say that recording stops", warning)
+	}
 	events := f.events.ofKind("error")
 	if len(events) != 1 {
 		t.Fatalf("events = %v", events)

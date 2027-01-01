@@ -69,6 +69,10 @@ export class LibraryScreen {
     return this.page.getByRole('menuitem', { name });
   }
 
+  get diskWarning(): Locator {
+    return this.page.locator('.dwb-banner');
+  }
+
   get errorBanner(): Locator {
     return this.page.locator('.deb-banner');
   }

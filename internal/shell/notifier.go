@@ -123,5 +123,5 @@ func lowDiskBody(freeBytes int64) string {
 		gb = math.Round(gb*10) / 10
 	}
 	return strconv.FormatFloat(gb, 'f', -1, 64) +
-		" GB free on the video drive. Recording continues; the oldest unstarred recordings are pruned to make room."
+		" GB free on the video drive. Recording stops when the drive is full. Lower Max storage or delete recordings."
 }
