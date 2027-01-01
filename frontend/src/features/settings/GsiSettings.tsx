@@ -197,7 +197,7 @@ export function GsiSettings({ gsi }: GsiSettingsProps): React.JSX.Element {
 
       <p className="gsi-doc-foot">
         GSI gives full fidelity for <strong>your</strong> player; allies and enemies are coarse
-        without spectating. Precise kill/Roshan timings are backfilled later from the match replay.
+        without spectating.
       </p>
     </section>
   );

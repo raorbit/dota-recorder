@@ -595,7 +595,7 @@ export interface MatchDetail {
 
 // A timeline annotation pinned to a position in the recorded video. `videoOffsetS`
 // is seconds from the start of the .mp4 (what the player seeks to); `gameClock` is
-// the in-game clock (nullable); `source` is 'gsi' (live) or 'replay' (enriched).
+// the in-game clock (nullable); `source` is always 'gsi': every marker comes from the live feed.
 export interface Marker {
   readonly id: number;
   readonly matchId: number;
