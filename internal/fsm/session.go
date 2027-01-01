@@ -36,6 +36,10 @@ type session struct {
 	// arm-state frames, so the latter don't thrash stop and start.
 	reachedGameInProgress bool
 
+	// watchSettled is set once a spectating frame can no longer end this recording: the user has been
+	// seen playing in it, or it is a watched game they asked to record.
+	watchSettled bool
+
 	// heroDemo is latched from the first frame carrying a map name. A session is entirely demo or
 	// entirely not, so a later flip means a new session, and a frame with no map block can't change it.
 	heroDemo        bool
@@ -114,6 +118,10 @@ func (s *session) observe(frame *gsi.Frame) {
 	if !s.mapIdentitySeen && frame.MapName != "" {
 		s.mapIdentitySeen = true
 		s.heroDemo = frame.IsHeroDemo()
+	}
+	// A spectating frame only gets this far with the recording of watched games on.
+	if frame.Spectating || isOwnGame(frame) {
+		s.watchSettled = true
 	}
 	if frame.HeroPresent && frame.Hero != "" {
 		s.hero = frame.Hero
