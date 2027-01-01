@@ -14,6 +14,11 @@ export class LibraryScreen {
     return this.page.locator('.sb-status-text');
   }
 
+  // What the status card warns about, below the status itself.
+  get recorderWarning(): Locator {
+    return this.page.locator('.sb-status').getByRole('alert');
+  }
+
   // A tab in the sidebar, such as Ranked or Clips. Its text ends with its count.
   tab(name: string): Locator {
     // By its exact label, because "Unranked" also contains "ranked".

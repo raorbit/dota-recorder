@@ -78,6 +78,9 @@ export interface StatusSnapshot {
   readonly gsi: {
     readonly connected: boolean;
     readonly lastFrameAgoMs: number | null;
+    // Whether Dota has ever sent this install a frame, in an earlier run too. Optional only for a
+    // core predating it; the parser fills it in.
+    readonly everReceived?: boolean;
   };
   readonly obs: {
     readonly connected: boolean;
@@ -104,6 +107,26 @@ export interface StatusSnapshot {
   // storage-maintenance lock, or running. A window shows those rows as being deleted, one opened after
   // the delete was asked for too. Optional only for a core predating it; the parser fills it in.
   readonly deletes?: PendingDeletes;
+  // Why nothing is being recorded, or null while nothing is wrong. Optional only for a core
+  // predating it; the parser fills it in.
+  readonly problem?: RecorderProblem | null;
+}
+
+// Why nothing is being recorded while something should be. All but noMatchData are about a live match
+// (fsm.StartFailure and the Problem constants in internal/bridge/status.go); noMatchData is a running
+// Dota that has sent nothing.
+export type RecorderProblemReason =
+  | 'obsSetupFailed'
+  | 'obsNotConnected'
+  | 'obsNotReady'
+  | 'obsNotRendering'
+  | 'obsStartFailed'
+  | 'noMatchData';
+
+export interface RecorderProblem {
+  // A newer core may send a reason this window doesn't know.
+  readonly reason: RecorderProblemReason | (string & {});
+  readonly matchId: number | null;
 }
 
 export interface PendingDeletes {
@@ -870,7 +893,15 @@ function parseStatusSnapshot(payload: unknown): StatusSnapshot | null {
   // wanted likewise: a core predating on-demand OBS ran it always, so its absence reads as wanted.
   const wanted = typeof obs.wanted === 'boolean' ? obs.wanted : true;
   return {
-    gsi: { connected: gsi.connected, lastFrameAgoMs: gsi.lastFrameAgoMs ?? null },
+    gsi: {
+      connected: gsi.connected,
+      lastFrameAgoMs: gsi.lastFrameAgoMs ?? null,
+      // An older core omits everReceived; it can still tell about its own run.
+      everReceived:
+        typeof gsi.everReceived === 'boolean'
+          ? gsi.everReceived
+          : typeof gsi.lastFrameAgoMs === 'number',
+    },
     obs: {
       connected: obs.connected,
       sceneActive: obs.sceneActive,
@@ -884,6 +915,16 @@ function parseStatusSnapshot(payload: unknown): StatusSnapshot | null {
     storage: { lowDisk: parseLowDiskStatus(payload.storage) },
     // deletes likewise: absent (an older core) or malformed reads as none pending.
     deletes: parsePendingDeletes(payload.deletes),
+    problem: parseProblem(payload.problem),
+  };
+}
+
+// problem from a status payload, or null when nothing is wrong / the field is absent or malformed.
+function parseProblem(problem: unknown): RecorderProblem | null {
+  if (!isRecord(problem) || typeof problem.reason !== 'string') return null;
+  return {
+    reason: problem.reason,
+    matchId: typeof problem.matchId === 'number' ? problem.matchId : null,
   };
 }
 

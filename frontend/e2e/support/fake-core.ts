@@ -38,7 +38,7 @@ export class FakeCore {
   readonly markers = new Map<number, Omit<Marker, 'matchId'>[]>();
   readonly pauses = new Map<number, Omit<PauseSpan, 'matchId'>[]>();
   status: StatusSnapshot = {
-    gsi: { connected: true, lastFrameAgoMs: 500 },
+    gsi: { connected: true, lastFrameAgoMs: 500, everReceived: true },
     obs: {
       connected: false,
       sceneActive: false,
@@ -49,6 +49,7 @@ export class FakeCore {
     fsm: { state: 'IDLE', activeMatchId: null },
     storage: { lowDisk: null },
     deletes: { matchIds: [], clipIds: [] },
+    problem: null,
   };
 
   // Every call that would change something, in order. "Nothing was deleted yet" is checked here.
@@ -186,6 +187,8 @@ export class FakeCore {
         return json(route, 200, this.clips);
       case 'GET /buckets/counts':
         return json(route, 200, this.counts());
+      case 'GET /setup/gsi':
+        return json(route, 200, { listenerUri: 'http://127.0.0.1:3223/gsi' });
       case 'POST /recording/stop': {
         const wasRecording = this.status.obs.recording;
         this.setStatus({ obs: { ...this.status.obs, recording: false } });

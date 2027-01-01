@@ -3,6 +3,7 @@ import { useLibraryStore, type Bucket } from '../store/library';
 import { BUCKET_LABELS } from '../store/buckets';
 import { stopRecording, type BucketCounts, type Status } from '../api/client';
 import { DRY_RUN_MARKER, isDryRun } from '../lib/dry-run';
+import { problemCard } from '../lib/recorder-problem';
 import './sidebar.css';
 
 export type SettingsTab = 'recording' | 'gsi' | 'general';
@@ -53,18 +54,22 @@ function countFor(counts: BucketCounts, key: Bucket): number {
 }
 
 // Derives the status card's label + state from the live Status. Recording is the
-// loudest state (red pulse); else GSI connectivity drives green/idle; null means
-// the core/socket is not yet reporting.
+// loudest state (red pulse); then a problem that keeps matches from being recorded, which a green
+// feed must not hide; else GSI connectivity drives green/idle; null means the core/socket is not yet
+// reporting.
 function deriveStatus(status: Status | null): {
   readonly title: string;
   readonly text: string;
-  readonly state: 'unknown' | 'idle' | 'watching' | 'recording';
+  readonly state: 'unknown' | 'idle' | 'watching' | 'recording' | 'problem';
 } {
   if (status === null) {
     return { title: 'RECORDER', text: 'connecting…', state: 'unknown' };
   }
   if (status.recording) {
     return { title: 'RECORDER', text: 'Recording · live', state: 'recording' };
+  }
+  if (status.snapshot.problem) {
+    return { title: 'RECORDER', text: problemCard(status.snapshot.problem).text, state: 'problem' };
   }
   if (status.gsiConnected) {
     return { title: 'RECORDER', text: 'Watching · GSI ok', state: 'watching' };
@@ -88,6 +93,7 @@ export function Sidebar({
   const dryRun = useLibraryStore((s) => isDryRun(s.update));
 
   const card = deriveStatus(status);
+  const problem = status?.snapshot.problem ? problemCard(status.snapshot.problem) : null;
 
   // Manual stop: a two-click confirm guards against an accidental click cutting a live
   // match in half. First click arms ("Confirm stop?"); second click finalizes. The arm
@@ -173,6 +179,16 @@ export function Sidebar({
         {dryRun && (
           <div className="sb-status-dryrun" role="status">
             {DRY_RUN_MARKER}
+          </div>
+        )}
+        {problem !== null && (
+          <div className="sb-status-warn" role="alert">
+            {problem.detail}
+            {problem.needsSetup && (
+              <button type="button" className="sb-setup-btn" onClick={() => onOpenSettings('gsi')}>
+                Finish setup
+              </button>
+            )}
           </div>
         )}
         {/* Persists after the recording ends (the core keeps the flag until the next recording

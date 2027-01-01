@@ -344,6 +344,33 @@ test.describe('live updates', () => {
     await expect(library.names).toHaveText(['Lina', 'Axe']);
   });
 
+  test('says when a live match is not being recorded, and when it is again', async ({
+    core,
+    library,
+  }) => {
+    await library.open();
+    core.setStatus({ problem: { reason: 'obsNotConnected', matchId: 111 } });
+    await expect(library.recorderStatus).toHaveText('Not recording');
+    await expect(library.recorderWarning).toContainText('This match isn’t being recorded.');
+    await expect(library.recorderWarning).toContainText('antivirus');
+
+    core.setStatus({ problem: null, obs: { ...core.status.obs, connected: true, recording: true } });
+    await expect(library.recorderStatus).toHaveText('Recording · live');
+    await expect(library.recorderWarning).toHaveCount(0);
+  });
+
+  test('a Dota that sends no match data leads to setup', async ({ page, core, library }) => {
+    await library.open();
+    core.setStatus({
+      gsi: { connected: false, lastFrameAgoMs: null },
+      problem: { reason: 'noMatchData', matchId: null },
+    });
+    await expect(library.recorderStatus).toHaveText('No match data');
+
+    await library.recorderWarning.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Game State Integration' })).toBeVisible();
+  });
+
   test('stopping a live recording takes two clicks', async ({ page, core, library }) => {
     core.setStatus({ obs: { ...core.status.obs, connected: true, recording: true } });
     await library.open();
