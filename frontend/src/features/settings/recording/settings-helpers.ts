@@ -51,12 +51,13 @@ export const FPS_PRESETS: ReadonlyArray<{ readonly value: number; readonly label
   { value: 60, label: '60 fps' },
 ];
 
-// OBS RecQuality tokens (case-sensitive). "Small" is tolerated if already stored but
-// omitted from the picker. A stored value outside this list is preserved as a leading option.
+// OBS RecQuality tokens (case-sensitive). "Small" and "Lossless" are tolerated if already stored
+// but omitted from the picker. OBS records Lossless as an AVI whatever the format says, which the
+// in-app player can't decode, and one match can be larger than the default cap. A stored value
+// outside this list is preserved as a leading option.
 export const QUALITY_PRESETS: ReadonlyArray<{ readonly value: string; readonly label: string }> = [
   { value: 'Stream', label: 'Stream (smaller files)' },
   { value: 'HQ', label: 'High quality' },
-  { value: 'Lossless', label: 'Lossless (huge files)' },
 ];
 
 // OBS RecFormat2 containers. Restricted to the MP4 variants the in-app Chromium <video> can decode

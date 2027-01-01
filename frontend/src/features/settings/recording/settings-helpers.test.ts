@@ -5,6 +5,7 @@ import {
   CAP_MIN_GB,
   PADDING_MAX_S,
   PADDING_MIN_S,
+  QUALITY_PRESETS,
   allowedBytes,
   capExceedsDrive,
   clampCapGb,
@@ -99,6 +100,19 @@ describe('withStoredOption', () => {
 
   it('labels a blank stored value with an em dash', () => {
     expect(withStoredOption(presets, '')).toEqual([{ value: '', label: '—' }, ...presets]);
+  });
+});
+
+describe('the quality picker', () => {
+  const offered = (stored: string): string[] =>
+    withStoredOption(QUALITY_PRESETS, stored).map((o) => o.value);
+
+  it('does not offer Lossless, which the player cannot show', () => {
+    expect(offered('Stream')).toEqual(['Stream', 'HQ']);
+  });
+
+  it('still shows a stored Lossless, so a save keeps it', () => {
+    expect(offered('Lossless')).toEqual(['Lossless', 'Stream', 'HQ']);
   });
 });
 
