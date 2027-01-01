@@ -274,6 +274,11 @@ type Machine struct {
 	// the next boot's orphan scan adopts the file instead.
 	orphaned atomic.Pointer[orphanedStop]
 
+	// failedStarts is the match whose recording can't be started, nil when there is none. Only ever
+	// written under mu. startFailure is why the frame being handled couldn't start one.
+	failedStarts atomic.Pointer[failedStarts]
+	startFailure StartFailure
+
 	demoSkipLogged       bool
 	notConnectedCount    int
 	notReadyCount        int
@@ -347,7 +352,9 @@ func (m *Machine) ReleaseIdleAudio() {
 func (m *Machine) OnFrame(frame gsi.Frame) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.startFailure = ""
 	m.onFrame(frame)
+	m.trackFailedStarts(&frame, m.startFailure)
 }
 
 func (m *Machine) onFrame(frame gsi.Frame) {
@@ -624,17 +631,20 @@ func (m *Machine) shouldRollToNewRecording(frame *gsi.Frame) bool {
 
 func (m *Machine) startRecording(frame gsi.Frame) {
 	if !m.recorder.EnsureConnected() {
+		m.startFailure = OBSNotConnected
 		m.logEveryN(&m.notConnectedCount, "fsm: cannot start recording, OBS is not connected; will retry on the next frame")
 		return
 	}
 	// The captures exist only while a match records, so add them before the gate that looks for one.
 	m.recorder.AttachAudio()
 	if !m.recorder.IsReady() {
+		m.startFailure = OBSNotReady
 		m.logEveryN(&m.notReadyCount, "fsm: OBS is connected but not ready to record (no active scene or no live audio); will retry on the next frame")
 		return
 	}
 	// A lost graphics device leaves OBS ready by every check above, and StartRecord writes an empty file.
 	if m.holdStartForBrokenRenderer(frame.MonotonicNanos) {
+		m.startFailure = OBSNotRendering
 		return
 	}
 	if o := m.orphaned.Load(); o != nil {
@@ -650,6 +660,7 @@ func (m *Machine) startRecording(frame gsi.Frame) {
 		// Everything here must un-arm: OnFrame no-ops on armed, so a lingering one would silently end
 		// recording for the session.
 		m.setState(StateIdle)
+		m.startFailure = OBSStartFailed
 		if errors.Is(err, ErrStartNotConfirmed) {
 			// Which connection took the request, read before anything else: the start held the OBS
 			// controller's lock through its wait, and a reconnect needs that lock, so this is the
