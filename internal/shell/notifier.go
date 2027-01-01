@@ -36,7 +36,7 @@ const (
 	noMatchDataBody    = "Your matches won't be recorded until setup is finished. Open Dota 2 Recorder to finish it."
 
 	blackTitle = "The recording is black"
-	blackBody  = "Dota's picture isn't being captured. If Steam or Dota runs as administrator, turn that off and restart Dota. " +
+	blackBody  = "Dota's picture isn't being captured. If Steam or Dota runs as administrator, turn that off, then restart Steam and Dota. " +
 		"If another OBS or clip app is capturing Dota, close it."
 )
 

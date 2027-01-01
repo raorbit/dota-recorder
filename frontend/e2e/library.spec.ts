@@ -367,6 +367,19 @@ test.describe('live updates', () => {
     await expect(library.names).toHaveText(['Lina', 'Axe']);
   });
 
+  test('stopping a live recording takes two clicks', async ({ page, core, library }) => {
+    core.setStatus({ obs: { ...core.status.obs, connected: true, recording: true } });
+    await library.open();
+    await expect(library.recorderStatus).toHaveText('Recording · live');
+
+    await page.getByRole('button', { name: 'Stop recording' }).click();
+    expect(core.changes).toEqual([]);
+
+    await page.getByRole('button', { name: 'Confirm stop?' }).click();
+    await expect(library.recorderStatus).toHaveText('Watching · GSI ok');
+    expect(core.changes).toEqual([{ method: 'POST', path: '/recording/stop', body: null }]);
+  });
+
   test('says when a live match is not being recorded, and when it is again', async ({
     core,
     library,
@@ -383,6 +396,21 @@ test.describe('live updates', () => {
     });
     await expect(library.recorderStatus).toHaveText('Recording · live');
     await expect(library.recorderWarning).toHaveCount(0);
+  });
+
+  test('a match that is not being recorded shows over an older recording OBS holds on to', async ({
+    core,
+    library,
+    page,
+  }) => {
+    core.status = {
+      ...core.status,
+      problem: { reason: 'obsStartFailed', matchId: 111 },
+      obs: { ...core.status.obs, connected: true, recording: true },
+    };
+    await library.open();
+    await expect(library.recorderStatus).toHaveText('Not recording');
+    await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible();
   });
 
   test('a black recording comes with what to check, during it and after', async ({
@@ -411,19 +439,6 @@ test.describe('live updates', () => {
 
     await library.recorderWarning.getByRole('button', { name: 'Finish setup' }).click();
     await expect(page.getByRole('heading', { name: 'Game State Integration' })).toBeVisible();
-  });
-
-  test('stopping a live recording takes two clicks', async ({ page, core, library }) => {
-    core.setStatus({ obs: { ...core.status.obs, connected: true, recording: true } });
-    await library.open();
-    await expect(library.recorderStatus).toHaveText('Recording · live');
-
-    await page.getByRole('button', { name: 'Stop recording' }).click();
-    expect(core.changes).toEqual([]);
-
-    await page.getByRole('button', { name: 'Confirm stop?' }).click();
-    await expect(library.recorderStatus).toHaveText('Watching · GSI ok');
-    expect(core.changes).toEqual([{ method: 'POST', path: '/recording/stop', body: null }]);
   });
 });
 

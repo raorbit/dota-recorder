@@ -53,10 +53,10 @@ function countFor(counts: BucketCounts, key: Bucket): number {
   return counts[key];
 }
 
-// Derives the status card's label + state from the live Status. Recording is the
-// loudest state (red pulse); then a problem that keeps matches from being recorded, which a green
-// feed must not hide; else GSI connectivity drives green/idle; null means the core/socket is not yet
-// reporting.
+// Derives the status card's label + state from the live Status. A problem that keeps matches from
+// being recorded comes first: neither a green feed nor an older recording OBS won't let go of may
+// hide it. Then recording (red pulse); else GSI connectivity drives green/idle; null means the
+// core/socket is not yet reporting.
 function deriveStatus(status: Status | null): {
   readonly title: string;
   readonly text: string;
@@ -65,11 +65,11 @@ function deriveStatus(status: Status | null): {
   if (status === null) {
     return { title: 'RECORDER', text: 'connecting…', state: 'unknown' };
   }
-  if (status.recording) {
-    return { title: 'RECORDER', text: 'Recording · live', state: 'recording' };
-  }
   if (status.snapshot.problem) {
     return { title: 'RECORDER', text: problemCard(status.snapshot.problem).text, state: 'problem' };
+  }
+  if (status.recording) {
+    return { title: 'RECORDER', text: 'Recording · live', state: 'recording' };
   }
   if (status.gsiConnected) {
     return { title: 'RECORDER', text: 'Watching · GSI ok', state: 'watching' };
@@ -93,6 +93,7 @@ export function Sidebar({
   const dryRun = useLibraryStore((s) => isDryRun(s.update));
 
   const card = deriveStatus(status);
+  const recording = status?.recording === true;
   const problem = status?.snapshot.problem ? problemCard(status.snapshot.problem) : null;
 
   // Manual stop: a two-click confirm guards against an accidental click cutting a live
@@ -103,11 +104,11 @@ export function Sidebar({
   const [stopError, setStopError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (card.state !== 'recording') {
+    if (!recording) {
       setConfirming(false);
       setStopError(null);
     }
-  }, [card.state]);
+  }, [recording]);
 
   const onStopClick = (): void => {
     if (!confirming) {
@@ -196,14 +197,14 @@ export function Sidebar({
             afterwards, so a warning gated on 'recording' would never be seen. */}
         {status?.captureBlack === true && (
           <div className="sb-status-warn" role="alert">
-            {card.state === 'recording'
+            {recording
               ? '⚠ Capture looks black — the Dota window isn’t being recorded.'
               : '⚠ The last recording looked black — the Dota window wasn’t captured.'}{' '}
-            If Steam or Dota runs as administrator, turn that off and restart Dota. If another OBS
-            or clip app is capturing Dota, close it.
+            If Steam or Dota runs as administrator, turn that off, then restart Steam and Dota. If
+            another OBS or clip app is capturing Dota, close it.
           </div>
         )}
-        {card.state === 'recording' && (
+        {recording && (
           <div className="sb-stop-wrap">
             <button
               type="button"
