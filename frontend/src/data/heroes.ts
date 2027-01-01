@@ -164,6 +164,7 @@ const HERO_NAMES: Readonly<Record<string, string>> = {
   muerta: 'Muerta',
   kez: 'Kez',
   largo: 'Largo',
+  bex: 'Bex & Bogg',
 };
 
 /** The slug ("drow_ranger") from a raw GSI hero name, or null when there's no hero. */

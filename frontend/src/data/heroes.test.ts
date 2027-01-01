@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { heroIconCdnUrl, heroIconUrl } from './heroes';
+import { heroDisplayName, heroIconCdnUrl, heroIconUrl } from './heroes';
 
 const CDN = 'https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/heroes/';
+
+describe('heroDisplayName', () => {
+  it('names a hero whose slug is not its name', () => {
+    expect(heroDisplayName('npc_dota_hero_bex')).toBe('Bex & Bogg');
+  });
+});
 
 describe('heroIconCdnUrl', () => {
   it('builds the Valve CDN URL from a full GSI hero name (npc_dota_hero_ prefix stripped)', () => {
