@@ -299,3 +299,6 @@ The open-source libraries and fonts inside the app itself are listed with their 
 
 The app's own code is [MIT](LICENSE). The bundled OBS and ffmpeg keep their own licenses,
 listed above.
+
+This app is not affiliated with or endorsed by Valve. Dota 2 and the hero portraits are the
+property of Valve Corporation.
