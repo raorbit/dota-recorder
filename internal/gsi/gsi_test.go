@@ -525,3 +525,58 @@ func TestAuthorizedFrameAgeIgnoresAWallClockStep(t *testing.T) {
 		t.Fatalf("authorized ago = %d ms, want 100", got)
 	}
 }
+
+// watchedFrame is what Dota sends while the user watches a game: everyone's blocks, nested by team.
+const watchedFrame = `{
+	"map": {"name": "start", "matchid": "777", "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"},
+	"player": {
+		"team2": {"player0": {"steamid": "76561190000000001", "accountid": "11", "name": "someone", "activity": "playing", "kills": 4}},
+		"team3": {"player5": {"steamid": "76561190000000002", "accountid": "22", "name": "someone else", "activity": "playing", "kills": 2}}
+	},
+	"hero": {
+		"team2": {"player0": {"id": 6, "name": "npc_dota_hero_drow_ranger", "alive": true}},
+		"team3": {"player5": {"id": 2, "name": "npc_dota_hero_axe", "alive": false}}
+	}
+}`
+
+func TestBlocksNestedByTeamReadAsSpectatingWithNoPlayerOfTheUsersOwn(t *testing.T) {
+	want := Frame{
+		WallClockMillis: 1_700_000_000_000,
+		MonotonicNanos:  5_000_000_000,
+		GameState:       "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS",
+		MatchID:         777,
+		MapName:         "start",
+		Spectating:      true,
+	}
+	if got := parseFrame(t, watchedFrame); got != want {
+		t.Fatalf("frame = %+v\nwant    %+v", got, want)
+	}
+}
+
+func TestSpectatingNeedsATeamWithPlayersAndNoHeroOfTheUsersOwn(t *testing.T) {
+	for name, c := range map[string]struct {
+		body string
+		want bool
+	}{
+		"only the player block":       {`{"player": {"team2": {"player0": {"kills": 1}}}}`, true},
+		"only the hero block":         {`{"hero": {"team3": {"player7": {"id": 2}}}}`, true},
+		"one team empty":              {`{"player": {"team2": {}, "team3": {"player5": {}}}}`, true},
+		"no blocks":                   {`{"map": {"matchid": "1"}}`, false},
+		"empty blocks":                {`{"player": {}, "hero": {}}`, false},
+		"a player of their own":       {`{"player": {"activity": "playing", "team_name": "radiant"}, "hero": {"id": -1}}`, false},
+		"a hero of their own as well": {`{"player": {"team2": {"player0": {}}}, "hero": {"name": "npc_dota_hero_axe"}}`, false},
+		"both teams empty":            {`{"player": {"team2": {}, "team3": {}}}`, false},
+		"a team that is null":         {`{"player": {"team2": null}}`, false},
+		"a team that is a string":     {`{"player": {"team2": "radiant"}}`, false},
+		"a team that is a number":     {`{"hero": {"team2": 2}}`, false},
+		"a team that is a list":       {`{"hero": {"team3": [{"player0": {}}]}}`, false},
+		"players that are no objects": {`{"player": {"team2": {"player0": 1, "player1": null}}}`, false},
+		"a team of something else":    {`{"player": {"team2": {"score": {}}}}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := parseFrame(t, c.body).Spectating; got != c.want {
+				t.Fatalf("spectating = %v, want %v", got, c.want)
+			}
+		})
+	}
+}

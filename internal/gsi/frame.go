@@ -1,6 +1,8 @@
 package gsi
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"math"
 	"strconv"
@@ -31,6 +33,9 @@ const (
 // PlayerPresent report them independently, because a reconnect can drop one and not the other. Alive
 // is only true when the hero block exists and reports alive, so a missing hero never reads as a
 // phantom death. An absent player block leaves the counters at zero, and the tagger allows for that.
+//
+// Spectating marks a game the user only watches, live or as a replay. Its hero and player blocks hold
+// everyone else's, so both read as absent.
 type Frame struct {
 	WallClockMillis int64
 	MonotonicNanos  int64
@@ -50,6 +55,7 @@ type Frame struct {
 	Assists         int
 	RadiantScore    int
 	DireScore       int
+	Spectating      bool
 }
 
 // IsHeroDemo keys off the map name rather than a zero match id, which a private lobby reports too.
@@ -84,12 +90,46 @@ type playerBlock struct {
 	Kills     flexInt    `json:"kills"`
 	Deaths    flexInt    `json:"deaths"`
 	Assists   flexInt    `json:"assists"`
+	teamBlocks
 }
 
 type heroBlock struct {
 	ID    flexInt    `json:"id"`
 	Name  flexString `json:"name"`
 	Alive flexBool   `json:"alive"`
+	teamBlocks
+}
+
+// teamBlocks is the other shape of the player and hero blocks. To someone playing, Dota sends their own
+// fields flat. To someone watching, it nests all ten players by team, 2 for Radiant and 3 for Dire:
+// {"team2": {"player0": {...}, ...}, "team3": {"player5": {...}, ...}}.
+type teamBlocks struct {
+	Team2 teamPlayers `json:"team2"`
+	Team3 teamPlayers `json:"team3"`
+}
+
+func (b teamBlocks) nested() bool {
+	return bool(b.Team2 || b.Team3)
+}
+
+// teamPlayers reports a team object with at least one player object in it. Anything else there reads as
+// false and never fails the decode: the frame may be a real match's, which has to be recorded whatever
+// these keys turn into.
+type teamPlayers bool
+
+func (v *teamPlayers) UnmarshalJSON(data []byte) error {
+	*v = false
+	var players map[string]json.RawMessage
+	if json.Unmarshal(data, &players) != nil {
+		return nil
+	}
+	for name, player := range players {
+		if strings.HasPrefix(name, "player") && bytes.HasPrefix(player, []byte("{")) {
+			*v = true
+			return nil
+		}
+	}
+	return nil
 }
 
 type authBlock struct {
@@ -125,12 +165,22 @@ func IsValidAccountID(v int64) bool {
 	return v > 0 && v <= math.MaxUint32
 }
 
+// spectating reports a payload whose blocks are nested by team. A hero of the user's own beside them
+// means they are playing after all.
+func (p *Payload) spectating() bool {
+	if p.Hero != nil && p.Hero.Name != "" {
+		return false
+	}
+	return (p.Player != nil && p.Player.nested()) || (p.Hero != nil && p.Hero.nested())
+}
+
 // Frame flattens the payload, stamped with the arrival times the receiver took on entry.
 func (p *Payload) Frame(wallClockMillis, monotonicNanos int64) Frame {
 	frame := Frame{
 		WallClockMillis: wallClockMillis,
 		MonotonicNanos:  monotonicNanos,
 		GameState:       UnknownState,
+		Spectating:      p.spectating(),
 	}
 	if m := p.Map; m != nil {
 		if m.GameState != "" {
@@ -143,13 +193,13 @@ func (p *Payload) Frame(wallClockMillis, monotonicNanos int64) Frame {
 		frame.RadiantScore = int(m.RadiantScore)
 		frame.DireScore = int(m.DireScore)
 	}
-	if h := p.Hero; h != nil {
+	if h := p.Hero; h != nil && !frame.Spectating {
 		frame.HeroPresent = true
 		frame.Alive = bool(h.Alive)
 		frame.Hero = string(h.Name)
 		frame.HeroID = int(h.ID)
 	}
-	if player := p.Player; player != nil {
+	if player := p.Player; player != nil && !frame.Spectating {
 		frame.PlayerPresent = true
 		frame.Kills = int(player.Kills)
 		frame.Deaths = int(player.Deaths)
