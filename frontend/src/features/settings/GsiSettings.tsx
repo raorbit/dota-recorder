@@ -183,6 +183,10 @@ export function GsiSettings({ gsi }: GsiSettingsProps): React.JSX.Element {
               options, then restart Dota. The status above goes green once a match is in progress
               and recording arms automatically.
             </p>
+            <p>
+              The app has to be running to record. Turn on <strong>Launch at login</strong> in
+              Settings &gt; General to have it start again after a restart of your PC.
+            </p>
           </div>
         )}
 
