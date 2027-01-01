@@ -144,8 +144,9 @@ type Recorder interface {
 }
 
 // stopRecording cuts a recording short, and the rest of that match isn't recorded. It's also the way
-// out of a match that never sends POST_GAME, ahead of the state machine's own menu timeout. It stops an output the
-// machine has lost track of too, whose status card still says Recording and whose button has to work.
+// out of a match that never sends POST_GAME, ahead of the state machine's own menu timeout. It stops
+// an output the machine has lost track of too, whose status card still says Recording and whose button
+// has to work.
 func (s *Server) stopRecording(w http.ResponseWriter, _ *http.Request) error {
 	wasRecording := s.recorder.State() == fsm.StateRecording
 	if wasRecording {
