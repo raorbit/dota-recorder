@@ -108,6 +108,8 @@ type Settings struct {
 	AutoClipOnRampage  bool          `json:"autoClipOnRampage"`
 	ClipPaddingSeconds int           `json:"clipPaddingSeconds"`
 	RecordDemoMatches  bool          `json:"recordDemoMatches"`
+	// RecordWatchedGames is another key 0.1.x doesn't have, so it's left out while it's off.
+	RecordWatchedGames bool `json:"recordWatchedGames,omitempty"`
 
 	// unknown holds the keys of the file that no setting above takes, a newer version's, each with
 	// its value as it was written. They are written back after the settings, as 0.1.x writes back the

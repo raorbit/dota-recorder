@@ -56,6 +56,7 @@ type settingsView struct {
 	AutoClipOnRampage  bool                       `json:"autoClipOnRampage"`
 	ClipPaddingSeconds int                        `json:"clipPaddingSeconds"`
 	RecordDemoMatches  bool                       `json:"recordDemoMatches"`
+	RecordWatchedGames bool                       `json:"recordWatchedGames"`
 
 	AutoEncoderFallbackFrom *string `json:"autoEncoderFallbackFrom"`
 }
@@ -105,6 +106,7 @@ func toSettingsView(s *settings.Settings) settingsView {
 		AutoClipOnRampage:  s.AutoClipOnRampage,
 		ClipPaddingSeconds: s.ClipPaddingSeconds,
 		RecordDemoMatches:  s.RecordDemoMatches,
+		RecordWatchedGames: s.RecordWatchedGames,
 	}
 }
 
@@ -126,6 +128,7 @@ type settingsPatch struct {
 	AutoClipOnRampage  *bool                      `json:"autoClipOnRampage"`
 	ClipPaddingSeconds *int                       `json:"clipPaddingSeconds"`
 	RecordDemoMatches  *bool                      `json:"recordDemoMatches"`
+	RecordWatchedGames *bool                      `json:"recordWatchedGames"`
 }
 
 func (s *Server) registerSettingsRoutes() {
@@ -471,5 +474,8 @@ func applyPatch(current *settings.Settings, patch *settingsPatch, videoDir *stri
 	}
 	if patch.RecordDemoMatches != nil {
 		current.RecordDemoMatches = *patch.RecordDemoMatches
+	}
+	if patch.RecordWatchedGames != nil {
+		current.RecordWatchedGames = *patch.RecordWatchedGames
 	}
 }
