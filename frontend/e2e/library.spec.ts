@@ -348,13 +348,16 @@ test.describe('live updates', () => {
     core,
     library,
   }) => {
+    core.status = { ...core.status, problem: { reason: 'obsNotConnected', matchId: 111 } };
     await library.open();
-    core.setStatus({ problem: { reason: 'obsNotConnected', matchId: 111 } });
     await expect(library.recorderStatus).toHaveText('Not recording');
     await expect(library.recorderWarning).toContainText('This match isn’t being recorded.');
     await expect(library.recorderWarning).toContainText('antivirus');
 
-    core.setStatus({ problem: null, obs: { ...core.status.obs, connected: true, recording: true } });
+    core.setStatus({
+      problem: null,
+      obs: { ...core.status.obs, connected: true, recording: true },
+    });
     await expect(library.recorderStatus).toHaveText('Recording · live');
     await expect(library.recorderWarning).toHaveCount(0);
   });
@@ -364,8 +367,8 @@ test.describe('live updates', () => {
     library,
   }) => {
     const live = { ...core.status.obs, connected: true, recording: true, captureBlack: true };
+    core.status = { ...core.status, obs: live };
     await library.open();
-    core.setStatus({ obs: live });
     await expect(library.recorderWarning).toContainText('Capture looks black');
     await expect(library.recorderWarning).toContainText('runs as administrator');
 
@@ -375,11 +378,12 @@ test.describe('live updates', () => {
   });
 
   test('a Dota that sends no match data leads to setup', async ({ page, core, library }) => {
-    await library.open();
-    core.setStatus({
+    core.status = {
+      ...core.status,
       gsi: { connected: false, lastFrameAgoMs: null },
       problem: { reason: 'noMatchData', matchId: null },
-    });
+    };
+    await library.open();
     await expect(library.recorderStatus).toHaveText('No match data');
 
     await library.recorderWarning.getByRole('button', { name: 'Finish setup' }).click();
