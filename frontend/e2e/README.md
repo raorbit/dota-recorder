@@ -24,6 +24,7 @@ GitHub runs them on every pull request, in the `browser` job of `.github/workflo
 | ------------------------ | ---------------------------------------------------------------------- |
 | `library.spec.ts`        | Tests for the match library: browsing, search, stars, deletes, updates |
 | `player.spec.ts`         | Tests for the player: playback, markers, clips                         |
+| `watched-games.spec.ts`  | The setting that records watched games too                             |
 | `support/screens.ts`     | Where things are on the two screens, so tests read as actions          |
 | `support/fake-core.ts`   | A stand-in for the recorder, with a small library in memory            |
 | `support/sample-data.ts` | Made-up matches, markers and clips                                     |
