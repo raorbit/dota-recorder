@@ -2,8 +2,9 @@ import type { DriveUsage, StorageUsage } from '../../../api/client';
 
 // Save-lifecycle union shared by the container (which owns the state) and the
 // sections that reset it to 'idle' on edit — one declaration so the prop
-// contracts can never drift apart.
-export type SaveState = 'idle' | 'saving' | 'saved' | 'error';
+// contracts can never drift apart. 'confirm' is a save that would delete recordings, waiting for a
+// second click; as with the others, any edit takes it back to 'idle'.
+export type SaveState = 'idle' | 'confirm' | 'saving' | 'saved' | 'error';
 
 export interface SelectOption {
   readonly value: string;

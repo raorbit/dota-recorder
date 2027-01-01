@@ -21,6 +21,7 @@ import {
   withStoredOption,
 } from './recording/settings-helpers';
 import type { SaveState } from './recording/settings-helpers';
+import { changesStorage, newFolders, saveLossWarning } from './recording/save-loss';
 import { useAudioInputs } from './recording/useAudioInputs';
 import { useScenePreview } from './recording/useScenePreview';
 import { useStorageUsage } from './recording/useStorageUsage';
@@ -95,6 +96,12 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
   }, [obs, loadState]);
 
   const [saveState, setSaveState] = useState<SaveState>('idle');
+  // The same, for a save to look at after it has waited for the core, with how often Save was pressed.
+  const latestSaveState = useRef(saveState);
+  const saves = useRef(0);
+  useEffect(() => {
+    latestSaveState.current = saveState;
+  }, [saveState]);
   const [error, setError] = useState<string | null>(null);
   // Per-archive-row validation messages, keyed by the row's stable id. A non-empty map
   // blocks the save (we never drop an invalid row silently) and renders an inline note
@@ -102,6 +109,8 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
   const [driveErrors, setDriveErrors] = useState<Record<string, string>>({});
   // The same for the Max storage field: null, or what is wrong with it.
   const [retentionError, setRetentionError] = useState<string | null>(null);
+  // What the save waiting in the 'confirm' state would delete.
+  const [lossWarning, setLossWarning] = useState<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
@@ -270,7 +279,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
     }
   };
 
-  const onSave = async (): Promise<void> => {
+  const onSave = async (lossConfirmed = false): Promise<void> => {
     // Validate the caps and the archive rows BEFORE flipping into 'saving'. We never silently drop a
     // just-added, half-filled drive (the old behaviour filtered blank-path rows out while
     // still reporting "Saved"); instead we block the save and flag the offending row so the
@@ -321,8 +330,27 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
       }
     }
 
-    setSaveState('saving');
     setError(null);
+    if (!lossConfirmed && settings !== null) {
+      const next = { videoDir, retentionCapGb: retentionGb, storageLocations };
+      if (changesStorage(settings, next)) {
+        // Read the usage now: matches may have been recorded, or swept, since the page opened.
+        setSaveState('saving');
+        saves.current += 1;
+        const thisSave = saves.current;
+        const current = await refreshUsage(newFolders(settings, next));
+        // An edit made meanwhile calls the save off, as it does the question: the values to save
+        // are no longer the ones on the page. So does a later save, which only an edit allows.
+        if (latestSaveState.current !== 'saving' || saves.current !== thisSave) return;
+        const loss = saveLossWarning(settings, next, current);
+        if (loss !== null) {
+          setLossWarning(loss);
+          setSaveState('confirm');
+          return;
+        }
+      }
+    }
+    setSaveState('saving');
 
     const patch: SettingsPatch = {
       resolution: resolution.trim(),
@@ -373,7 +401,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
       setRecordDemoMatches(updated.recordDemoMatches);
       setSaveState('saved');
       // Stat any newly added drive so its free/total + warning appear right after saving.
-      refreshUsage();
+      void refreshUsage();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to save settings.');
       setSaveState('error');
@@ -453,9 +481,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
                 <span className="rec-label" id="rec-demo-label">
                   Record demo matches
                 </span>
-                <p className="rec-desc">
-                  Also record Hero Demo sessions, not just real matches.
-                </p>
+                <p className="rec-desc">Also record Hero Demo sessions, not just real matches.</p>
               </div>
               <div className="rec-control">
                 <button
@@ -620,10 +646,50 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
             </p>
           )}
 
+          {saveState === 'confirm' && (
+            <p className="rec-note rec-note-warn" role="alert">
+              <span className="rec-note-icon" aria-hidden="true">
+                !
+              </span>
+              <strong className="rec-note-label">Warning:</strong> {lossWarning}
+            </p>
+          )}
+
           <div className="rec-actions">
-            <button className="rec-save" type="submit" disabled={saveState === 'saving' || !dirty}>
-              {saveState === 'saving' ? 'Saving…' : 'Save changes'}
-            </button>
+            {saveState === 'confirm' ? (
+              <>
+                {/* Two clicks, as for stopping a recording, but a double click or a second Enter must
+                    not count as both: this button can come up right under the pointer, so the later
+                    click of a double click is ignored, and the focus goes to Cancel. */}
+                <button
+                  key="confirm"
+                  className="rec-save"
+                  type="button"
+                  onClick={(e) => {
+                    if (e.detail < 2) void onSave(true);
+                  }}
+                >
+                  Confirm save?
+                </button>
+                <button
+                  className="rec-browse"
+                  type="button"
+                  autoFocus
+                  onClick={() => setSaveState('idle')}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                key="save"
+                className="rec-save"
+                type="submit"
+                disabled={saveState === 'saving' || !dirty}
+              >
+                {saveState === 'saving' ? 'Saving…' : 'Save changes'}
+              </button>
+            )}
             {saveState === 'saved' && !dirty && <span className="rec-saved">Saved</span>}
           </div>
         </form>

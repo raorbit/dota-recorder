@@ -228,6 +228,7 @@ export interface DriveUsage {
   readonly path: string;
   readonly capBytes: number;
   readonly usedBytes: number;
+  readonly starredBytes: number;
   readonly freeBytes: number | null;
   readonly totalBytes: number | null;
 }
@@ -235,9 +236,11 @@ export interface DriveUsage {
 // GET /storage/usage: per-drive rows plus library-wide totals. `totalBytes` is every stored file
 // that counts toward the caps; `starredBytes` is the starred subset (never auto-deleted by
 // retention). `retired` is the archive drives the user removed, whose files are in neither total.
+// `folders` says how large the drive of each folder asked about is, null when it can't be read.
 export interface StorageUsage {
   readonly drives: DriveUsage[];
-  readonly retired: readonly { readonly path: string; readonly usedBytes: number }[];
+  readonly retired: readonly Pick<DriveUsage, 'path' | 'usedBytes' | 'starredBytes'>[];
+  readonly folders: readonly Pick<DriveUsage, 'path' | 'totalBytes'>[];
   readonly totalBytes: number;
   readonly starredBytes: number;
 }
@@ -400,7 +403,10 @@ const DELETE_TIMEOUT_MS = 10 * 60_000;
 // Sends a delete. Resolves null when the core has no such row (404): it is gone already, deleted
 // from another window or swept by retention, which is what the delete asked for. A timeout rejects
 // with an Error named TimeoutError.
-async function deleteRequest(path: string, headers: Record<string, string>): Promise<Response | null> {
+async function deleteRequest(
+  path: string,
+  headers: Record<string, string>,
+): Promise<Response | null> {
   let res: Response;
   try {
     res = await fetch(`${bridgeBase()}${path}`, {
@@ -468,9 +474,11 @@ export function fetchSettings(): Promise<Settings> {
 }
 
 // Per-drive disk usage for the storage settings UI (real free/total space + computed
-// used bytes per configured drive). Polled alongside the settings form.
-export function fetchStorageUsage(): Promise<StorageUsage> {
-  return getJson<StorageUsage>('/storage/usage');
+// used bytes per configured drive). Polled alongside the settings form. `folders` are ones that
+// aren't saved yet, whose drives' sizes the answer adds.
+export function fetchStorageUsage(folders: readonly string[] = []): Promise<StorageUsage> {
+  const query = new URLSearchParams(folders.map((folder) => ['folder', folder])).toString();
+  return getJson<StorageUsage>(query === '' ? '/storage/usage' : `/storage/usage?${query}`);
 }
 
 // A single polled screenshot of the OBS "Dota" scene. `dataUri` is a ready-to-use
@@ -920,10 +928,7 @@ function parseLowDiskStatus(storage: unknown): LowDiskStatus | null {
 // frame is dropped.
 function parseClipEvent(type: ClipEventType, payload: unknown): ClipEvent | null {
   if (!isRecord(payload) || typeof payload.parentMatchId !== 'number') return null;
-  if (
-    (type === 'clip.progress' || type === 'clip.deleted') &&
-    typeof payload.clipId !== 'number'
-  ) {
+  if ((type === 'clip.progress' || type === 'clip.deleted') && typeof payload.clipId !== 'number') {
     return null;
   }
   if (type === 'clip.progress' && typeof payload.percent !== 'number') {
