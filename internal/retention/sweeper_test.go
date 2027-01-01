@@ -765,6 +765,108 @@ func TestAnOfflineClipsBytesDoNotEvictReachableRecordings(t *testing.T) {
 	}
 }
 
+// removeArchives takes every archive drive out of the settings, as a save without them does.
+func (f *fixture) removeArchives() {
+	f.update(func(s *settings.Settings) {
+		outgoing := s.StorageLocations
+		s.StorageLocations = nil
+		settings.RecordPreviousArchiveDirs(s, outgoing)
+	})
+}
+
+// Its cap went with the drive, so anything counted there would be swept down to the main cap.
+func TestRecordingsOnARemovedArchiveDriveAreNeitherSweptNorCounted(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(2)
+	archive := f.addArchive("archive", 100)
+	var archived []int64
+	for i, name := range []string{"1-a", "2-b", "3-c"} {
+		archived = append(archived, f.seedMatch(archive, "", name+".mp4", name+".jpg", 2*gib, 2*gib, int64(1_000+i), false))
+	}
+	clip := f.seedClip(archive, "", archived[0], "clip-1-a.mp4", "clip-1-a.jpg", gib, gib, 1_000, false)
+	older := f.seed("older.mp4", "older.jpg", gib, 2_000, false)
+	newer := f.seed("newer.mp4", "newer.jpg", 2*gib, 3_000, false)
+	f.removeArchives()
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{older}) || result.TotalAfterBytes != 2*gib {
+		t.Fatalf("result = %+v, want only the oldest recording of the video folder swept", result)
+	}
+	for _, id := range archived {
+		if path := f.match(id).VideoPath; path == "" || !exists(path) {
+			t.Fatalf("recording %d on the removed drive was swept", id)
+		}
+	}
+	if !f.clipExists(clip) || !exists(filepath.Join(archive, "clip-1-a.mp4")) {
+		t.Fatal("the clip on the removed drive was swept")
+	}
+	if f.match(newer).VideoPath == "" {
+		t.Fatal("the newer recording was swept too")
+	}
+}
+
+// Added back, the drive has a cap again and the sweep keeps it to that.
+func TestAnArchiveDriveAddedBackIsSweptAgain(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	archive := f.addArchive("archive", 100)
+	oldest := f.seedMatch(archive, "", "1-a.mp4", "1-a.jpg", 2*gib, 2*gib, 1_000, false)
+	f.seedMatch(archive, "", "2-b.mp4", "2-b.jpg", 2*gib, 2*gib, 2_000, false)
+	f.removeArchives()
+	f.addArchive("archive", 1)
+	f.update(func(s *settings.Settings) { settings.RecordPreviousArchiveDirs(s, nil) })
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{oldest}) {
+		t.Fatalf("result = %+v, want the oldest swept", result)
+	}
+}
+
+// The pass has read its budget when the save lands, and reads the library next.
+func TestAnArchiveDriveAddedBackDuringAPassIsNotSweptToTheOldBudget(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	archive := f.addArchive("archive", 100)
+	f.seedMatch(archive, "", "1-a.mp4", "1-a.jpg", 2*gib, 2*gib, 1_000, false)
+	f.removeArchives()
+	addedBack := false
+	sweeper := f.sweeper(func(o *SweeperOptions) {
+		o.DiskSpace = func(string) (uint64, uint64, error) {
+			if !addedBack {
+				addedBack = true
+				f.addArchive("archive", 100)
+			}
+			return uint64(500 * gib), uint64(500 * gib), nil
+		}
+	})
+
+	result := f.sweep(sweeper)
+
+	if !addedBack || len(result.DeletedIDs) != 0 {
+		t.Fatalf("result = %+v, want nothing swept", result)
+	}
+}
+
+// The main cap still covers the recordings a moved video folder leaves behind.
+func TestRecordingsInAFormerVideoFolderAreStillSwept(t *testing.T) {
+	f := newSweepFixture(t)
+	f.setCapGB(1)
+	old := f.seed("old.mp4", "old.jpg", 2*gib, 1_000, false)
+	f.update(func(s *settings.Settings) {
+		outgoing := s.VideoDir
+		s.VideoDir = filepath.Join(f.root, "new-video")
+		settings.RecordPreviousVideoDir(s, outgoing)
+	})
+
+	result := f.sweep(f.sweeper())
+
+	if !reflect.DeepEqual(result.DeletedIDs, []int64{old}) {
+		t.Fatalf("result = %+v, want the recording in the former video folder swept", result)
+	}
+}
+
 // outsideEveryRoot adds a row whose file lies in a folder no setting names, as a tampered row or a
 // library imported with a folder missing from its settings would.
 func (f *fixture) outsideEveryRoot(size, playedAt int64) (id int64, file string) {

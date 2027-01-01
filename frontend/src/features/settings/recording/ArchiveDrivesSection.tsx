@@ -30,7 +30,8 @@ export function ArchiveDrivesSection({
       <p className="rec-desc aud-intro">
         Finished recordings are moved off the recording drive onto these drives, filling each up to
         its cap. The newest matches stay on the fast recording drive. Leave empty to keep everything
-        on the recording drive.
+        on the recording drive. Removing a drive leaves its recordings alone: they stay in your
+        library and are never deleted automatically.
       </p>
 
       {storageLocations.map((loc, i) => {

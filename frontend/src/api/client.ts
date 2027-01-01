@@ -232,10 +232,12 @@ export interface DriveUsage {
   readonly totalBytes: number | null;
 }
 
-// GET /storage/usage: per-drive rows plus library-wide totals. `totalBytes` is every
-// stored VOD; `starredBytes` is the starred subset (never auto-deleted by retention).
+// GET /storage/usage: per-drive rows plus library-wide totals. `totalBytes` is every stored file
+// that counts toward the caps; `starredBytes` is the starred subset (never auto-deleted by
+// retention). `retired` is the archive drives the user removed, whose files are in neither total.
 export interface StorageUsage {
   readonly drives: DriveUsage[];
+  readonly retired: readonly { readonly path: string; readonly usedBytes: number }[];
   readonly totalBytes: number;
   readonly starredBytes: number;
 }

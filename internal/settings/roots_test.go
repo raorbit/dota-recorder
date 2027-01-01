@@ -45,6 +45,37 @@ func TestIsUnder(t *testing.T) {
 	}
 }
 
+func TestIsManaged(t *testing.T) {
+	s := Settings{
+		VideoDir:            `C:\videos`,
+		StorageLocations:    []StorageLocation{{ID: "a", Path: `E:\archive`, CapGB: 100}, {ID: "b", Path: `G:\parent\in-use`, CapGB: 100}},
+		PreviousVideoDirs:   []string{`D:\old-videos`, `H:\was-both`},
+		PreviousArchiveDirs: []string{`F:\old-archive`, `G:\parent`, `H:\was-both`},
+		ReadOnlyDirs:        []string{`C:\videos\imported`},
+	}
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{`C:\videos\a.mp4`, true},
+		{`E:\archive\a.mp4`, true},
+		// The main cap still covers a folder that used to be the video folder.
+		{`D:\old-videos\a.mp4`, true},
+		{`F:\old-archive\a.mp4`, false},
+		// Inside a removed archive, a folder in use is managed and the files beside it aren't.
+		{`G:\parent\in-use\a.mp4`, true},
+		{`G:\parent\a.mp4`, false},
+		{`H:\was-both\a.mp4`, false},
+		{`C:\videos\imported\a.mp4`, false},
+		{`D:\elsewhere\a.mp4`, false},
+	}
+	for _, tc := range cases {
+		if got := s.IsManaged(tc.path); got != tc.want {
+			t.Errorf("IsManaged(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
 func TestIsUnderADriveRoot(t *testing.T) {
 	if !IsUnder(`E:\a.mp4`, []string{`E:\`}) {
 		t.Fatal("a file on a drive configured at its root should be inside it")

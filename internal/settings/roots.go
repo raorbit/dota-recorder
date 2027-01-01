@@ -30,6 +30,30 @@ func (s *Settings) IsReadOnly(path string) bool {
 	return IsUnder(path, s.ReadOnlyDirs)
 }
 
+// IsManaged reports whether the app looks after a recording at path by itself: counts it toward the
+// budget, and sweeps or moves it. It does in the video folder, in an archive drive and in a folder that
+// used to be the video folder, whose recordings the main cap still covers.
+//
+// It doesn't in a folder that used to be an archive drive, unless one of the folders in use covers it.
+// The drive's own cap went with it, so counted, what it holds would be swept down to the caps that are
+// left, and someone who stops using a drive isn't asking for that. Its recordings still play and can
+// still be deleted by hand, which is what Roots is for. A folder that used to be both is left alone
+// too: nothing says which came last, and only one of the two mistakes deletes recordings.
+func (s *Settings) IsManaged(path string) bool {
+	if s.IsReadOnly(path) {
+		return false
+	}
+	inUse := make([]string, 0, 1+len(s.StorageLocations))
+	inUse = append(inUse, s.VideoDir)
+	for _, location := range s.StorageLocations {
+		inUse = append(inUse, location.Path)
+	}
+	if IsUnder(path, inUse) {
+		return true
+	}
+	return IsUnder(path, s.PreviousVideoDirs) && !IsUnder(path, s.PreviousArchiveDirs)
+}
+
 // OverlapsReadOnly reports whether dir is, contains or lies inside a read-only folder. Recording or
 // archiving into such a folder would mix files the app manages with files it must not touch.
 func (s *Settings) OverlapsReadOnly(dir string) bool {
