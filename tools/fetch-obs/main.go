@@ -15,6 +15,7 @@ import (
 	"github.com/raorbit/dota-recorder-go/tools/internal/fetch"
 )
 
+// The README's "Bundled software" names this version and links its source, so it changes with the pin.
 const (
 	defaultVersion = appinfo.OBSVersion
 	defaultSHA256  = "8d97e4563bd8d22d03e63042aa7dccede1d555c9bd35ce8a9e5019b0d0201bf6"
