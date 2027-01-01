@@ -24,6 +24,11 @@ const (
 
 	// processScanCache spaces out the scans of the process table.
 	processScanCache = 2 * time.Second
+
+	// gameSilentAfter is how long Dota may run without sending a frame before its setup counts as
+	// unfinished. The cfg asks for a heartbeat every 10 s, menu included (see renderCfg in internal/setup), so a
+	// Dota that is set up is heard as soon as it has loaded.
+	gameSilentAfter = 2 * time.Minute
 )
 
 // fsmView is what Demand reads from the state machine, without taking its lock, so a poll can't stall
@@ -51,6 +56,13 @@ type Demand struct {
 	scanned    bool
 	lastScan   int64
 	lastResult bool
+
+	// What GameIsSilent knows of this run of Dota: when it was first seen running, and whether it has
+	// sent an authorized frame.
+	runMu    sync.Mutex
+	inRun    bool
+	runSince int64
+	runHeard bool
 }
 
 // NewDemand returns a Demand that scans the real process table.
@@ -86,6 +98,32 @@ func (d *Demand) IsWanted() bool {
 		return true
 	}
 	return d.isGameRunning()
+}
+
+// GameIsSilent reports that Dota has been running for a while and has sent no authorized frame since
+// it started, so nothing it plays gets recorded: its cfg or its launch option is missing, or it still
+// has an old token. It follows the run from call to call, and the shell's status poll calls it every
+// few seconds. While frames arrive it looks no further, so the process table is only scanned when
+// IsWanted would scan it or while something else keeps OBS up, from the same cache.
+func (d *Demand) GameIsSilent() bool {
+	d.runMu.Lock()
+	defer d.runMu.Unlock()
+	if d.heartbeat.LastAuthorizedFrameAgoMillis() < gsiRecentMS {
+		d.runHeard = true
+		return false
+	}
+	if !d.isGameRunning() {
+		d.inRun, d.runHeard = false, false
+		return false
+	}
+	if d.runHeard {
+		return false
+	}
+	now := d.clock.Nanos()
+	if !d.inRun {
+		d.inRun, d.runSince = true, now
+	}
+	return now-d.runSince >= int64(gameSilentAfter)
 }
 
 func (d *Demand) isGameRunning() bool {
