@@ -29,8 +29,10 @@ to say none in practice.
 Dota's built-in replays are what this app replaces for the review loop, and they fall
 short of it in three ways:
 
-- **Replays expire.** Valve keeps them on the servers for only a couple of weeks, then
-  the match is gone. A VOD on your disk stays until you delete it.
+- **Replays expire.** Valve removes an ordinary match's replay after roughly three months. A VOD
+  is a file on your disk: star it and it stays until you delete it. Unstarred ones are kept up to
+  a storage cap you set (50 GB by default, about 25 matches), and then the app deletes old ones
+  to make room.
 - **Seeking in a replay is slow and glitchy.** Jumping forward or back has to re-simulate
   the game — it takes long enough to break flow, and it usually lands with bugged
   effects. Seeking a video with the arrow keys is near instant.
@@ -39,9 +41,11 @@ short of it in three ways:
   timeline, one click away.
 
 Generic capture tools (instant-replay buffers, clip apps) fix the first two but not the
-third: you still get an untagged video. And the popular clip apps are ad-supported and
-want your clips in their cloud — this one has no ads, no account, and
-[your recordings never leave your machine](#network-activity). Replays keep their own
+third: you still get an untagged video. Steam's built-in Game Recording does put Dota events
+on its timeline, and if a clip now and then is all you want, it may be enough. This app is for
+reviewing: each match is its own video in a library with your hero, K/D/A and result, with your
+own kills and deaths marked. It has no ads and no account, and
+[it never uploads your recordings](#network-activity). Replays keep their own
 strengths — free camera, every player's perspective — but for
 *die → wonder what happened → click → watch*, a marked-up local VOD wins.
 
@@ -52,17 +56,18 @@ Window (React in WebView2, exists only while it is open)
    │  REST + WebSocket over 127.0.0.1
 dotarec.exe  ── one Go process: recorder core, tray, window lifecycle
    │  spawns + reaps
-   ├──────────────► OBS      (bundled, auto-configured, obs-websocket; runs only while Dota does)
+   ├──────────────► OBS      (bundled, auto-configured, obs-websocket; runs while Dota or the recording settings are open)
    └──────────────► ffmpeg   (bundled; runs only to cut a clip)
    Dota 2 ── GSI HTTP POST ──►  dotarec.exe
 ```
 
 The whole app is one process. It parses GSI frames into match state, drives an OBS
 recording, diffs your kills and deaths into timeline markers, and stores VODs plus markers
-in SQLite. OBS runs only while Dota does, and the window is created when you open it and
-destroyed when you close it, so idle in the tray nothing else runs. The app binds strictly
+in SQLite. OBS runs only while Dota does or the recording settings are open, and the window is
+created when you open it and destroyed when you close it, so idle in the tray nothing else
+runs. The app binds strictly
 to `127.0.0.1`, the bundled OBS's websocket is scoped to loopback by a firewall rule the
-installer adds, and there's no server or account — your recordings never leave your machine.
+installer adds, and there's no server or account — the app never uploads your recordings.
 
 The one design detail worth calling out: seek offsets are computed on a monotonic clock
 anchored at OBS's record-start confirmation, never Dota's `game_clock` (which pauses and
@@ -89,9 +94,11 @@ window lifecycle, and the behaviors carried over from 0.1.x.
 
 ## Network activity
 
-No server, no account, no telemetry — your recordings, markers, match database, and Dota account id
-all stay on your machine. The app does make a small, fully enumerable set of outbound calls, listed
-here in full. The only thing ever sent to a third party is public Dota **match IDs**.
+No server and no account, and the app itself has no telemetry: it never sends your recordings,
+markers, match database or Dota account id anywhere. What it sends about your games is the public
+Dota **match ID**, and a request for a hero's picture if that hero is newer than your build. The
+calls it makes are listed below, along with those made by two programs it runs: the bundled OBS and
+Microsoft's WebView2, which draws the window.
 
 **On your machine only (loopback).** How the app, its window, Dota and OBS talk to each other. The
 app binds strictly to `127.0.0.1`; the bundled OBS's websocket cannot bind loopback-only, so the
@@ -108,20 +115,22 @@ prompt in the install:
 
 | Host | When | What's sent | Control |
 | --- | --- | --- | --- |
-| `api.opendota.com` | After each match is recorded | The public **match ID** — plus your optional OpenDota API key only if you set one. Fetches the official scoreboard for result/stats. Your Dota **account id stays local** (used to find your row in the scoreboard) and is never sent. | Automatic; leave the API-key field blank for anonymous requests |
+| `api.opendota.com` | After each match is recorded, and again later if OpenDota doesn't have it yet | The public **match ID** and your IP, plus your OpenDota API key if `settings.json` holds one (`opendotaApiKey`, carried over from 0.1.x; the app has no field for it). Fetches the scoreboard for result/stats. Your Dota **account id stays local** (used to find your row in the scoreboard) and is never sent. | Automatic |
 | `cdn.cloudflare.steamstatic.com` | **Fallback only** — a hero portrait not in the bundled set (e.g. a hero newer than your build) | One `<hero>.png` image request (your IP + which hero). Portraits ship bundled, so normal use requests nothing here. | Only reached for a not-yet-bundled hero |
-| `github.com` | **Installed copies only** — update checks (~2 min after launch, then every 4 h) and the download of an update; also opening release notes in your browser | Your IP | Settings → **Auto-update** (on by default) |
+| `api.github.com`, `github.com` and GitHub's download host | **Installed copies only** — update checks (~2 min after launch, then every 4 h) and the download of an update; also opening release notes in your browser | Your IP | Settings → General → **Automatic updates** (on by default). After a crash, or when the app can't start, it looks for a newer version even with this off, but doesn't download it |
+| `obsproject.com` | Each time the **bundled OBS** starts, which is when Dota does or when you open the recording settings. This is OBS's own doing: it fetches its game-capture compatibility list, streaming-service list and release news | Your IP, the OBS version and a random id OBS makes up to count installations. Nothing about your matches | None in the app |
+| Microsoft | While the window is open | Whatever diagnostic data the **WebView2 runtime** sends, as in any app that uses it | The optional part follows Windows Settings → Privacy & security → Diagnostics & feedback |
 
 **External, at install time only.** The window needs Microsoft's WebView2 runtime. Windows 11 ships
 it; on a Windows 10 without it, the installer runs Microsoft's own bootstrapper, which downloads it
 from Microsoft.
 
-**External, at build time only** — on the build machine; the shipped app never calls these:
+**External, at build time only** — downloads made on the build machine, not by the shipped app:
 `task fetch` pulls OBS and ffmpeg from their GitHub releases, and the hero list from OpenDota plus
 every portrait from the Steam CDN (bundled so icons render offline).
 
-A Content-Security-Policy further restricts the window to the loopback app and to images from the
-app itself plus the Steam CDN, so even a bug can't exfiltrate to an arbitrary host.
+A Content-Security-Policy also limits what the window can load and connect to: the app on loopback,
+and images from the app itself or the Steam CDN.
 
 ## Install
 
@@ -142,6 +151,8 @@ app itself plus the Steam CDN, so even a bug can't exfiltrate to an arbitrary ho
    file for you.
 3. Add `-gamestateintegration` to Dota's Steam launch options (the same panel shows you
    the exact string to copy) and restart Dota.
+4. Optional but worth it: turn on **Launch at login** in **Settings → General**. Without it the app
+   doesn't come back after a restart, and a match you play then isn't recorded.
 
 That's it. Start a match and it records. VODs land in `Videos\Dota2Rec` at roughly 2 GB
 per match on the default Stream/30 fps quality, and a 50 GB disk cap reclaims space from
@@ -160,8 +171,8 @@ and the match database stays in `%APPDATA%\dota-recorder`.
 
 Footprint: closed to the tray with Dota not running, the app is one process of about 30 MB
 of RAM shortly after launch, and less once Windows trims the idle pages — the window is
-destroyed when you close it and the bundled OBS runs only while Dota does. The installer is
-about 170 MB. `scripts/measure-footprint.ps1` prints the breakdown of a running app.
+destroyed when you close it and the bundled OBS runs only while Dota does or the recording
+settings are open. The installer is about 170 MB. `scripts/measure-footprint.ps1` prints the breakdown of a running app.
 
 > **Streaming with your own OBS?** This app runs its own background OBS instance that
 > Game-Captures Dota. Ports and config never clash with your install (the managed OBS
