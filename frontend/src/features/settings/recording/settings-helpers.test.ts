@@ -7,6 +7,7 @@ import {
   PADDING_MIN_S,
   QUALITY_PRESETS,
   allowedBytes,
+  capError,
   capExceedsDrive,
   clampCapGb,
   clampPadding,
@@ -16,15 +17,23 @@ import {
   withStoredOption,
 } from './settings-helpers';
 
-describe('clampCapGb', () => {
-  it('snaps a blank/NaN field up to the floor', () => {
-    expect(clampCapGb(Number(''))).toBe(CAP_MIN_GB);
-    expect(clampCapGb(NaN)).toBe(CAP_MIN_GB);
+describe('capError', () => {
+  it('refuses a cleared field, 0 and anything else below the floor', () => {
+    for (const value of [Number(''), NaN, 0, -5, CAP_MIN_GB - 1]) {
+      expect(capError(value)).toBe('Enter a cap of at least 10 GB.');
+    }
   });
 
-  it('snaps a below-floor value up to the floor', () => {
-    expect(clampCapGb(0)).toBe(CAP_MIN_GB);
-    expect(clampCapGb(CAP_MIN_GB - 1)).toBe(CAP_MIN_GB);
+  it('accepts any whole number from the floor up', () => {
+    for (const value of [CAP_MIN_GB, 11, 75, 256, 1024, CAP_MAX_GB + 1]) {
+      expect(capError(value)).toBeNull();
+    }
+  });
+});
+
+describe('clampCapGb', () => {
+  it('leaves a cleared field as it is, for capError to refuse', () => {
+    expect(clampCapGb(Number(''))).toBe(0);
   });
 
   it('rounds a fractional value in range', () => {

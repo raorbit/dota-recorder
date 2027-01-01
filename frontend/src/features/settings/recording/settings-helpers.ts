@@ -83,13 +83,17 @@ export const CAP_MAX_GB = 2_147_483_647;
 export const PADDING_MIN_S = 1;
 export const PADDING_MAX_S = 60;
 
-// Coerce a cap field's raw value into the positive integer the backend accepts. The core
-// rejects <=0 (a cleared field yields Number('')===0) and anything past CAP_MAX_GB, so we never
-// send either or a fractional cap: blank/NaN/<=0 snaps up to CAP_MIN_GB, anything past the
-// ceiling clamps down to it, and any fraction is rounded. Used both to reflect a sane value back
-// into the field (onBlur) and to sanitize what we PUT.
+// What is wrong with a cap field's value, or null when it can be saved. A cleared field reads as 0,
+// and someone who types 0 may mean "no limit", so a cap below the floor is never turned into the
+// floor: that would have the sweeper delete the library down to it.
+export function capError(value: number): string | null {
+  return value >= CAP_MIN_GB ? null : `Enter a cap of at least ${CAP_MIN_GB} GB.`;
+}
+
+// Coerce a cap that capError lets through into the integer the backend accepts: a fraction is
+// rounded and anything past the ceiling clamps down to it. Used both to reflect the value back into
+// the field (onBlur) and to sanitize what we PUT.
 export function clampCapGb(value: number): number {
-  if (!Number.isFinite(value) || value < CAP_MIN_GB) return CAP_MIN_GB;
   return Math.min(Math.round(value), CAP_MAX_GB);
 }
 

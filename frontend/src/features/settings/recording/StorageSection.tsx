@@ -14,7 +14,9 @@ interface StorageSectionProps {
   readonly videoDir: string;
   readonly setVideoDir: Dispatch<SetStateAction<string>>;
   readonly retentionGb: number;
-  readonly setRetentionGb: Dispatch<SetStateAction<number>>;
+  readonly setRetentionGb: (capGb: number) => void;
+  // What is wrong with the cap, set when it blocked a save.
+  readonly retentionError: string | null;
   // Library-wide totals and every drive's saved cap (drives the "storing … out of … allowed" note).
   // Null until stat'd.
   readonly usage: StorageUsage | null;
@@ -31,6 +33,7 @@ export function StorageSection({
   setVideoDir,
   retentionGb,
   setRetentionGb,
+  retentionError,
   usage,
   activeUsage,
   folderChanged,
@@ -99,16 +102,18 @@ export function StorageSection({
             max={CAP_MAX_GB}
             step={10}
             value={retentionGb}
+            aria-invalid={retentionError !== null}
             onChange={(e) => {
               // Keep the raw value while typing (so the field can be cleared and
-              // retyped); NaN is held as 0 and snapped to the floor on blur/save.
+              // retyped); a cleared field is held as 0, which a save refuses.
               const v = Number(e.target.value);
               setRetentionGb(Number.isFinite(v) ? v : 0);
-              setSaveState('idle');
             }}
-            // Reflect a sensible value once the user leaves the field: a cleared/<=0
-            // cap snaps up to the floor rather than persisting (and later sending) 0.
-            onBlur={() => setRetentionGb((v) => clampCapGb(v))}
+            // Show the cap a save would store once the user leaves the field.
+            onBlur={() => {
+              const clamped = clampCapGb(retentionGb);
+              if (clamped !== retentionGb) setRetentionGb(clamped);
+            }}
           />
           <span className="rec-capunit">GB</span>
           {activeUsage && (
@@ -118,6 +123,14 @@ export function StorageSection({
           )}
         </div>
       </div>
+      {retentionError !== null && (
+        <p className="rec-note rec-note-warn" role="alert">
+          <span className="rec-note-icon" aria-hidden="true">
+            !
+          </span>
+          <strong className="rec-note-label">Warning:</strong> {retentionError}
+        </p>
+      )}
       {capExceedsDrive(retentionGb, activeUsage) && (
         // role="alert" (assertive): a cap that can't be reached is an actionable
         // problem the user should hear immediately, not a passive status. The visible

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   fetchSettings,
   updateSettings,
@@ -14,6 +15,7 @@ import {
   PADDING_MAX_S,
   PADDING_MIN_S,
   RES_PRESETS,
+  capError,
   clampCapGb,
   clampPadding,
   withStoredOption,
@@ -98,6 +100,9 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
   // blocks the save (we never drop an invalid row silently) and renders an inline note
   // under the offending drive. Cleared on a clean save / re-edit.
   const [driveErrors, setDriveErrors] = useState<Record<string, string>>({});
+  // The same for the Max storage field: null, or what is wrong with it.
+  const [retentionError, setRetentionError] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -207,6 +212,12 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
     setSaveState('idle');
   };
 
+  const editRetention = (capGb: number): void => {
+    setRetentionGb(capGb);
+    setRetentionError(null);
+    setSaveState('idle');
+  };
+
   // ── Archive-drive mutators (tiered storage). Same immutable-edit + reset-saveState
   // shape as the audio-source mutators above. ──
 
@@ -260,24 +271,29 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
   };
 
   const onSave = async (): Promise<void> => {
-    // Validate the archive rows BEFORE flipping into 'saving'. We never silently drop a
+    // Validate the caps and the archive rows BEFORE flipping into 'saving'. We never silently drop a
     // just-added, half-filled drive (the old behaviour filtered blank-path rows out while
     // still reporting "Saved"); instead we block the save and flag the offending row so the
-    // user can finish or remove it. Cap is checked here too (clampCapGb fixes the wire value,
-    // but a cleared field reads as 0 in the UI and we want an explicit message, not a silent bump).
+    // user can finish or remove it. A cleared cap reads as 0 in the UI and gets an explicit
+    // message too, not a silent bump (see capError).
+    const nextRetentionError = capError(retentionGb);
     const nextDriveErrors: Record<string, string> = {};
     for (const d of storageLocations) {
-      if (d.path.trim() === '') {
-        nextDriveErrors[d.id] = 'Enter a folder for this archive drive.';
-      } else if (!Number.isFinite(d.capGb) || d.capGb <= 0) {
-        nextDriveErrors[d.id] = 'Cap must be greater than 0.';
-      }
+      const wrong =
+        d.path.trim() === '' ? 'Enter a folder for this archive drive.' : capError(d.capGb);
+      if (wrong !== null) nextDriveErrors[d.id] = wrong;
     }
-    if (Object.keys(nextDriveErrors).length > 0) {
-      setDriveErrors(nextDriveErrors);
-      setSaveState('idle'); // not an 'error' state — the form is just incomplete, not failed
+    if (nextRetentionError !== null || Object.keys(nextDriveErrors).length > 0) {
+      flushSync(() => {
+        setRetentionError(nextRetentionError);
+        setDriveErrors(nextDriveErrors);
+        setSaveState('idle'); // not an 'error' state — the form is just incomplete, not failed
+      });
+      // The note can be a screen above the Save button, so go to the field it is about.
+      formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus();
       return;
     }
+    setRetentionError(null);
     setDriveErrors({});
 
     // The output folder must not be blank: the core 400s a blank videoDir (OBS, thumbnails, and the
@@ -311,8 +327,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
     const patch: SettingsPatch = {
       resolution: resolution.trim(),
       videoDir: videoDir.trim(),
-      // Clamp to a positive integer: a cleared Max-storage field is Number('')===0, and the
-      // core now 400s on <=0 — guard it client-side so we never send a non-positive cap.
+      // Checked above to be at least the floor; this rounds it and keeps it under the ceiling.
       retentionCapGb: clampCapGb(retentionGb),
       // Only carry the account id when the user actually edited the field this session.
       // An untouched field is omitted so an unrelated save can't clobber the id the core
@@ -325,8 +340,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
       }),
       // FULL-LIST REPLACE: always send the complete current array.
       audioSources,
-      // FULL-LIST REPLACE too. All rows are validated non-blank above; clamp each cap to a
-      // positive integer so a momentarily-cleared cap field can't slip a 0 onto the wire.
+      // FULL-LIST REPLACE too. All rows are validated above; each cap is rounded as well.
       storageLocations: storageLocations.map((d) => ({ ...d, capGb: clampCapGb(d.capGb) })),
       fps,
       quality,
@@ -393,6 +407,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
 
       {loadState === 'ready' && (
         <form
+          ref={formRef}
           className="rec-form"
           // onSave checks the fields itself. The browser's own check would also refuse every cap
           // that isn't a multiple of the inputs' step.
@@ -539,7 +554,8 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
             videoDir={videoDir}
             setVideoDir={setVideoDir}
             retentionGb={retentionGb}
-            setRetentionGb={setRetentionGb}
+            setRetentionGb={editRetention}
+            retentionError={retentionError}
             usage={usage}
             activeUsage={activeUsage}
             folderChanged={folderChanged}
