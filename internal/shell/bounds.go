@@ -67,3 +67,12 @@ func restorableBounds(saved *rect, workAreas []rect) *rect {
 	}
 	return nil
 }
+
+// fitSize cuts a window's size down to a work area. An area with no size is one Windows hasn't
+// reported, and leaves the size alone.
+func fitSize(width, height int, area rect) (int, int) {
+	if area.Width <= 0 || area.Height <= 0 {
+		return width, height
+	}
+	return min(width, area.Width), min(height, area.Height)
+}
