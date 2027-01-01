@@ -1420,8 +1420,8 @@ func TestTheInstallerTakesOverThroughTheProbedMacros(t *testing.T) {
 }
 
 // compileInstaller compiles installer.nsi in a copy of the build tree in a folder of the test's, with
-// app standing in for the app's exe and a few bytes for OBS, ffmpeg and the WebView2 bootstrapper.
-// It returns the installer it made and what makensis said.
+// app standing in for the app's exe and a few bytes for the licenses, OBS, ffmpeg and the WebView2
+// bootstrapper. It returns the installer it made and what makensis said.
 func compileInstaller(t *testing.T, app []byte) (installer, output string) {
 	t.Helper()
 	makensis := findMakensis(t)
@@ -1457,6 +1457,8 @@ func compileInstaller(t *testing.T, app []byte) (installer, output string) {
 	copyFile(filepath.Join("..", "icon.ico"), filepath.Join(root, "build", "icon.ico"))
 	put(filepath.Join(root, `bin\dotarec.exe`), app)
 	for _, payload := range []string{
+		`LICENSE`,
+		`bin\THIRD-PARTY-NOTICES.txt`,
 		`build\windows\MicrosoftEdgeWebview2Setup.exe`,
 		`build\obs\obs-portable\bin\64bit\obs64.exe`,
 		`build\ffmpeg\ffmpeg.exe`,

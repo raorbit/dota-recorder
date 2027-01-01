@@ -99,6 +99,12 @@ tasks:
       - npm --prefix frontend test
       - npm --prefix frontend run lint
 
+  notices:
+    desc: Write bin/THIRD-PARTY-NOTICES.txt, the licenses of the open-source code in the app
+    deps: [deps]
+    cmds:
+      - go run ./tools/notices
+
   package:
     desc: Build the NSIS installer into bin/, with OBS and ffmpeg inside (run `task fetch` first)
     deps: [build]
@@ -108,6 +114,7 @@ tasks:
       - sh: test -f build/ffmpeg/ffmpeg.exe
         msg: ffmpeg is missing from build/ffmpeg. Run `task fetch` first.
     cmds:
+      - task: notices
       # Microsoft's WebView2 bootstrapper, for a Windows 10 that lacks the runtime.
       - wails3 generate webview2bootstrapper -dir build/windows
       - makensis -V2 -DVERSION={{.VERSION}} build/windows/installer.nsi

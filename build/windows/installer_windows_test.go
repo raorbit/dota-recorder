@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -285,6 +286,46 @@ func TestTheInstallerChecksTheFolderBeforeItClearsAnything(t *testing.T) {
 	for _, later := range []string{"!insertmacro StopRunningApp", "!insertmacro TakeOverLegacyInstall", "!insertmacro RemoveCoexistingCfg", "SetOutPath", "RMDir"} {
 		if i := strings.Index(install, later); i >= 0 && i < check {
 			t.Errorf(`Section "Install" runs %s before it checks the folder`, later)
+		}
+	}
+}
+
+// The uninstaller removes the install folder only when it is empty, so that a file of the user's in it
+// is never lost. A file the installer puts there and the uninstaller doesn't delete keeps the folder.
+func TestTheUninstallerDeletesEveryFileTheInstallerPutsBesideTheApp(t *testing.T) {
+	body, err := os.ReadFile("installer.nsi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	install, uninstall, found := strings.Cut(string(body), `Section "Uninstall"`)
+	if !found {
+		t.Fatal(`installer.nsi has no Section "Uninstall"`)
+	}
+	_, install, found = strings.Cut(install, `Section "Install"`)
+	if !found {
+		t.Fatal(`installer.nsi has no Section "Install"`)
+	}
+
+	var beside []string
+	folder := ""
+	for line := range strings.Lines(install) {
+		line = strings.TrimSpace(line)
+		if to, ok := strings.CutPrefix(line, "SetOutPath "); ok {
+			folder = strings.Trim(to, `"`)
+		}
+		if source, ok := strings.CutPrefix(line, "File "); ok && folder == "$INSTDIR" {
+			source = strings.Trim(source, `"`)
+			beside = append(beside, source[strings.LastIndex(source, `\`)+1:])
+		}
+	}
+	for _, want := range []string{"${PRODUCT_EXE}", "LICENSE", "THIRD-PARTY-NOTICES.txt"} {
+		if !slices.Contains(beside, want) {
+			t.Errorf("the installer doesn't put %s beside the app", want)
+		}
+	}
+	for _, name := range beside {
+		if !strings.Contains(uninstall, `Delete "$INSTDIR\`+name+`"`) {
+			t.Errorf("the uninstaller leaves %s, and with it the folder", name)
 		}
 	}
 }
