@@ -359,6 +359,21 @@ test.describe('live updates', () => {
     await expect(library.recorderWarning).toHaveCount(0);
   });
 
+  test('a black recording comes with what to check, during it and after', async ({
+    core,
+    library,
+  }) => {
+    const live = { ...core.status.obs, connected: true, recording: true, captureBlack: true };
+    await library.open();
+    core.setStatus({ obs: live });
+    await expect(library.recorderWarning).toContainText('Capture looks black');
+    await expect(library.recorderWarning).toContainText('runs as administrator');
+
+    core.setStatus({ obs: { ...live, recording: false } });
+    await expect(library.recorderWarning).toContainText('The last recording looked black');
+    await expect(library.recorderWarning).toContainText('another OBS or clip app');
+  });
+
   test('a Dota that sends no match data leads to setup', async ({ page, core, library }) => {
     await library.open();
     core.setStatus({

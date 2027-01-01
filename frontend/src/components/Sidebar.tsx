@@ -197,8 +197,10 @@ export function Sidebar({
         {status?.captureBlack === true && (
           <div className="sb-status-warn" role="alert">
             {card.state === 'recording'
-              ? '⚠ Capture looks black — the Dota window isn’t being recorded. Check OBS Game Capture.'
-              : '⚠ The last recording looked black — the Dota window wasn’t captured. Check OBS Game Capture.'}
+              ? '⚠ Capture looks black — the Dota window isn’t being recorded.'
+              : '⚠ The last recording looked black — the Dota window wasn’t captured.'}{' '}
+            If Steam or Dota runs as administrator, turn that off and restart Dota. If another OBS
+            or clip app is capturing Dota, close it.
           </div>
         )}
         {card.state === 'recording' && (
