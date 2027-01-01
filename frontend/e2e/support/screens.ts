@@ -88,6 +88,10 @@ export class RecordingSettingsScreen {
     await expect(this.maxStorage).toBeVisible();
   }
 
+  get outputFolder(): Locator {
+    return this.page.getByLabel('Output folder', { exact: true });
+  }
+
   get maxStorage(): Locator {
     return this.page.getByLabel('Max storage');
   }
@@ -103,6 +107,19 @@ export class RecordingSettingsScreen {
 
   get save(): Locator {
     return this.page.getByRole('button', { name: 'Save changes' });
+  }
+
+  // What that button says until the save is done.
+  get saving(): Locator {
+    return this.page.getByRole('button', { name: 'Saving…' });
+  }
+
+  get confirmSave(): Locator {
+    return this.page.getByRole('button', { name: 'Confirm save?' });
+  }
+
+  get cancel(): Locator {
+    return this.page.getByRole('button', { name: 'Cancel' });
   }
 
   get saved(): Locator {

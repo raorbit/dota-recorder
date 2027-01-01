@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/raorbit/dota-recorder-go/internal/procs"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 	"github.com/raorbit/dota-recorder-go/internal/store"
 )
@@ -57,12 +59,12 @@ func TestStorageUsageCountsClipBytesPerDriveAndInTheTotals(t *testing.T) {
 		t.Fatalf("drives = %+v, want the active one and the archive", usage.Drives)
 	}
 	active, archive := usage.Drives[0], usage.Drives[1]
-	if active.Role != "active" || active.UsedBytes != 3_500 {
-		t.Fatalf("active drive = %+v, want role active and 1000 + 2000 + 500 used", active)
+	if active.Role != "active" || active.UsedBytes != 3_500 || active.StarredBytes != 2_000 {
+		t.Fatalf("active drive = %+v, want role active, 1000 + 2000 + 500 used and 2000 of it starred", active)
 	}
 	// The moved clip counts on the drive it's on now.
-	if archive.Role != "archive" || archive.UsedBytes != 4_000 {
-		t.Fatalf("archive drive = %+v, want role archive and 4000 used", archive)
+	if archive.Role != "archive" || archive.UsedBytes != 4_000 || archive.StarredBytes != 4_000 {
+		t.Fatalf("archive drive = %+v, want role archive and 4000 used, all starred", archive)
 	}
 	if usage.TotalBytes != 7_500 {
 		t.Fatalf("totalBytes = %d, want 7500 with the clips", usage.TotalBytes)
@@ -107,14 +109,42 @@ func TestStorageUsageLeavesARemovedArchiveDriveOutOfTheTotals(t *testing.T) {
 	if usage.TotalBytes != 1_000 || usage.StarredBytes != 0 {
 		t.Fatalf("usage = %+v, want only the 1000 bytes in the video folder", usage)
 	}
-	if len(usage.Retired) != 1 || usage.Retired[0] != (retiredUsage{Path: archive, UsedBytes: 9_500}) {
-		t.Fatalf("retired = %+v, want the 9500 bytes on the removed drive", usage.Retired)
+	if len(usage.Retired) != 1 || usage.Retired[0] != (retiredUsage{Path: archive, UsedBytes: 9_500, StarredBytes: 9_000}) {
+		t.Fatalf("retired = %+v, want the 9500 bytes on the removed drive, 9000 of them starred", usage.Retired)
 	}
 
 	f.saveSettings(settingsBody{"storageLocations": archiveSettings(archive, 500)})
 	usage = decode[storageUsage](t, f.get("/storage/usage"))
 	if usage.TotalBytes != 10_500 || usage.StarredBytes != 9_000 || len(usage.Retired) != 0 {
 		t.Fatalf("usage = %+v, want the drive counted again once it is back", usage)
+	}
+}
+
+// The window asks before it saves a folder, so usually before the folder is there.
+func TestStorageUsageSaysHowLargeTheDriveOfANewFolderIs(t *testing.T) {
+	f := newFixture(t)
+	existing := t.TempDir()
+	_, size, err := procs.DiskSpace(existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := []string{existing, filepath.Join(existing, "not", "there yet"), "not absolute", ""}
+
+	rec := f.get("/storage/usage?" + url.Values{"folder": asked}.Encode())
+	wantStatus(t, rec, http.StatusOK)
+	folders := decode[storageUsage](t, rec).Folders
+
+	if len(folders) != len(asked) {
+		t.Fatalf("folders = %+v, want one answer for each of %q", folders, asked)
+	}
+	for i, folder := range folders {
+		known := i < 2
+		if folder.Path != asked[i] || (folder.TotalBytes != nil) != known {
+			t.Errorf("folder %d = %+v, want %q with a size: %v", i, folder, asked[i], known)
+		}
+		if known && folder.TotalBytes != nil && *folder.TotalBytes != int64(size) {
+			t.Errorf("%q is on a drive of %d bytes, want %d", folder.Path, *folder.TotalBytes, size)
+		}
 	}
 }
 

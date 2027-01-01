@@ -71,7 +71,14 @@ export class FakeCore {
     autoEncoderFallbackFrom: null,
   };
   // What GET /storage/usage answers, or null for a core that can't say.
-  usage: StorageUsage | null = { drives: [], retired: [], totalBytes: 0, starredBytes: 0 };
+  usage: Omit<StorageUsage, 'folders'> | null = {
+    drives: [],
+    retired: [],
+    totalBytes: 0,
+    starredBytes: 0,
+  };
+  // The sizes of the drives it can read, by letter, for the folders that question names.
+  driveSizes: Readonly<Record<string, number>> = {};
 
   // Every call that would change something, in order. "Nothing was deleted yet" is checked here.
   readonly changes: RecordedRequest[] = [];
@@ -82,6 +89,7 @@ export class FakeCore {
   private readonly answers = new Map<string, Answer>();
   private reachable = true;
   private clipAnswerHeld: Promise<void> = Promise.resolve();
+  private usageAnswerHeld: Promise<void> = Promise.resolve();
 
   async start(page: Page): Promise<void> {
     // What the desktop shell gives the window. In a plain browser there is no shell, so the app's own
@@ -115,6 +123,15 @@ export class FakeCore {
   holdClipAnswer(): () => void {
     let release = (): void => {};
     this.clipAnswerHeld = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return release;
+  }
+
+  // The same for the storage usage, which waits for a drive to spin up.
+  holdUsageAnswer(): () => void {
+    let release = (): void => {};
+    this.usageAnswerHeld = new Promise<void>((resolve) => {
       release = resolve;
     });
     return release;
@@ -218,10 +235,15 @@ export class FakeCore {
       case 'PUT /settings':
         this.settings = { ...this.settings, ...(body as Partial<Settings>) };
         return json(route, 200, this.settings);
-      case 'GET /storage/usage':
-        return this.usage === null
-          ? fail(route, 500, 'The usage could not be read')
-          : json(route, 200, this.usage);
+      case 'GET /storage/usage': {
+        await this.usageAnswerHeld;
+        if (this.usage === null) return fail(route, 500, 'The usage could not be read');
+        const folders = url.searchParams.getAll('folder').map((path) => ({
+          path,
+          totalBytes: this.driveSizes[path.slice(0, 1)] ?? null,
+        }));
+        return json(route, 200, { ...this.usage, folders });
+      }
       case 'GET /audio/inputs':
         return json(route, 200, []);
       case 'GET /obs/preview':

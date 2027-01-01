@@ -128,7 +128,7 @@ renderer's client code is unchanged apart from the port.
 | `POST /matches/{id}/clips`                             | M3    | queues a cut and answers 202 with the pending row                  |
 | `POST /matches/{id}/enrich`                            | M3    | retries a match's lookup; new in the remake                        |
 | `GET`, `PUT /settings`                                 | M2    | partial update; storage paths probed before the settings lock      |
-| `GET /storage/usage`                                   | M2    | per-drive used, free and total                                     |
+| `GET /storage/usage`                                   | M2    | per-drive used, starred, free, total; size of a `folder`'s drive   |
 | `GET /obs/preview`, `GET /audio/inputs`                | M4    | a null frame and an empty list while OBS is down; asking wants OBS |
 | `GET /setup/gsi`                                       | M4    | the listener address the cfg points at; saves no token             |
 | `POST /setup/gsi/install`, `/setup/gsi/install-manual` | M4    | Dota not found is an answer, not an error                          |

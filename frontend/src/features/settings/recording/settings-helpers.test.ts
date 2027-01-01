@@ -131,6 +131,7 @@ describe('capExceedsDrive', () => {
     path: 'D:\\archive',
     capBytes: 0,
     usedBytes,
+    starredBytes: 0,
     freeBytes,
     totalBytes: freeBytes === null ? null : usedBytes + freeBytes,
   });
@@ -160,6 +161,7 @@ function drive(role: DriveUsage['role'], capGb: number, totalGb: number | null):
     path: role === 'active' ? 'C:\\Videos' : 'D:\\archive',
     capBytes: capGb * GB,
     usedBytes: 0,
+    starredBytes: 0,
     freeBytes: totalGb === null ? null : totalGb * GB,
     totalBytes: totalGb === null ? null : totalGb * GB,
   };
@@ -204,6 +206,7 @@ describe('storageSummary', () => {
   const usage = (drives: DriveUsage[]): StorageUsage => ({
     drives,
     retired: [],
+    folders: [],
     totalBytes: 518 * GB,
     starredBytes: 52 * GB,
   });

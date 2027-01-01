@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"net/http"
+	"path/filepath"
 	"strings"
 
 	"github.com/raorbit/dota-recorder-go/internal/procs"
@@ -12,10 +13,11 @@ import (
 // storageUsage is GET /storage/usage. The totals are of the files retention counts toward the budget,
 // and starred bytes are the ones of those it never deletes. Retired is the archive drives the user
 // removed, whose files are in neither total: adding one back counts them again, so the window has to
-// know how much that is.
+// know how much that is. Folders answers the folders the request named.
 type storageUsage struct {
 	Drives       []driveUsage   `json:"drives"`
 	Retired      []retiredUsage `json:"retired"`
+	Folders      []folderDrive  `json:"folders"`
 	TotalBytes   int64          `json:"totalBytes"`
 	StarredBytes int64          `json:"starredBytes"`
 }
@@ -23,19 +25,29 @@ type storageUsage struct {
 // driveUsage is one drive's row. FreeBytes and TotalBytes are null for a drive that can't be read,
 // such as one that's unplugged, so one bad drive doesn't fail the whole report.
 type driveUsage struct {
-	Role       string `json:"role"`
-	Path       string `json:"path"`
-	CapBytes   int64  `json:"capBytes"`
-	UsedBytes  int64  `json:"usedBytes"`
-	FreeBytes  *int64 `json:"freeBytes"`
-	TotalBytes *int64 `json:"totalBytes"`
+	Role         string `json:"role"`
+	Path         string `json:"path"`
+	CapBytes     int64  `json:"capBytes"`
+	UsedBytes    int64  `json:"usedBytes"`
+	StarredBytes int64  `json:"starredBytes"`
+	FreeBytes    *int64 `json:"freeBytes"`
+	TotalBytes   *int64 `json:"totalBytes"`
 }
 
 // retiredUsage is what a removed archive drive holds. Its free space isn't read: the drive may be a
 // network share that is gone for good, which would hold the answer up for a figure nothing shows.
 type retiredUsage struct {
-	Path      string `json:"path"`
-	UsedBytes int64  `json:"usedBytes"`
+	Path         string `json:"path"`
+	UsedBytes    int64  `json:"usedBytes"`
+	StarredBytes int64  `json:"starredBytes"`
+}
+
+// folderDrive is the size of the drive a folder is on, or null when it can't be read. The sweeper
+// takes a cap larger than its drive as the drive's size, so before the window saves a new folder it
+// has to know how much the folder's drive holds.
+type folderDrive struct {
+	Path       string `json:"path"`
+	TotalBytes *int64 `json:"totalBytes"`
 }
 
 // storedFile is a recording or clip on disk, for the byte counts.
@@ -51,7 +63,8 @@ func (s *Server) registerStorageRoutes() {
 }
 
 // getStorageUsage adds up recorded sizes for the settings page. It's an approximation by design: the
-// retention sweeper enforces the caps against each file's real size on disk.
+// retention sweeper enforces the caps against each file's real size on disk. Each folder in the query
+// is one the user is about to save, and the answer says how large its drive is.
 func (s *Server) getStorageUsage(w http.ResponseWriter, r *http.Request) error {
 	files, err := s.storedFiles(r)
 	if err != nil {
@@ -59,7 +72,7 @@ func (s *Server) getStorageUsage(w http.ResponseWriter, r *http.Request) error {
 	}
 	current := s.settings.Get()
 
-	usage := storageUsage{Drives: []driveUsage{}, Retired: []retiredUsage{}}
+	usage := storageUsage{Drives: []driveUsage{}, Retired: []retiredUsage{}, Folders: []folderDrive{}}
 	if strings.TrimSpace(current.VideoDir) != "" {
 		usage.Drives = append(usage.Drives, readDriveUsage("active", current.VideoDir, current.RetentionCapGB, files))
 	}
@@ -80,7 +93,11 @@ func (s *Server) getStorageUsage(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	for _, dir := range current.PreviousArchiveDirs {
-		usage.Retired = append(usage.Retired, retiredUsage{Path: dir, UsedBytes: usedUnder(dir, unmanaged)})
+		used, starred := usedUnder(dir, unmanaged)
+		usage.Retired = append(usage.Retired, retiredUsage{Path: dir, UsedBytes: used, StarredBytes: starred})
+	}
+	for _, folder := range r.URL.Query()["folder"] {
+		usage.Folders = append(usage.Folders, folderDrive{Path: folder, TotalBytes: driveSizeFor(folder)})
 	}
 	return writeJSON(w, http.StatusOK, usage)
 }
@@ -117,7 +134,8 @@ func (s *Server) storedFiles(r *http.Request) ([]storedFile, error) {
 }
 
 func readDriveUsage(role, path string, capGB int, files []storedFile) driveUsage {
-	drive := driveUsage{Role: role, Path: path, CapBytes: settings.CapBytes(capGB), UsedBytes: usedUnder(path, files)}
+	used, starred := usedUnder(path, files)
+	drive := driveUsage{Role: role, Path: path, CapBytes: settings.CapBytes(capGB), UsedBytes: used, StarredBytes: starred}
 	if free, total, err := procs.DiskSpace(path); err == nil {
 		freeBytes, totalBytes := int64(free), int64(total)
 		drive.FreeBytes, drive.TotalBytes = &freeBytes, &totalBytes
@@ -125,14 +143,37 @@ func readDriveUsage(role, path string, capGB int, files []storedFile) driveUsage
 	return drive
 }
 
-// usedUnder adds up the files in a folder.
-func usedUnder(dir string, files []storedFile) int64 {
+// driveSizeFor reads the size of the drive a folder is on. The save creates a folder that doesn't
+// exist yet, so for one of those the nearest folder above it that does exist answers.
+func driveSizeFor(folder string) *int64 {
+	dir := strings.TrimSpace(folder)
+	if !filepath.IsAbs(dir) {
+		return nil
+	}
+	for {
+		if _, total, err := procs.DiskSpace(dir); err == nil {
+			size := int64(total)
+			return &size
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+// usedUnder adds up the files in a folder, and the starred ones among them.
+func usedUnder(dir string, files []storedFile) (used, starred int64) {
 	prefix := settings.DirPrefix(settings.NormalizePath(dir))
-	var used int64
 	for _, file := range files {
-		if strings.HasPrefix(settings.NormalizePath(file.path), prefix) {
-			used += file.size
+		if !strings.HasPrefix(settings.NormalizePath(file.path), prefix) {
+			continue
+		}
+		used += file.size
+		if file.starred {
+			starred += file.size
 		}
 	}
-	return used
+	return used, starred
 }
