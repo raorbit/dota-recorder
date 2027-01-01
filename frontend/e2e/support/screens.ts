@@ -1,4 +1,4 @@
-// The two screens as a tester sees them. Tests say what they do ("open Axe", "press the death
+// The screens as a tester sees them. Tests say what they do ("open Axe", "press the death
 // marker"); how to find those things on the page is kept here, so a layout change is one edit.
 import { expect, type Locator, type Page } from '@playwright/test';
 
@@ -75,6 +75,38 @@ export class LibraryScreen {
 
   get errorBanner(): Locator {
     return this.page.locator('.deb-banner');
+  }
+}
+
+// Settings > Recording.
+export class RecordingSettingsScreen {
+  constructor(private readonly page: Page) {}
+
+  async open(): Promise<void> {
+    await this.page.goto('/');
+    await this.page.locator('.sb-settings').getByText('Recording', { exact: true }).click();
+    await expect(this.maxStorage).toBeVisible();
+  }
+
+  get maxStorage(): Locator {
+    return this.page.getByLabel('Max storage');
+  }
+
+  driveCap(folder: string): Locator {
+    return this.page.getByLabel(`Cap in GB for archive ${folder}`);
+  }
+
+  // The warnings and errors on the page.
+  get alerts(): Locator {
+    return this.page.getByRole('alert');
+  }
+
+  get save(): Locator {
+    return this.page.getByRole('button', { name: 'Save changes' });
+  }
+
+  get saved(): Locator {
+    return this.page.getByText('Saved', { exact: true });
   }
 }
 

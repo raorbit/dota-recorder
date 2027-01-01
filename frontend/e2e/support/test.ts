@@ -1,12 +1,13 @@
-// The `test` every spec imports: Playwright's own, plus a running fake core and the two screens.
+// The `test` every spec imports: Playwright's own, plus a running fake core and the screens.
 import { test as base, expect } from '@playwright/test';
 import { FakeCore } from './fake-core';
-import { LibraryScreen, PlayerScreen } from './screens';
+import { LibraryScreen, PlayerScreen, RecordingSettingsScreen } from './screens';
 
 export const test = base.extend<{
   core: FakeCore;
   library: LibraryScreen;
   player: PlayerScreen;
+  recordingSettings: RecordingSettingsScreen;
 }>({
   core: async ({ page }, use) => {
     const core = new FakeCore();
@@ -27,6 +28,9 @@ export const test = base.extend<{
   },
   player: async ({ page }, use) => {
     await use(new PlayerScreen(page));
+  },
+  recordingSettings: async ({ page, core: _core }, use) => {
+    await use(new RecordingSettingsScreen(page));
   },
 });
 

@@ -13,7 +13,9 @@ import type {
   Marker,
   MatchSummary,
   PauseSpan,
+  Settings,
   StatusSnapshot,
+  StorageUsage,
 } from '../../src/api/client';
 
 const CORE_URL = 'http://127.0.0.1:3224';
@@ -50,6 +52,26 @@ export class FakeCore {
     storage: { lowDisk: null },
     deletes: { matchIds: [], clipIds: [] },
   };
+
+  // Partial, so a setting no test touches needs no entry here.
+  settings: Partial<Settings> = {
+    resolution: '1920x1080',
+    encoder: '',
+    retentionCapGb: 50,
+    videoDir: 'C:\\Videos\\Sample',
+    accountId: null,
+    audioSources: [],
+    fps: 30,
+    quality: 'Stream',
+    format: 'hybrid_mp4',
+    storageLocations: [],
+    autoClipOnRampage: false,
+    clipPaddingSeconds: 8,
+    recordDemoMatches: false,
+    autoEncoderFallbackFrom: null,
+  };
+  // What GET /storage/usage answers, or null for a core that can't say.
+  usage: StorageUsage | null = { drives: [], retired: [], totalBytes: 0, starredBytes: 0 };
 
   // Every call that would change something, in order. "Nothing was deleted yet" is checked here.
   readonly changes: RecordedRequest[] = [];
@@ -191,6 +213,19 @@ export class FakeCore {
         this.setStatus({ obs: { ...this.status.obs, recording: false } });
         return json(route, 200, { wasRecording });
       }
+      case 'GET /settings':
+        return json(route, 200, this.settings);
+      case 'PUT /settings':
+        this.settings = { ...this.settings, ...(body as Partial<Settings>) };
+        return json(route, 200, this.settings);
+      case 'GET /storage/usage':
+        return this.usage === null
+          ? fail(route, 500, 'The usage could not be read')
+          : json(route, 200, this.usage);
+      case 'GET /audio/inputs':
+        return json(route, 200, []);
+      case 'GET /obs/preview':
+        return json(route, 200, { dataUri: null });
     }
 
     const [, kind, idText, ...rest] = url.pathname.split('/');

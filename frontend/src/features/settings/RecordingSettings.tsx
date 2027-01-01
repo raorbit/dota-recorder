@@ -394,6 +394,9 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
       {loadState === 'ready' && (
         <form
           className="rec-form"
+          // onSave checks the fields itself. The browser's own check would also refuse every cap
+          // that isn't a multiple of the inputs' step.
+          noValidate
           onSubmit={(e) => {
             e.preventDefault();
             void onSave();
