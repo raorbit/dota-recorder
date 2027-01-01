@@ -337,7 +337,8 @@ code (the milestone that owns it in brackets). The 0.1.x document explains each 
   `-race` test. [M1]
 - The 30 s force stop keyed to the last _authenticated_ frame. [M1]
 - On-demand OBS: wanted while `dota2.exe` runs or a frame arrived within 30 s, stopped after 90 s
-  unwanted, never while recording; audio captures attached only while recording. [M1]
+  unwanted, never while recording; audio captures attached only while recording, and only
+  for the sources switched on in the mixer. [M1]
 - Self-healing OBS: the render probe before recording, written-bytes supervision while recording,
   the healer's 3-minute spacing and 3-per-hour cap, relaunch budget refilled after 2 stable
   minutes, `--multi` so no click is needed. [M1] New in the remake: when OBS crashes mid-match the

@@ -47,6 +47,8 @@ type fakeClient struct {
 	shotPath     string
 	shotHook     func(path string)
 	removeErr    error
+	volumeErr    error
+	muteErr      error
 	hiddenErr    error
 	items        []propertyItem
 	itemsErr     error
@@ -173,12 +175,12 @@ func (f *fakeClient) SetInputSettings(name string, settings map[string]any, d ti
 
 func (f *fakeClient) SetInputVolume(name string, multiplier float64, d time.Duration) error {
 	f.record("SetInputVolume", d, ":", name)
-	return nil
+	return f.volumeErr
 }
 
 func (f *fakeClient) SetInputMute(name string, muted bool, d time.Duration) error {
 	f.record("SetInputMute", d, ":", name, ":", muted)
-	return nil
+	return f.muteErr
 }
 
 func (f *fakeClient) GetInputMute(name string, d time.Duration) (bool, error) {
@@ -1126,6 +1128,42 @@ func TestASceneSetupWhoseAudioFailedLeavesTheAttachToTheNextFrame(t *testing.T) 
 
 	if got := f.scene.reconciled(); len(got) != 1 || !got[0] {
 		t.Fatalf("reconciles = %v", got)
+	}
+}
+
+// A settings save reconciles on demand. Mid-match that has to open the microphone at once when it's
+// switched on, and let go of it at once when it's switched off.
+func TestSwitchingTheMicrophoneWhileAMatchRecordsOpensAndClosesIt(t *testing.T) {
+	mic := settings.AudioSource{ID: settings.BuiltinMicrophoneID, Kind: "input", Target: "default", Volume: 100}
+	f := newControllerFixture(t, audioSources(dotaAudio, off(mic)))
+	f.controller.scene = NewSceneConfigurer(f.controller.settings, quietLog())
+	save := func(sources ...settings.AudioSource) {
+		t.Helper()
+		if err := f.controller.settings.Update(audioSources(sources...)); err != nil {
+			t.Fatal(err)
+		}
+		f.controller.ReconcileAudioOnDemand()
+	}
+	create := "CreateInput:" + SceneName + ":" + ownedInputName(mic) + ":" + kindInput
+
+	f.controller.AttachAudio()
+	f.client.inputs = []inputInfo{{ownedInputName(dotaAudio), kindApplication}}
+	if f.client.called(create) {
+		t.Fatalf("calls = %v, want the microphone left alone", f.client.order())
+	}
+	if !f.controller.IsReady() {
+		t.Fatal("a start must not wait for a source that is off")
+	}
+
+	save(dotaAudio, mic)
+	f.client.inputs = append(f.client.inputs, inputInfo{ownedInputName(mic), kindInput})
+	if !f.client.called(create) {
+		t.Fatalf("calls = %v, want the microphone opened", f.client.order())
+	}
+
+	save(dotaAudio, off(mic))
+	if !f.client.called("RemoveInput:"+ownedInputName(mic)) || f.client.called("RemoveInput:"+ownedInputName(dotaAudio)) {
+		t.Fatalf("calls = %v, want only the microphone closed", f.client.order())
 	}
 }
 
