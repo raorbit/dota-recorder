@@ -80,3 +80,23 @@ func TestRestorableBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestFitSize(t *testing.T) {
+	cases := []struct {
+		name                  string
+		area                  rect
+		wantWidth, wantHeight int
+	}{
+		{"a display with room to spare", rect{Width: 2560, Height: 1400}, 1280, 820},
+		{"1366x768 at 100 percent", rect{Width: 1366, Height: 728}, 1280, 728},
+		{"1920x1080 at 150 percent", rect{Width: 1280, Height: 672}, 1280, 672},
+		{"1920x1080 at 200 percent", rect{Width: 960, Height: 492}, 960, 492},
+		{"a display Windows hasn't measured", rect{}, 1280, 820},
+	}
+	for _, tc := range cases {
+		width, height := fitSize(1280, 820, tc.area)
+		if width != tc.wantWidth || height != tc.wantHeight {
+			t.Errorf("%s: got %dx%d, want %dx%d", tc.name, width, height, tc.wantWidth, tc.wantHeight)
+		}
+	}
+}

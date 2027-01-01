@@ -333,13 +333,14 @@ func (s *Shell) OpenWindow() {
 		s.window.Focus()
 		return
 	}
+	width, height, minWidth, minHeight := s.defaultSize()
 	options := application.WebviewWindowOptions{
 		Name:                       "main",
 		Title:                      appinfo.ProductName,
-		Width:                      1280,
-		Height:                     820,
-		MinWidth:                   1024,
-		MinHeight:                  640,
+		Width:                      width,
+		Height:                     height,
+		MinWidth:                   minWidth,
+		MinHeight:                  minHeight,
 		BackgroundColour:           application.NewRGB(0x0e, 0x0f, 0x12),
 		DefaultContextMenuDisabled: true,
 		URL:                        "/",
@@ -348,6 +349,9 @@ func (s *Shell) OpenWindow() {
 	if bounds != nil {
 		options.InitialPosition = application.WindowXY
 		options.X, options.Y, options.Width, options.Height = bounds.X, bounds.Y, bounds.Width, bounds.Height
+	} else {
+		// The size was cut to fit this display, and Windows might pick a smaller one.
+		options.Screen = s.app.Screen.GetPrimary()
 	}
 	window := application.NewWindow(options)
 	if !s.addWindow(window) {
@@ -445,6 +449,19 @@ func readPlacement(window *application.WebviewWindow) (placement, bool) {
 
 func fromRECT(r w32.RECT) rect {
 	return rect{X: int(r.Left), Y: int(r.Top), Width: int(r.Right - r.Left), Height: int(r.Bottom - r.Top)}
+}
+
+// defaultSize returns the size a window opens at when none is remembered, and the smallest it can be
+// made. Both are cut down to the primary display's work area: Wails centres a window without
+// shrinking it, so one taller than the display opens with its title bar above the top edge.
+func (s *Shell) defaultSize() (width, height, minWidth, minHeight int) {
+	width, height, minWidth, minHeight = 1280, 820, 1024, 640
+	if screen := s.app.Screen.GetPrimary(); screen != nil {
+		area := rect{Width: screen.WorkArea.Width, Height: screen.WorkArea.Height}
+		width, height = fitSize(width, height, area)
+		minWidth, minHeight = fitSize(minWidth, minHeight, area)
+	}
+	return width, height, minWidth, minHeight
 }
 
 // restoredPlacement returns where the next window goes: the last one's rectangle if it still lands
