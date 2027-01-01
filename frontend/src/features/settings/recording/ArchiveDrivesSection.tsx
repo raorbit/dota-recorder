@@ -1,5 +1,12 @@
 import type { StorageLocation, StorageUsage } from '../../../api/client';
-import { CAP_MAX_GB, CAP_MIN_GB, capExceedsDrive, clampCapGb, fmtSize } from './settings-helpers';
+import {
+  CAP_MAX_GB,
+  CAP_MIN_GB,
+  capError,
+  capExceedsDrive,
+  clampCapGb,
+  fmtSize,
+} from './settings-helpers';
 
 interface ArchiveDrivesSectionProps {
   readonly storageLocations: StorageLocation[];
@@ -54,6 +61,7 @@ export function ArchiveDrivesSection({
                   spellCheck={false}
                   placeholder="D:\dota-archive"
                   aria-label={`Folder for archive ${driveName}`}
+                  aria-invalid={rowError !== undefined && loc.path.trim() === ''}
                   onChange={(e) => setDrivePath(i, e.target.value)}
                 />
                 <button
@@ -103,13 +111,17 @@ export function ArchiveDrivesSection({
                   step={10}
                   aria-label={`Cap in GB for archive ${driveName}`}
                   value={loc.capGb}
+                  aria-invalid={rowError !== undefined && capError(loc.capGb) !== null}
                   onChange={(e) => {
-                    // Keep the raw value while typing; clamp on blur/save so a
-                    // momentarily-cleared field can't persist (or send) 0.
+                    // Keep the raw value while typing; a cleared field is held as 0,
+                    // which a save refuses.
                     const v = Number(e.target.value);
                     setDriveCap(i, Number.isFinite(v) ? v : 0);
                   }}
-                  onBlur={() => setDriveCap(i, clampCapGb(loc.capGb))}
+                  onBlur={() => {
+                    const clamped = clampCapGb(loc.capGb);
+                    if (clamped !== loc.capGb) setDriveCap(i, clamped);
+                  }}
                 />
                 <span className="rec-capunit">GB</span>
               </div>
