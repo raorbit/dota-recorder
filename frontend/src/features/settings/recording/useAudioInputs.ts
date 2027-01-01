@@ -1,15 +1,21 @@
 import { useState } from 'react';
-import { fetchAudioInputs, type AudioInputOption, type AudioSourceKind } from '../../../api/client';
+import {
+  fetchAudioInputs,
+  type AudioInputOption,
+  type AudioSource,
+  type AudioSourceKind,
+} from '../../../api/client';
+import { pickerKinds } from './settings-helpers';
 
 // A per-kind cache of picker options for the audio mixer. Priming is driven by the
 // PARENT, not by this hook's own effect: the settings load must resolve first, then the
-// three kinds prime (see primeAll, called from the parent's load-settings effect after
-// fetchSettings). The cache degrades to [] when OBS is down and each picker still shows
+// kinds its sources need prime (see primeAll, called from the parent's load-settings effect
+// after fetchSettings). The cache degrades to [] when OBS is down and each picker still shows
 // the stored target.
 export function useAudioInputs(): {
   inputsByKind: Record<AudioSourceKind, AudioInputOption[]>;
   refreshInputs: (kind: AudioSourceKind) => void;
-  primeAll: () => void;
+  primeAll: (sources: readonly AudioSource[]) => void;
 } {
   const [inputsByKind, setInputsByKind] = useState<Record<AudioSourceKind, AudioInputOption[]>>({
     application: [],
@@ -30,12 +36,10 @@ export function useAudioInputs(): {
     })();
   };
 
-  // Prime each kind's options once the form is up. Called by the parent AFTER
-  // fetchSettings resolves so settings load before the audio kinds prime.
-  const primeAll = (): void => {
-    refreshInputs('application');
-    refreshInputs('output');
-    refreshInputs('input');
+  // Prime the options of every kind with a picker once the form is up. Called by the parent
+  // AFTER fetchSettings resolves so settings load before the audio kinds prime.
+  const primeAll = (sources: readonly AudioSource[]): void => {
+    pickerKinds(sources).forEach(refreshInputs);
   };
 
   return { inputsByKind, refreshInputs, primeAll };

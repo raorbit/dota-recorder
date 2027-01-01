@@ -1,4 +1,11 @@
-import type { DriveUsage, StorageUsage } from '../../../api/client';
+import {
+  BUILTIN_DESKTOP_ID,
+  BUILTIN_MICROPHONE_ID,
+  type AudioSource,
+  type AudioSourceKind,
+  type DriveUsage,
+  type StorageUsage,
+} from '../../../api/client';
 
 // Save-lifecycle union shared by the container (which owns the state) and the
 // sections that reset it to 'idle' on edit — one declaration so the prop
@@ -21,6 +28,19 @@ export function withStoredOption(
 ): ReadonlyArray<SelectOption> {
   if (presets.some((p) => p.value === value)) return presets;
   return [{ value, label: value || '—' }, ...presets];
+}
+
+// The audio kinds whose options the mixer's pickers need: applications, which can always be added,
+// and the kind of every other row with a picker. Listing output or input devices makes OBS open the
+// default one for a moment, so the built-in Microphone and Desktop rows, which have no picker, don't
+// ask for it.
+export function pickerKinds(sources: readonly AudioSource[]): AudioSourceKind[] {
+  const kinds = new Set<AudioSourceKind>(['application']);
+  for (const source of sources) {
+    if (source.id === BUILTIN_MICROPHONE_ID || source.id === BUILTIN_DESKTOP_ID) continue;
+    kinds.add(source.kind);
+  }
+  return [...kinds];
 }
 
 // Resolution presets offered in the dropdown. A stored value outside this list

@@ -63,7 +63,7 @@ func (c *Controller) AudioInputs(kind string) ([]AudioInputOption, error) {
 		return none, nil
 	}
 
-	// A name of its own per call: the settings page asks for all three kinds at once, and a shared
+	// A name of its own per call: the settings page can ask for several kinds at once, and a shared
 	// name would have one call's cleanup remove another's probe mid-read.
 	probe := probePrefix + randomSuffix()
 	if err := cl.CreateHiddenInput(SceneName, probe, obsKind, requestTimeout); err != nil {

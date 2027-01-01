@@ -92,9 +92,9 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
   // first primed against a stopped OBS and got nothing, so prime them again once it connects.
   const prevObs = useRef(obs);
   useEffect(() => {
-    if (loadState === 'ready' && obsJustConnected(prevObs.current, obs)) primeAll();
+    if (loadState === 'ready' && obsJustConnected(prevObs.current, obs)) primeAll(audioSources);
     prevObs.current = obs;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- primeAll is recreated every render
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- only OBS connecting primes here
   }, [obs, loadState]);
 
   const [saveState, setSaveState] = useState<SaveState>('idle');
@@ -140,7 +140,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
         setRecordWatchedGames(s.recordWatchedGames);
         setLoadState('ready');
         // Ordering matters: settings load first, THEN prime the audio-input kinds.
-        primeAll();
+        primeAll(s.audioSources);
       } catch {
         if (cancelled) return;
         setLoadState('error');
