@@ -86,7 +86,8 @@ window lifecycle, and the behaviors carried over from 0.1.x.
 - **Retention** — a disk-cap sweeper reclaims space by deleting old VODs while keeping
   each match's metadata and markers.
 - **Demo matches** — Hero Demo sessions are skipped by default (real matches only); a
-  *Record demo matches* setting captures them too.
+  *Record demo matches* setting captures them too. Games you only watch, as a replay or a
+  spectator, are skipped as well unless you turn on *Record watched games*.
 
 ## Network activity
 
