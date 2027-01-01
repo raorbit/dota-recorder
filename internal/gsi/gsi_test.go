@@ -580,3 +580,34 @@ func TestSpectatingNeedsATeamWithPlayersAndNoHeroOfTheUsersOwn(t *testing.T) {
 		})
 	}
 }
+
+func TestTheShapeOfARunningGameWithNoHeroIsLoggedOncePerMatch(t *testing.T) {
+	f := newFixture(t)
+	var logs bytes.Buffer
+	f.receiver.log = slog.New(slog.NewTextHandler(&logs, nil))
+	send := func(body string) { post(f.receiver.Handler(), "/gsi", strings.NewReader(body)) }
+	lines := func() int { return strings.Count(logs.String(), "without a hero") }
+
+	send(readFixture(t)) // the user's own hero is in it
+	send(`{"map": {"matchid": "777", "game_state": "DOTA_GAMERULES_STATE_HERO_SELECTION"}}`)
+	if lines() != 0 {
+		t.Fatalf("logged a frame that isn't worth it: %s", logs.String())
+	}
+
+	send(watchedFrame)
+	send(watchedFrame)
+	if lines() != 1 {
+		t.Fatalf("lines = %d, want one for the match", lines())
+	}
+	if got := logs.String(); !strings.Contains(got, `spectating=true player_keys="team2 team3" hero_keys="team2 team3"`) {
+		t.Fatalf("log = %s", got)
+	}
+	if strings.Contains(logs.String(), "someone") || strings.Contains(logs.String(), "7656119") {
+		t.Fatal("the log holds values, not just names")
+	}
+
+	send(`{"map": {"matchid": "0", "game_state": "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"}, "player": {"team_name": "x", "activity": "playing"}}`)
+	if got := logs.String(); lines() != 2 || !strings.Contains(got, `player_keys="activity team_name" hero_keys="no block"`) {
+		t.Fatalf("log = %s", got)
+	}
+}
