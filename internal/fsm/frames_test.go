@@ -77,6 +77,12 @@ func (b *frameBuilder) noPlayer() *frameBuilder {
 	return b
 }
 
+// spectating is a frame of a game the user only watches, whose blocks are everyone else's.
+func (b *frameBuilder) spectating() *frameBuilder {
+	b.f.Spectating = true
+	return b.noHero().noPlayer().activity("")
+}
+
 func (b *frameBuilder) build() gsi.Frame { return b.f }
 
 func playingFrame() gsi.Frame  { return frame().state(inProgress).activity("playing").build() }

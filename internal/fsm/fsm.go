@@ -305,6 +305,11 @@ type Machine struct {
 	// them, so the run that asked can't count again as the first of the next streak.
 	unconfirmedEpoch      uint64
 	unconfirmedRunCounted bool
+
+	// watchedMatchID is the last game found to be only watched, and watchedSkipLogged whether any was.
+	// An id of zero is a game that reported none.
+	watchedMatchID    int64
+	watchedSkipLogged bool
 }
 
 // New returns an idle Machine.
@@ -379,7 +384,11 @@ func (m *Machine) onFrame(frame gsi.Frame) {
 		if m.demoBlocked(&frame) || stoppedByUser {
 			return
 		}
-		if isArmState(gs) || (gs == stateGameInProgress && isPlaying(&frame)) {
+		if m.watchedBlocked(&frame) {
+			return
+		}
+		// A watched game that gets this far is wanted, and it has no activity of the user's to go by.
+		if isArmState(gs) || (gs == stateGameInProgress && (isPlaying(&frame) || frame.Spectating)) {
 			m.startRecording(frame)
 		}
 	case StateRecording:
@@ -397,6 +406,9 @@ func (m *Machine) onFrame(frame gsi.Frame) {
 			m.log.Info("fsm: the match was left for the menu, finalizing its recording")
 			m.finalizeRecording()
 		default:
+			if m.endIfOnlyWatched(&frame) {
+				return
+			}
 			m.tagAndObserve(frame)
 		}
 	}
