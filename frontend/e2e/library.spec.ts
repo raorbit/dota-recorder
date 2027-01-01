@@ -344,6 +344,25 @@ test.describe('live updates', () => {
     await expect(library.names).toHaveText(['Lina', 'Axe']);
   });
 
+  test('a nearly full drive says that recording will stop', async ({ core, library }) => {
+    core.status = {
+      ...core.status,
+      storage: {
+        lowDisk: {
+          freeBytes: 2 * 1024 ** 3,
+          thresholdBytes: 5 * 1024 ** 3,
+          message: 'Low disk space',
+          observedAtMs: Date.now(),
+        },
+      },
+    };
+    await library.open();
+    await expect(library.diskWarning).toContainText('2 GB free');
+    await expect(library.diskWarning).toContainText(
+      'Recording stops when the drive is full. Lower Max storage or delete recordings.',
+    );
+  });
+
   test('stopping a live recording takes two clicks', async ({ page, core, library }) => {
     core.setStatus({ obs: { ...core.status.obs, connected: true, recording: true } });
     await library.open();

@@ -28,7 +28,7 @@ export function DiskWarningBanner(): React.JSX.Element | null {
         <strong className="dwb-label">Low disk space</strong>
         {' — '}
         <span className="dwb-free">{formatBytes(warning.freeBytes)} free</span>
-        {'. Recording continues; unstarred recordings are pruned to make room.'}
+        {'. Recording stops when the drive is full. Lower Max storage or delete recordings.'}
       </p>
       <button
         type="button"

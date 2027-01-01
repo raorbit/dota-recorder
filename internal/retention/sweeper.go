@@ -404,6 +404,8 @@ func (s *Sweeper) evictClip(ctx context.Context, clip store.Clip, stored storedB
 // CheckFreeSpace warns when the video drive has less than the low-disk threshold free: it records the
 // observation, publishes an error frame scoped to the disk and returns the warning. A healthy check
 // clears the state and returns "", and a failed probe leaves it as it was. It never blocks recording.
+// Nor does it make room: a sweep goes by the caps alone, and a library within them stays as it is
+// however full the drive gets. So the warning says what the user can do.
 func (s *Sweeper) CheckFreeSpace(context.Context) string {
 	videoDir := s.settings.Get().VideoDir
 	if strings.TrimSpace(videoDir) == "" {
@@ -420,7 +422,7 @@ func (s *Sweeper) CheckFreeSpace(context.Context) string {
 		return ""
 	}
 	warning := "Low disk space: " + strconv.FormatInt(free, 10) + " bytes free on the video drive (under " +
-		strconv.FormatInt(lowDiskThresholdBytes, 10) + " bytes). Recording continues; old VODs will be pruned."
+		strconv.FormatInt(lowDiskThresholdBytes, 10) + " bytes). Recording stops when the drive is full. Lower Max storage or delete recordings."
 	s.lowDisk.Set(LowDisk{
 		FreeBytes:      free,
 		ThresholdBytes: lowDiskThresholdBytes,
