@@ -6,11 +6,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
 	"github.com/raorbit/dota-recorder-go/internal/clock"
 	"github.com/raorbit/dota-recorder-go/internal/fsm"
+	"github.com/raorbit/dota-recorder-go/internal/gsi"
 	"github.com/raorbit/dota-recorder-go/internal/settings"
 )
 
@@ -78,6 +80,36 @@ func TestAnOBSThatCannotBeSetUpIsRemembered(t *testing.T) {
 
 	if !live.setupFailed.Load() {
 		t.Fatal("the failed setup left no mark")
+	}
+}
+
+func TestALiveMatchWithoutOBSReachesTheStatus(t *testing.T) {
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	config, err := settings.Load(filepath.Join(dir, "data"), filepath.Join(dir, "video"), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var now atomic.Int64
+	clk := clock.New(now.Load, func() int64 { return now.Load() / 1e6 })
+	live := newLiveOBS(Options{OBSRoot: filepath.Join(dir, "obs")}, config, clk, bridge.NewHub(logger), nil, logger)
+	machine := fsm.New(fsm.Options{Recorder: live.controller, Settings: config, Clock: clk, Logger: logger})
+	heartbeat := gsi.NewHeartbeat(clk)
+	live.attach(machine, heartbeat)
+
+	// Nothing connects to OBS here, so every start fails. The heartbeat is fed as well, or the status
+	// would look for a real Dota on this PC.
+	for second := range int64(40) {
+		now.Store(second * 1e9)
+		heartbeat.MarkAuthorized()
+		machine.OnFrame(gsi.Frame{GameState: "DOTA_GAMERULES_STATE_HERO_SELECTION", MatchID: 111, MonotonicNanos: now.Load()})
+		if second == 10 && live.problem() != nil {
+			t.Fatal("told the user after ten seconds, which an OBS that is still starting can take")
+		}
+	}
+	problem := live.problem()
+	if problem == nil || problem.Reason != "obsNotConnected" || problem.MatchID == nil || *problem.MatchID != 111 {
+		t.Fatalf("problem = %+v, want obsNotConnected for match 111", problem)
 	}
 }
 
