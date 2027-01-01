@@ -519,14 +519,14 @@ func (s *Shell) toast(id, title, body string) {
 	}
 }
 
-// onToastResponse brings the window back when a background toast is clicked: both of them ask the
+// onToastResponse brings the window back when a background toast is clicked: all of them ask the
 // user to come and look.
 func (s *Shell) onToastResponse(result notifications.NotificationResult) {
 	if result.Error != nil {
 		s.log.Warn("shell: could not read a notification response", "err", result.Error)
 		return
 	}
-	if id := result.Response.ID; id == orphanToastID || id == lowDiskToastID {
+	if isBackgroundToast(result.Response.ID) {
 		// Off whatever thread delivered the click: OpenWindow waits on the UI thread.
 		go s.OpenWindow()
 	}

@@ -120,13 +120,31 @@ func TestTheSnapshotShapeIsStable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"gsi":{"connected":false,"lastFrameAgoMs":null},` +
+	want := `{"gsi":{"connected":false,"lastFrameAgoMs":null,"everReceived":false},` +
 		`"obs":{"connected":false,"sceneActive":false,"recording":false,"captureBlack":false,"wanted":false},` +
 		`"fsm":{"state":"IDLE","activeMatchId":null},` +
 		`"storage":{"lowDisk":null},` +
-		`"deletes":{"matchIds":[],"clipIds":[]}}`
+		`"deletes":{"matchIds":[],"clipIds":[]},` +
+		`"problem":null}`
 	if string(encoded) != want {
 		t.Fatalf("snapshot = %s\nwant       %s", encoded, want)
+	}
+}
+
+func TestTheSnapshotCarriesTheProblemAndWhetherDotaWasEverHeard(t *testing.T) {
+	sources := statusSources()
+	matchID := int64(111)
+	sources.Problem = func() *Problem { return &Problem{Reason: ProblemOBSSetupFailed, MatchID: &matchID} }
+	sources.EverReceived = func() bool { return true }
+
+	encoded, err := json.Marshal(sources.Snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"everReceived":true`, `"problem":{"reason":"obsSetupFailed","matchId":111}`} {
+		if !strings.Contains(string(encoded), want) {
+			t.Fatalf("snapshot %s lacks %s", encoded, want)
+		}
 	}
 }
 

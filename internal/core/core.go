@@ -6,9 +6,11 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/raorbit/dota-recorder-go/internal/bridge"
@@ -208,6 +210,7 @@ func Start(opts Options) (*Core, error) {
 			Health:    c.live.health,
 			Machine:   c.machine,
 			Wanted:    c.live.demand.IsWanted,
+			Problem:   c.live.problem,
 		}
 		obsSettings = c.live
 		c.loops.Go(func() { c.live.run(ctx) })
@@ -233,6 +236,11 @@ func Start(opts Options) (*Core, error) {
 		c.status.LowDisk = func() *bridge.LowDisk { return lowDiskStatus(lowDisk.Current()) }
 	}
 	c.status.Deletes = c.deletes.Pending
+	c.status.EverReceived = func() bool {
+		// The first frame of a player saves the account id in the settings, so that answers for the
+		// runs before this one. An id typed in Settings counts too, which only ends the setup hint early.
+		return heartbeat.LastAuthorizedFrameAgoMillis() != math.MaxInt64 || config.Get().AccountID != nil
+	}
 	c.hub.SetStatus(c.status.Snapshot)
 
 	c.receiver = gsi.New(gsi.Options{
@@ -406,6 +414,10 @@ type liveOBS struct {
 	demand     *obs.Demand
 	scheduler  *obs.Scheduler
 	manager    *obs.Manager
+	machine    *fsm.Machine
+
+	// setupFailed is set once Configure has failed, which lasts until the next launch.
+	setupFailed atomic.Bool
 }
 
 func newLiveOBS(opts Options, config *settings.Store, clk clock.Source, hub *bridge.Hub, job *procs.Job, logger *slog.Logger) *liveOBS {
@@ -452,6 +464,7 @@ func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
 	// The size a recording is stored with is read while OBS is still closing its file. The correction
 	// waits for the machine's lock, and the event arrives on the socket's reader, which can't wait.
 	l.events.OnStopped(func(path string) { go machine.RecordingFileClosed(path) })
+	l.machine = machine
 	l.demand = obs.NewDemand(heartbeat, l.health, machine, l.clock, l.log)
 	l.scheduler = obs.NewScheduler(l.controller, l.health, l.demand, l.hub, l.log)
 	options := obs.ManagerOptions{
@@ -478,6 +491,7 @@ func (l *liveOBS) attach(machine *fsm.Machine, heartbeat *gsi.Heartbeat) {
 func (l *liveOBS) run(ctx context.Context) {
 	if err := l.writer.Configure(); err != nil {
 		l.log.Error("core: could not set up OBS, nothing will record until the next launch", "err", err)
+		l.setupFailed.Store(true)
 		// The scheduler would have published the status. The card still has to follow the feed.
 		publishStatusEvery(ctx, l.hub)
 		return
@@ -486,6 +500,30 @@ func (l *liveOBS) run(ctx context.Context) {
 	loops.Go(func() { l.scheduler.Run(ctx) })
 	loops.Go(func() { l.manager.Run(ctx) })
 	loops.Wait()
+}
+
+// problem reports why matches aren't being recorded, nil while nothing is wrong. Every status reads
+// it, so it never waits for the machine and never scans the process table on its own.
+func (l *liveOBS) problem() *bridge.Problem {
+	return recordingProblem(l.machine.Unrecorded(), l.setupFailed.Load(), l.demand.GameIsSilent())
+}
+
+func recordingProblem(match *fsm.Unrecorded, setupFailed, gameIsSilent bool) *bridge.Problem {
+	if match == nil {
+		if gameIsSilent {
+			return &bridge.Problem{Reason: bridge.ProblemNoMatchData}
+		}
+		return nil
+	}
+	problem := &bridge.Problem{Reason: string(match.Reason)}
+	if setupFailed {
+		// No OBS is launched without its config, so all the machine sees is that none is there.
+		problem.Reason = bridge.ProblemOBSSetupFailed
+	}
+	if match.MatchID != 0 {
+		problem.MatchID = &match.MatchID
+	}
+	return problem
 }
 
 // ReconcileAudioOnDemand applies edited audio sources to a running OBS.

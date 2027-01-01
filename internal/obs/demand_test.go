@@ -137,6 +137,86 @@ func TestATouchKeepsOBSWantedForTheLease(t *testing.T) {
 	}
 }
 
+// pollSilentFor asks every 3 s for span, as the shell's status poll does, and returns the last answer.
+func (f *demandFixture) pollSilentFor(span time.Duration) bool {
+	silent := f.demand.GameIsSilent()
+	for elapsed := time.Duration(0); elapsed < span; elapsed += 3 * time.Second {
+		f.nanos.Add(int64(3 * time.Second))
+		silent = f.demand.GameIsSilent()
+	}
+	return silent
+}
+
+func TestADotaThatSendsNothingIsSilentAfterAWhile(t *testing.T) {
+	f := newDemandFixture()
+	if f.pollSilentFor(time.Hour) {
+		t.Fatal("silent with no game running")
+	}
+
+	f.running.Store(true)
+	if f.pollSilentFor(gameSilentAfter - 3*time.Second) {
+		t.Fatal("silent while Dota may still be loading")
+	}
+	if !f.pollSilentFor(6 * time.Second) {
+		t.Fatal("expected silent")
+	}
+
+	f.beat.MarkAuthorized()
+	if f.pollSilentFor(time.Hour) {
+		t.Fatal("silent in a run that sent a frame")
+	}
+}
+
+func TestEachRunOfDotaHasToBeHeardAgain(t *testing.T) {
+	f := newDemandFixture()
+	f.running.Store(true)
+	f.beat.MarkAuthorized()
+	f.pollSilentFor(time.Minute)
+
+	f.running.Store(false)
+	f.pollSilentFor(time.Minute)
+	f.running.Store(true)
+	if f.pollSilentFor(gameSilentAfter - 3*time.Second) {
+		t.Fatal("the new run was given no time to load")
+	}
+	if !f.pollSilentFor(6 * time.Second) {
+		t.Fatal("expected the new run, which sent nothing, to be silent")
+	}
+
+	f.running.Store(false)
+	if f.pollSilentFor(3 * time.Second) {
+		t.Fatal("still silent with Dota closed")
+	}
+}
+
+// The heartbeat the cfg asks for, and nothing else, is what a Dota left in its menu sends.
+func TestADotaLeftInItsMenuIsNotSilent(t *testing.T) {
+	f := newDemandFixture()
+	f.running.Store(true)
+	for range 60 {
+		if f.pollSilentFor(9 * time.Second) {
+			t.Fatal("silent between two heartbeats")
+		}
+		f.beat.MarkAuthorized()
+	}
+	if f.scans.Load() > 5 {
+		t.Fatalf("scans = %d, want none while Dota is heard from", f.scans.Load())
+	}
+}
+
+// The status is read several ways at once, and none of them may scan on its own.
+func TestTheSilenceCheckSharesTheCachedScan(t *testing.T) {
+	f := newDemandFixture()
+	f.running.Store(true)
+
+	f.demand.IsWanted()
+	f.demand.GameIsSilent()
+	f.demand.GameIsSilent()
+	if f.scans.Load() != 1 {
+		t.Fatalf("scans = %d, want one", f.scans.Load())
+	}
+}
+
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

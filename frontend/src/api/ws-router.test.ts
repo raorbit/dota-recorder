@@ -66,6 +66,34 @@ describe('classifyWsFrame', () => {
     expect(classifyWsFrame({ type: 'status', payload: { gsi: {} } })).toBeNull();
   });
 
+  it('reads why nothing is being recorded, and whether Dota was ever heard from', () => {
+    const status = {
+      gsi: { connected: false, lastFrameAgoMs: null },
+      obs: { connected: false, sceneActive: false, recording: false },
+      fsm: { state: 'IDLE', activeMatchId: null },
+    };
+    const snapshotOf = (payload: unknown) => {
+      const routed = classifyWsFrame({ type: 'status', payload });
+      return routed?.kind === 'status' ? routed.status.snapshot : undefined;
+    };
+
+    const problem = { reason: 'obsNotConnected', matchId: 111 };
+    expect(snapshotOf({ ...status, problem })?.problem).toEqual(problem);
+    expect(snapshotOf({ ...status, problem: { reason: 'noMatchData' } })?.problem).toEqual({
+      reason: 'noMatchData',
+      matchId: null,
+    });
+    for (const none of [null, undefined, {}, { reason: 3 }]) {
+      expect(snapshotOf({ ...status, problem: none })?.problem).toBeNull();
+    }
+
+    const heard = (gsi: unknown) => snapshotOf({ ...status, gsi })?.gsi.everReceived;
+    expect(heard({ connected: false, lastFrameAgoMs: null, everReceived: true })).toBe(true);
+    // An older core says nothing of it, and then a frame in this run is what counts.
+    expect(heard({ connected: false, lastFrameAgoMs: null })).toBe(false);
+    expect(heard({ connected: false, lastFrameAgoMs: 9000 })).toBe(true);
+  });
+
   it("reads the deletes a status frame says the core still has, and none from an older core's", () => {
     const status = {
       gsi: { connected: true, lastFrameAgoMs: 10 },

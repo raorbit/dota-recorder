@@ -183,6 +183,10 @@ export function GsiSettings({ gsi }: GsiSettingsProps): React.JSX.Element {
               options, then restart Dota. The status above goes green once a match is in progress
               and recording arms automatically.
             </p>
+            <p>
+              The app has to be running to record. Turn on <strong>Launch at login</strong> in
+              Settings &gt; General to have it start again after a restart of your PC.
+            </p>
           </div>
         )}
 
@@ -197,7 +201,7 @@ export function GsiSettings({ gsi }: GsiSettingsProps): React.JSX.Element {
 
       <p className="gsi-doc-foot">
         GSI gives full fidelity for <strong>your</strong> player; allies and enemies are coarse
-        without spectating. Precise kill/Roshan timings are backfilled later from the match replay.
+        without spectating.
       </p>
     </section>
   );

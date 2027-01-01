@@ -65,7 +65,7 @@ export function App(): React.JSX.Element {
               clipPlayToken={clipPlayToken}
             />
             <FilterRow />
-            <MatchTable />
+            <MatchTable onOpenSetup={() => openSettings('gsi')} />
           </>
         ) : (
           <SettingsView tab={settingsTab} snapshot={snapshot} />

@@ -380,9 +380,12 @@ func (f *fixture) newMachine(clk clock.Source) *Machine {
 
 func (f *fixture) advanceSeconds(s int64) { f.nanos.Add(s * 1_000_000_000) }
 
-func (f *fixture) enableDemoRecording() {
+func (f *fixture) enableDemoRecording()  { f.setDemoRecording(true) }
+func (f *fixture) disableDemoRecording() { f.setDemoRecording(false) }
+
+func (f *fixture) setDemoRecording(on bool) {
 	f.t.Helper()
-	if err := f.settings.Update(func(s *settings.Settings) { s.RecordDemoMatches = true }); err != nil {
+	if err := f.settings.Update(func(s *settings.Settings) { s.RecordDemoMatches = on }); err != nil {
 		f.t.Fatal(err)
 	}
 }

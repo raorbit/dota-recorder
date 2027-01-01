@@ -17,12 +17,32 @@ type StatusSnapshot struct {
 	// Deletes lists the deletes the core still has to do, so a window opened while one waits for the
 	// maintenance lock marks its row too.
 	Deletes PendingDeletes `json:"deletes"`
+	// Problem is why Dota's matches aren't being recorded, null while nothing is wrong.
+	Problem *Problem `json:"problem"`
 }
 
-// GSIStatus is the feed's liveness. LastFrameAgoMs is null until the first frame.
+// GSIStatus is the feed's liveness. LastFrameAgoMs is null until the first frame. EverReceived is
+// whether Dota has ever sent this install a frame, in an earlier run too, so an empty library knows
+// whether the setup still has to be done.
 type GSIStatus struct {
 	Connected      bool   `json:"connected"`
 	LastFrameAgoMs *int64 `json:"lastFrameAgoMs"`
+	EverReceived   bool   `json:"everReceived"`
+}
+
+const (
+	// ProblemOBSSetupFailed means the app's own copy of OBS couldn't be set up at launch, so a live
+	// match isn't being recorded. The other reasons for one are fsm.StartFailure's.
+	ProblemOBSSetupFailed = "obsSetupFailed"
+	// ProblemNoMatchData means Dota is running and has sent nothing.
+	ProblemNoMatchData = "noMatchData"
+)
+
+// Problem says why nothing is being recorded while something should be. MatchID is the match going on
+// without its recording, null when Dota hasn't given an id or the problem isn't a match's.
+type Problem struct {
+	Reason  string `json:"reason"`
+	MatchID *int64 `json:"matchId"`
 }
 
 // OBSStatus is what's known about OBS. CaptureBlack stays set after the recording ends, until the next
@@ -90,6 +110,10 @@ type StatusSources struct {
 	LowDisk func() *LowDisk
 	// Deletes lists the pending deletes (DeleteQueue.Pending). Nil reads as none.
 	Deletes func() PendingDeletes
+	// EverReceived reports whether Dota has ever sent a frame. Nil reads as never.
+	EverReceived func() bool
+	// Problem returns why matches aren't being recorded, or nil. A nil func reads as no problem.
+	Problem func() *Problem
 }
 
 // Snapshot reads the current status.
@@ -106,8 +130,16 @@ func (s StatusSources) Snapshot() StatusSnapshot {
 	if s.Deletes != nil {
 		deletes = s.Deletes()
 	}
+	var problem *Problem
+	if s.Problem != nil {
+		problem = s.Problem()
+	}
 	return StatusSnapshot{
-		GSI: GSIStatus{Connected: s.Heartbeat.IsAlive(), LastFrameAgoMs: lastFrameAgo},
+		GSI: GSIStatus{
+			Connected:      s.Heartbeat.IsAlive(),
+			LastFrameAgoMs: lastFrameAgo,
+			EverReceived:   s.EverReceived != nil && s.EverReceived(),
+		},
 		OBS: OBSStatus{
 			Connected:    s.Health.IsConnected(),
 			SceneActive:  s.Health.IsSceneActive(),
@@ -118,6 +150,7 @@ func (s StatusSources) Snapshot() StatusSnapshot {
 		FSM:     FSMStatus{State: s.Machine.State().String()},
 		Storage: StorageStatus{LowDisk: lowDisk},
 		Deletes: deletes,
+		Problem: problem,
 	}
 }
 

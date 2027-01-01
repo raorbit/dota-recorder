@@ -34,6 +34,13 @@
   border-left-color: var(--accent);
 }
 
+/* Nothing is being recorded while something should be. The whole card is tinted, so it can't be taken
+   for the recording state, which is red too. */
+.sb-status[data-state='problem'] {
+  border-left-color: var(--loss);
+  background: rgba(224, 122, 111, 0.16);
+}
+
 .sb-status-row {
   display: flex;
   align-items: center;
@@ -71,6 +78,10 @@
   color: var(--accent);
 }
 
+.sb-status-text[data-state='problem'] {
+  color: var(--loss);
+}
+
 /* Dry-run marker: a dry run (dotarec.exe --dry-run) watches matches without recording them, for as
    long as it runs, so it is said in the status card rather than only in Settings. */
 .sb-status-dryrun {
@@ -85,9 +96,9 @@
   border-radius: 2px;
 }
 
-/* Black-capture alert: shown under the status card when the game capture sampled black
-   (the "recording, but a black screen" failure the black-frame guard detects). Stays up
-   after the recording ends, until the next recording arms. */
+/* Alerts under the status: why a match isn't being recorded, and the black-capture warning (the
+   "recording, but a black screen" failure the black-frame guard detects), which stays up after the
+   recording ends, until the next recording arms. */
 .sb-status-warn {
   margin-top: 8px;
   padding: 6px 8px;
@@ -98,6 +109,25 @@
   font-size: 12px;
   line-height: 1.35;
   border-radius: 2px;
+}
+
+.sb-setup-btn {
+  width: 100%;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--loss);
+  background: transparent;
+  color: var(--loss);
+  font-family: var(--font-body);
+  font-weight: 600;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.sb-setup-btn:hover {
+  background: var(--loss);
+  color: var(--bg);
 }
 
 /* --- manual stop control (only rendered while recording) --- */

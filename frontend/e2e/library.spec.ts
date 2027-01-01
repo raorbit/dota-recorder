@@ -69,6 +69,29 @@ test.describe('browsing', () => {
     await expect(library.body).toContainText('No recordings here yet');
     await expect(library.body).toContainText('Recordings appear automatically');
   });
+
+  test('an empty library that never heard from Dota shows the setup steps', async ({
+    page,
+    core,
+    library,
+  }) => {
+    core.status = {
+      ...core.status,
+      gsi: { connected: false, lastFrameAgoMs: null, everReceived: false },
+    };
+    await library.open();
+    await expect(library.body).toContainText('Set up automatically');
+    await expect(library.body).toContainText('-gamestateintegration');
+
+    await library.body.getByRole('button', { name: 'Open Game State Integration' }).click();
+    await expect(page.getByRole('heading', { name: 'Game State Integration' })).toBeVisible();
+
+    // Dota has been restarted with the option, and its first frame came in.
+    await library.tab('Ranked').click();
+    core.setStatus({ gsi: { connected: true, lastFrameAgoMs: 100, everReceived: true } });
+    await expect(library.body).toContainText('Recordings appear automatically');
+    await expect(library.body).not.toContainText('Set up automatically');
+  });
 });
 
 test.describe('finding a recording', () => {
@@ -374,6 +397,67 @@ test.describe('live updates', () => {
     await page.getByRole('button', { name: 'Confirm stop?' }).click();
     await expect(library.recorderStatus).toHaveText('Watching · GSI ok');
     expect(core.changes).toEqual([{ method: 'POST', path: '/recording/stop', body: null }]);
+  });
+
+  test('says when a live match is not being recorded, and when it is again', async ({
+    core,
+    library,
+  }) => {
+    core.status = { ...core.status, problem: { reason: 'obsNotConnected', matchId: 111 } };
+    await library.open();
+    await expect(library.recorderStatus).toHaveText('Not recording');
+    await expect(library.recorderWarning).toContainText('This match isn’t being recorded.');
+    await expect(library.recorderWarning).toContainText('antivirus');
+
+    core.setStatus({
+      problem: null,
+      obs: { ...core.status.obs, connected: true, recording: true },
+    });
+    await expect(library.recorderStatus).toHaveText('Recording · live');
+    await expect(library.recorderWarning).toHaveCount(0);
+  });
+
+  test('a match that is not being recorded shows over an older recording OBS holds on to', async ({
+    core,
+    library,
+    page,
+  }) => {
+    core.status = {
+      ...core.status,
+      problem: { reason: 'obsStartFailed', matchId: 111 },
+      obs: { ...core.status.obs, connected: true, recording: true },
+    };
+    await library.open();
+    await expect(library.recorderStatus).toHaveText('Not recording');
+    await expect(page.getByRole('button', { name: 'Stop recording' })).toBeVisible();
+  });
+
+  test('a black recording comes with what to check, during it and after', async ({
+    core,
+    library,
+  }) => {
+    const live = { ...core.status.obs, connected: true, recording: true, captureBlack: true };
+    core.status = { ...core.status, obs: live };
+    await library.open();
+    await expect(library.recorderWarning).toContainText('Capture looks black');
+    await expect(library.recorderWarning).toContainText('runs as administrator');
+
+    core.setStatus({ obs: { ...live, recording: false } });
+    await expect(library.recorderWarning).toContainText('The last recording looked black');
+    await expect(library.recorderWarning).toContainText('another OBS or clip app');
+  });
+
+  test('a Dota that sends no match data leads to setup', async ({ page, core, library }) => {
+    core.status = {
+      ...core.status,
+      gsi: { connected: false, lastFrameAgoMs: null },
+      problem: { reason: 'noMatchData', matchId: null },
+    };
+    await library.open();
+    await expect(library.recorderStatus).toHaveText('No match data');
+
+    await library.recorderWarning.getByRole('button', { name: 'Finish setup' }).click();
+    await expect(page.getByRole('heading', { name: 'Game State Integration' })).toBeVisible();
   });
 });
 

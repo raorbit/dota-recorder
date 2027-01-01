@@ -3,6 +3,7 @@ import { useLibraryStore, type Bucket } from '../store/library';
 import { BUCKET_LABELS } from '../store/buckets';
 import { stopRecording, type BucketCounts, type Status } from '../api/client';
 import { DRY_RUN_MARKER, isDryRun } from '../lib/dry-run';
+import { problemCard } from '../lib/recorder-problem';
 import './sidebar.css';
 
 export type SettingsTab = 'recording' | 'gsi' | 'general';
@@ -52,16 +53,20 @@ function countFor(counts: BucketCounts, key: Bucket): number {
   return counts[key];
 }
 
-// Derives the status card's label + state from the live Status. Recording is the
-// loudest state (red pulse); else GSI connectivity drives green/idle; null means
-// the core/socket is not yet reporting.
+// Derives the status card's label + state from the live Status. A problem that keeps matches from
+// being recorded comes first: neither a green feed nor an older recording OBS won't let go of may
+// hide it. Then recording (red pulse); else GSI connectivity drives green/idle; null means the
+// core/socket is not yet reporting.
 function deriveStatus(status: Status | null): {
   readonly title: string;
   readonly text: string;
-  readonly state: 'unknown' | 'idle' | 'watching' | 'recording';
+  readonly state: 'unknown' | 'idle' | 'watching' | 'recording' | 'problem';
 } {
   if (status === null) {
     return { title: 'RECORDER', text: 'connecting…', state: 'unknown' };
+  }
+  if (status.snapshot.problem) {
+    return { title: 'RECORDER', text: problemCard(status.snapshot.problem).text, state: 'problem' };
   }
   if (status.recording) {
     return { title: 'RECORDER', text: 'Recording · live', state: 'recording' };
@@ -88,6 +93,8 @@ export function Sidebar({
   const dryRun = useLibraryStore((s) => isDryRun(s.update));
 
   const card = deriveStatus(status);
+  const recording = status?.recording === true;
+  const problem = status?.snapshot.problem ? problemCard(status.snapshot.problem) : null;
 
   // Manual stop: a two-click confirm guards against an accidental click cutting a live
   // match in half. First click arms ("Confirm stop?"); second click finalizes. The arm
@@ -97,11 +104,11 @@ export function Sidebar({
   const [stopError, setStopError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (card.state !== 'recording') {
+    if (!recording) {
       setConfirming(false);
       setStopError(null);
     }
-  }, [card.state]);
+  }, [recording]);
 
   const onStopClick = (): void => {
     if (!confirming) {
@@ -175,17 +182,29 @@ export function Sidebar({
             {DRY_RUN_MARKER}
           </div>
         )}
+        {problem !== null && (
+          <div className="sb-status-warn" role="alert">
+            {problem.detail}
+            {problem.needsSetup && (
+              <button type="button" className="sb-setup-btn" onClick={() => onOpenSettings('gsi')}>
+                Finish setup
+              </button>
+            )}
+          </div>
+        )}
         {/* Persists after the recording ends (the core keeps the flag until the next recording
             arms): during a black match the user is in fullscreen Dota and only sees the app
             afterwards, so a warning gated on 'recording' would never be seen. */}
         {status?.captureBlack === true && (
           <div className="sb-status-warn" role="alert">
-            {card.state === 'recording'
-              ? '⚠ Capture looks black — the Dota window isn’t being recorded. Check OBS Game Capture.'
-              : '⚠ The last recording looked black — the Dota window wasn’t captured. Check OBS Game Capture.'}
+            {recording
+              ? '⚠ Capture looks black — the Dota window isn’t being recorded.'
+              : '⚠ The last recording looked black — the Dota window wasn’t captured.'}{' '}
+            If Steam or Dota runs as administrator, turn that off, then restart Steam and Dota. If
+            another OBS or clip app is capturing Dota, close it.
           </div>
         )}
-        {card.state === 'recording' && (
+        {recording && (
           <div className="sb-stop-wrap">
             <button
               type="button"

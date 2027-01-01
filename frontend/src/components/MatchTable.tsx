@@ -3,7 +3,7 @@ import { PopupMenu } from './PopupMenu';
 import { useLibraryStore, type ResultFilter } from '../store/library';
 import { bucketLabelOf, matchesBucket, BUCKET_LABELS } from '../store/buckets';
 import { heroDisplayName, heroIconUrl, heroIconCdnUrl } from '../data/heroes';
-import { clipThumbUrl, type MatchSummary, type Clip } from '../api/client';
+import { GSI_LAUNCH_OPTION, clipThumbUrl, type MatchSummary, type Clip } from '../api/client';
 import {
   EMDASH,
   formatDuration,
@@ -739,6 +739,35 @@ function MatchRow({
   );
 }
 
+// What an empty library says until Dota has sent its first frame: the two steps that are left, since
+// without them nothing will ever appear here.
+function SetupSteps({ onOpenSetup }: { readonly onOpenSetup: () => void }): React.JSX.Element {
+  return (
+    <div className="mt-empty">
+      <div className="mt-empty-title">Two steps before your first recording</div>
+      <ol className="mt-setup-steps">
+        <li>
+          Open Game State Integration and click <strong>Set up automatically</strong>.
+        </li>
+        <li>
+          Add <code className="mt-setup-code">{GSI_LAUNCH_OPTION}</code> to Dota 2's Steam launch
+          options, then restart Dota.
+        </li>
+      </ol>
+      <button type="button" className="mt-setup-btn" onClick={onOpenSetup}>
+        Open Game State Integration
+      </button>
+      <div className="mt-empty-sub">
+        After that, every match you play is recorded automatically.
+      </div>
+    </div>
+  );
+}
+
+interface MatchTableProps {
+  readonly onOpenSetup: () => void;
+}
+
 // The match table: a configurable, sortable set of columns over a sticky header + rows,
 // with loading / empty / error states. Filtering (bucket, win/loss, search) happens here
 // against the store's match list; clicking a header sorts (the ★ header puts the starred
@@ -746,13 +775,16 @@ function MatchRow({
 // which columns show (incl. storage location); right-clicking a row opens an actions menu.
 // Selecting a row sets selectedMatchId (the player reads it). The "Clips" bucket lists
 // clips from their own table instead (see ClipTable).
-export function MatchTable(): React.JSX.Element {
+export function MatchTable({ onOpenSetup }: MatchTableProps): React.JSX.Element {
   const matches = useLibraryStore((s) => s.matches);
   const clips = useLibraryStore((s) => s.clips);
   const bucket = useLibraryStore((s) => s.bucket);
   const resultFilter = useLibraryStore((s) => s.resultFilter);
   const search = useLibraryStore((s) => s.search);
   const loadState = useLibraryStore((s) => s.loadState);
+  // Before the first status it isn't known whether Dota was ever heard from, so nothing is claimed.
+  const neverHeard = useLibraryStore((s) => s.status?.snapshot.gsi.everReceived === false);
+  const needsSetup = neverHeard && matches.length === 0 && clips.length === 0;
   const selectedMatchId = useLibraryStore((s) => s.selectedMatchId);
   const selectMatch = useLibraryStore((s) => s.selectMatch);
   const toggleStar = useLibraryStore((s) => s.toggleStar);
@@ -1004,7 +1036,9 @@ export function MatchTable(): React.JSX.Element {
           </div>
         )}
 
-        {loadState === 'ready' && visible.length === 0 && (
+        {loadState === 'ready' && needsSetup && <SetupSteps onOpenSetup={onOpenSetup} />}
+
+        {loadState === 'ready' && visible.length === 0 && !needsSetup && (
           <div className="mt-empty">
             <div className="mt-empty-title">No recordings here yet</div>
             <div className="mt-empty-sub">
