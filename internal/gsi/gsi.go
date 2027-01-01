@@ -9,7 +9,9 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -25,6 +27,8 @@ const (
 	// logEvery spaces repeated lines out: Dota posts at 10 Hz during a match, so this is one line a
 	// minute. The first of each is always logged.
 	logEvery = 600
+
+	stateGameInProgress = "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS"
 )
 
 // Options wires a Receiver.
@@ -48,17 +52,25 @@ type Receiver struct {
 	rejected        atomic.Uint64
 	malformed       atomic.Uint64
 	accountCaptured atomic.Bool
+
+	// shapeLoggedFor is the match whose blocks logHerolessShape last described, or noMatchLogged.
+	shapeLoggedFor atomic.Int64
 }
+
+// noMatchLogged can't be a match id, which zero can: a local lobby reports it.
+const noMatchLogged = -1
 
 // New returns a Receiver with a count of zero.
 func New(opts Options) *Receiver {
-	return &Receiver{
+	r := &Receiver{
 		settings:  opts.Settings,
 		heartbeat: opts.Heartbeat,
 		onFrame:   opts.OnFrame,
 		clock:     opts.Clock,
 		log:       opts.Logger,
 	}
+	r.shapeLoggedFor.Store(noMatchLogged)
+	return r
 }
 
 // Frames returns how many frames have been accepted.
@@ -131,7 +143,36 @@ func (r *Receiver) ingest(body []byte, wall, mono int64) {
 	if count := r.frames.Add(1); count == 1 || count%logEvery == 0 {
 		r.log.Info("gsi: frames received", "count", count)
 	}
-	r.onFrame(payload.Frame(wall, mono))
+	frame := payload.Frame(wall, mono)
+	r.logHerolessShape(body, &frame)
+	r.onFrame(frame)
+}
+
+// logHerolessShape logs, once per match, which keys the player and hero blocks of a running game have
+// when the user has no hero in it. That is a watched game, or a shape this app doesn't know yet, and
+// the log is how the two are told apart. Names only: the values are other people's.
+func (r *Receiver) logHerolessShape(body []byte, frame *Frame) {
+	if frame.GameState != stateGameInProgress || frame.Hero != "" || r.shapeLoggedFor.Swap(frame.MatchID) == frame.MatchID {
+		return
+	}
+	var blocks struct {
+		Player json.RawMessage `json:"player"`
+		Hero   json.RawMessage `json:"hero"`
+	}
+	if err := json.Unmarshal(body, &blocks); err != nil {
+		return
+	}
+	r.log.Info("gsi: a game is in progress without a hero of the user's own", "match_id", frame.MatchID,
+		"spectating", frame.Spectating, "player_keys", keyNames(blocks.Player), "hero_keys", keyNames(blocks.Hero))
+}
+
+// keyNames lists the keys of a JSON object in order, or says that there is none.
+func keyNames(block json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(block, &fields) != nil || fields == nil {
+		return "no block"
+	}
+	return strings.Join(slices.Sorted(maps.Keys(fields)), " ")
 }
 
 // authorized checks the frame's token against the configured one in constant time. A blank configured
