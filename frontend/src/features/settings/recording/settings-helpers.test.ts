@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import type { DriveUsage, StorageUsage } from '../../../api/client';
+import {
+  BUILTIN_DESKTOP_ID,
+  BUILTIN_MICROPHONE_ID,
+  type AudioSource,
+  type AudioSourceKind,
+  type DriveUsage,
+  type StorageUsage,
+} from '../../../api/client';
 import {
   CAP_MAX_GB,
   CAP_MIN_GB,
@@ -11,6 +18,7 @@ import {
   clampPadding,
   fmtSize,
   fmtSizesTogether,
+  pickerKinds,
   storageSummary,
   withStoredOption,
 } from './settings-helpers';
@@ -200,5 +208,37 @@ describe('storageSummary', () => {
     expect(storageSummary(usage([]))).toBe(
       'Storing 518 GB of recordings across all drives — 52 GB starred (never auto-deleted).',
     );
+  });
+});
+
+describe('pickerKinds', () => {
+  const source = (id: string, kind: AudioSourceKind): AudioSource => ({
+    id,
+    kind,
+    target: null,
+    label: '',
+    volume: 100,
+    muted: false,
+  });
+  const builtins = [source(BUILTIN_MICROPHONE_ID, 'input'), source(BUILTIN_DESKTOP_ID, 'output')];
+
+  it('leaves the devices alone when only the built-in rows use them', () => {
+    expect(pickerKinds([source('dota', 'application'), ...builtins])).toEqual(['application']);
+  });
+
+  it('asks for applications with no sources at all, for the Add app button', () => {
+    expect(pickerKinds([])).toEqual(['application']);
+  });
+
+  it('asks once for the kind of every other row, on or off', () => {
+    const headset = { ...source('headset', 'output'), muted: true };
+    expect(pickerKinds([...builtins, headset, source('speakers', 'output')])).toEqual([
+      'application',
+      'output',
+    ]);
+    expect(pickerKinds([...builtins, source('second-mic', 'input')])).toEqual([
+      'application',
+      'input',
+    ]);
   });
 });
