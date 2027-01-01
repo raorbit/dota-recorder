@@ -278,15 +278,22 @@ newer than the latest published release.
 Alongside its own code, the installer redistributes two open-source components, each
 running as its own process:
 
-- [OBS Studio](https://github.com/obsproject/obs-studio) (GPLv2) does the capture; its
-  license text ships with the app under `obs/data/obs-studio/license/`.
-- [ffmpeg](https://ffmpeg.org) (GPLv3 — the [gyan.dev](https://www.gyan.dev/ffmpeg/builds/)
-  essentials build, sources at
-  [GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg)) cuts clips; its license
-  ships next to the binary at `ffmpeg/LICENSE`.
+- [OBS Studio](https://obsproject.com) 32.1.2 (GPLv2) does the capture. Its source is the
+  [32.1.2 tag](https://github.com/obsproject/obs-studio/tree/32.1.2), and its license text
+  ships with the app under `obs/data/obs-studio/license/`.
+- [ffmpeg](https://ffmpeg.org) 8.1.2 (GPLv3) cuts clips. It is the
+  [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) essentials build,
+  [8.1.2 at GyanD/codexffmpeg](https://github.com/GyanD/codexffmpeg/releases/tag/8.1.2), made
+  from FFmpeg commit
+  [38b88335f9](https://github.com/FFmpeg/FFmpeg/commit/38b88335f99e76ed89ff3c93f877fdefce736c13).
+  Its license ships next to the binary at `ffmpeg/LICENSE`.
 
-The exact sources for the bundled builds are available at the links above; if a link
-ever goes stale, open an issue and I'll provide the corresponding source.
+Those links are the source of OBS and of FFmpeg themselves; the builds also contain other
+open-source libraries, x264 among them. If you want the complete corresponding source of
+either build, open an issue and I'll provide it.
+
+The open-source libraries and fonts inside the app itself are listed with their licenses in
+`THIRD-PARTY-NOTICES.txt`, in the install folder.
 
 ## License
 

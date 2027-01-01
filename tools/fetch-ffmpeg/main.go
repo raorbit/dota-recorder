@@ -20,6 +20,8 @@ import (
 	"github.com/raorbit/dota-recorder-go/tools/internal/fetch"
 )
 
+// The README's "Bundled software" names this version and the FFmpeg commit it was built from (the
+// release's page on GitHub gives it), so both change with the pin.
 const (
 	defaultVersion = "8.1.2"
 	defaultSHA256  = "db580001caa24ac104c8cb856cd113a87b0a443f7bdf47d8c12b1d740584a2ec"
