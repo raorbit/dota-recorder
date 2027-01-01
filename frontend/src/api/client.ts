@@ -237,6 +237,9 @@ export interface Settings {
   // When true the recorder also captures Hero Demo sessions (a GSI map named "hero_demo*");
   // off by default so the library only collects real matches.
   readonly recordDemoMatches: boolean;
+  // When true the recorder also captures games the user only watches: replays and spectated
+  // matches. Off by default, for the same reason.
+  readonly recordWatchedGames: boolean;
   // Not a setting, so never sent back. With the encoder on Auto: the hardware encoder token
   // Auto picked and swapped for x264 until the core restarts, because OBS couldn't start
   // recording with it; null otherwise. Saving a different encoder drops the swap.

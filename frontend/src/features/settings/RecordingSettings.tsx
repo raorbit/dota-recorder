@@ -75,6 +75,8 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
 
   // Whether Hero Demo sessions are recorded too. Off by default (real matches only).
   const [recordDemoMatches, setRecordDemoMatches] = useState(false);
+  // Whether replays and spectated matches are recorded too. Off by default.
+  const [recordWatchedGames, setRecordWatchedGames] = useState(false);
 
   // The editable audio-source list. The core seeds it (we never synthesize a default
   // here); the per-kind picker-options cache lives in useAudioInputs.
@@ -135,6 +137,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
         setAutoClipOnRampage(s.autoClipOnRampage);
         setClipPaddingSeconds(s.clipPaddingSeconds);
         setRecordDemoMatches(s.recordDemoMatches);
+        setRecordWatchedGames(s.recordWatchedGames);
         setLoadState('ready');
         // Ordering matters: settings load first, THEN prime the audio-input kinds.
         primeAll();
@@ -163,6 +166,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
       autoClipOnRampage !== settings.autoClipOnRampage ||
       clipPaddingSeconds !== settings.clipPaddingSeconds ||
       recordDemoMatches !== settings.recordDemoMatches ||
+      recordWatchedGames !== settings.recordWatchedGames ||
       JSON.stringify(audioSources) !== JSON.stringify(settings.audioSources) ||
       JSON.stringify(storageLocations) !== JSON.stringify(settings.storageLocations));
 
@@ -380,6 +384,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
       // keeps the UI honest about the value that will take effect.
       clipPaddingSeconds: clampPadding(clipPaddingSeconds),
       recordDemoMatches,
+      recordWatchedGames,
     };
 
     try {
@@ -399,6 +404,7 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
       setAutoClipOnRampage(updated.autoClipOnRampage);
       setClipPaddingSeconds(updated.clipPaddingSeconds);
       setRecordDemoMatches(updated.recordDemoMatches);
+      setRecordWatchedGames(updated.recordWatchedGames);
       setSaveState('saved');
       // Stat any newly added drive so its free/total + warning appear right after saving.
       void refreshUsage();
@@ -493,6 +499,32 @@ export function RecordingSettings({ obs }: RecordingSettingsProps): React.JSX.El
                   data-on={recordDemoMatches ? 'true' : 'false'}
                   onClick={() => {
                     setRecordDemoMatches((v) => !v);
+                    setSaveState('idle');
+                  }}
+                >
+                  <span className="rec-switch-knob" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+            <div className="rec-row">
+              <div className="rec-rowlabel">
+                <span className="rec-label" id="rec-watched-label">
+                  Record watched games
+                </span>
+                <p className="rec-desc">
+                  Also record replays and matches you spectate, not just the ones you play.
+                </p>
+              </div>
+              <div className="rec-control">
+                <button
+                  type="button"
+                  className="rec-switch"
+                  role="switch"
+                  aria-checked={recordWatchedGames}
+                  aria-labelledby="rec-watched-label"
+                  data-on={recordWatchedGames ? 'true' : 'false'}
+                  onClick={() => {
+                    setRecordWatchedGames((v) => !v);
                     setSaveState('idle');
                   }}
                 >
